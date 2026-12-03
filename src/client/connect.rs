@@ -6,7 +6,9 @@
 //! one decision the coroutines cannot make for themselves: drawing a
 //! SCRAM client nonce when the caller supplied none.
 
-use alloc::{borrow::Cow, vec::Vec};
+use core::pin::pin;
+
+use alloc::{borrow::Cow, boxed::Box, vec::Vec};
 
 use std::io::{self, Read, Write};
 
@@ -23,11 +25,15 @@ use rand::{RngExt, distr::Alphanumeric, rng};
 use url::Url;
 
 use crate::{
-    client::{READ_BUFFER_SIZE, SmtpClientError, SmtpClientStd},
+    client::{
+        self as client, HANDLE, IO, READ_BUFFER_LIMIT, READ_BUFFER_SIZE, SmtpClientError,
+        SmtpClientStd, net,
+    },
     coroutine::*,
     rfc5321::SmtpEhloDomain,
     session::*,
 };
+use pimalaya_coroutine::{buffer::*, net::*, pump::*};
 
 /// Optional settings for [`SmtpClientStd::connect`].
 ///
@@ -57,7 +63,7 @@ pub struct SmtpClientStdConnectOptions {
     /// 5802 is concerned; a caller wanting its own passes it in the
     /// credentials.
     pub sasl: Option<Sasl>,
-    /// The protocol options handed to [`SmtpSessionOpen`].
+    /// The protocol options handed to [`smtp_session_open`].
     pub session: SmtpSessionOpenOptions,
 }
 
@@ -71,7 +77,7 @@ impl SmtpClientStd {
     /// transport. `domain` is the client identifier sent in EHLO,
     /// typically the sending host name or an address literal.
     ///
-    /// Every protocol decision belongs to [`SmtpSessionOpen`]; this
+    /// Every protocol decision belongs to [`smtp_session_open`]; this
     /// method only answers its transport requests with [`Stream`].
     /// A caller on another runtime pumps the same coroutine with its
     /// own sockets.
@@ -92,64 +98,90 @@ impl SmtpClientStd {
 
         let transport = SmtpSessionTransport::from_url(url)?;
         let sasl = sasl.map(with_client_nonce);
-        let mut session = SmtpSessionOpen::new(transport, domain, sasl, session);
+        let open = pin!(smtp_session_open(IO, &transport, &domain, sasl, &session));
+        let mut buffer = ReadBuffer::new(READ_BUFFER_SIZE, READ_BUFFER_LIMIT);
+        let mut pump = Pump::<Smtp, _, _>::new(open, &mut buffer);
         let mut stream: Option<Stream> = None;
-        let mut buf = [0u8; READ_BUFFER_SIZE];
-        let mut arg: Option<&[u8]> = None;
 
-        // NOTE: the state machine always asks for a connect before any
-        // read, write or upgrade, so the stream is open by the time
-        // those arrive.
-        let missing = || io::Error::other("SMTP session yielded I/O before connecting");
+        while let Some((ask, answer)) = pump.resume() {
+            match ask {
+                SmtpYield::Connect(endpoint) => {
+                    let connected = match endpoint {
+                        NetEndpoint::Tcp { host, port } => {
+                            let opts = TcpConnectOptions {
+                                proxy: proxy.clone(),
+                                ..Default::default()
+                            };
 
-        loop {
-            match session.resume(arg.take()) {
-                SmtpCoroutineState::Complete(Err(err)) => return Err(err.into()),
-                SmtpCoroutineState::Complete(Ok(data)) => {
-                    let stream = stream.ok_or_else(missing)?;
-                    return Ok((Self::new(stream), data.capabilities));
-                }
-                SmtpCoroutineState::Yielded(SmtpSessionOpenYield::WantsTcpConnect {
-                    host,
-                    port,
-                }) => {
-                    let opts = TcpConnectOptions {
-                        proxy: proxy.clone(),
-                        ..Default::default()
+                            Stream::connect_tcp(host, port, opts)
+                        }
+                        NetEndpoint::Tls { host, port } => {
+                            let opts = TlsConnectOptions {
+                                tls: tls.clone(),
+                                proxy: proxy.clone(),
+                                ..Default::default()
+                            };
+
+                            Stream::connect_tls(host, port, opts)
+                        }
+                        NetEndpoint::Unix(path) => {
+                            Stream::connect_unix(path, UnixConnectOptions::default())
+                        }
                     };
 
-                    stream = Some(Stream::connect_tcp(host, port, opts)?);
+                    match connected {
+                        Ok(connected) => {
+                            stream = Some(connected);
+                            answer.reply(SmtpReply::Connect(Ok(HANDLE)));
+                        }
+                        Err(err) => answer.fail::<NetConnect>(net::failed(err)),
+                    }
                 }
-                SmtpCoroutineState::Yielded(SmtpSessionOpenYield::WantsTlsConnect {
-                    host,
-                    port,
-                }) => {
-                    let opts = TlsConnectOptions {
-                        tls: tls.clone(),
-                        proxy: proxy.clone(),
-                        ..Default::default()
+                SmtpYield::TlsUpgrade(_) => {
+                    let secure = match stream.take() {
+                        Some(plain) => plain.upgrade_tls(&tls).map_err(net::failed),
+                        None => Err(not_connected()),
                     };
 
-                    stream = Some(Stream::connect_tls(host, port, opts)?);
+                    match secure {
+                        Ok(secure) => {
+                            stream = Some(secure);
+                            answer.reply(SmtpReply::TlsUpgrade(Ok(())));
+                        }
+                        Err(err) => answer.fail::<NetTlsUpgrade>(err),
+                    }
                 }
-                SmtpCoroutineState::Yielded(SmtpSessionOpenYield::WantsUnixConnect(path)) => {
-                    let opts = UnixConnectOptions::default();
-                    stream = Some(Stream::connect_unix(path, opts)?);
-                }
-                SmtpCoroutineState::Yielded(SmtpSessionOpenYield::WantsTlsUpgrade) => {
-                    let plain = stream.take().ok_or_else(missing)?;
-                    stream = Some(plain.upgrade_tls(&tls)?);
-                }
-                SmtpCoroutineState::Yielded(SmtpSessionOpenYield::WantsRead) => {
-                    let n = stream.as_mut().ok_or_else(missing)?.read(&mut buf)?;
-                    arg = Some(&buf[..n]);
-                }
-                SmtpCoroutineState::Yielded(SmtpSessionOpenYield::WantsWrite(bytes)) => {
-                    stream.as_mut().ok_or_else(missing)?.write_all(&bytes)?;
+                SmtpYield::Read((handle, _)) => match stream.as_mut() {
+                    Some(stream) => client::read(answer, handle, |spare| stream.read(spare)),
+                    None => answer.fail::<NetRead>(not_connected()),
+                },
+                SmtpYield::Write((_, bytes)) => {
+                    let written = match stream.as_mut() {
+                        Some(stream) => stream.write_all(&bytes).map_err(NetError::failed),
+                        None => Err(not_connected()),
+                    };
+
+                    answer.reply(SmtpReply::Write(written));
                 }
             }
         }
+
+        let (_, data) = pump.output()?;
+        let stream =
+            stream.ok_or_else(|| SmtpClientError::Transport(Box::new(io_not_connected())))?;
+        let mut client = Self::new(stream);
+        client.buffer = buffer;
+        Ok((client, data.capabilities))
     }
+}
+
+/// The session asked for I/O before connecting.
+fn io_not_connected() -> io::Error {
+    io::Error::new(io::ErrorKind::NotConnected, "SMTP session not connected")
+}
+
+fn not_connected() -> NetError {
+    NetError::failed(io_not_connected())
 }
 
 /// Draws the SCRAM-SHA-256 client nonce a caller left empty.

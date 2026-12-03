@@ -1,4 +1,4 @@
-//! SMTP AUTH continuation data (RFC 4954 §4).
+//! SMTP AUTH continuation smtp_data (RFC 4954 §4).
 
 use alloc::{boxed::Box, vec::Vec};
 

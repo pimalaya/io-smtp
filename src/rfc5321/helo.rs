@@ -1,5 +1,5 @@
 //! SMTP HELO coroutine; legacy handshake. Prefer
-//! [`crate::rfc5321::ehlo`] and fall back to HELO only when the
+//! [`crate::rfc5321::ehlo::smtp_ehlo`] and fall back to HELO only when the
 //! server rejects EHLO with `500`/`502`.
 //!
 //! # Example
@@ -8,51 +8,52 @@
 //! use std::{
 //!     io::{Read, Write},
 //!     net::TcpStream,
+//!     pin::pin,
 //! };
 //!
 //! use io_smtp::{
-//!     coroutine::{SmtpCoroutine, SmtpCoroutineState, SmtpYield},
-//!     rfc5321::{SmtpDomain, helo::SmtpHelo},
+//!     coroutine::{Smtp, SmtpReply, SmtpYield},
+//!     rfc5321::{SmtpDomain, helo::smtp_helo},
 //! };
+//! use pimalaya_coroutine::{buffer::ReadBuffer, io::Io, net::Handle, pump::Pump};
 //!
 //! // Ready stream needed (TCP-connected, TLS-negociated, greeting consumed)
 //! let mut stream = TcpStream::connect("localhost:25").unwrap();
 //!
-//! let mut buf = [0u8; 4096];
-//!
 //! let domain = SmtpDomain::try_from("example.com").unwrap();
-//! let mut coroutine = SmtpHelo::new(domain);
-//! let mut arg = None;
+//! let coroutine = pin!(smtp_helo(Io::<Smtp>::new(), Handle(0), &domain));
+//! let buffer = ReadBuffer::new(4096, 128 * 1024);
+//! let mut pump = Pump::<Smtp, _, _>::new(coroutine, buffer);
 //!
-//! loop {
-//!     match coroutine.resume(arg.take()) {
-//!         SmtpCoroutineState::Yielded(SmtpYield::WantsWrite(bytes)) => {
+//! while let Some((ask, mut answer)) = pump.resume() {
+//!     match ask {
+//!         SmtpYield::Write((_, bytes)) => {
 //!             stream.write_all(&bytes).unwrap();
+//!             answer.reply(SmtpReply::Write(Ok(())));
 //!         }
-//!         SmtpCoroutineState::Yielded(SmtpYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
+//!         SmtpYield::Read((handle, _)) => {
+//!             let spare = answer.spare(handle).unwrap();
+//!             let n = stream.read(spare).unwrap();
+//!             answer.filled(handle, n);
 //!         }
-//!         SmtpCoroutineState::Complete(Ok(())) => break,
-//!         SmtpCoroutineState::Complete(Err(err)) => panic!("{err}"),
+//!         _ => unreachable!("HELO only reads and writes"),
 //!     }
 //! }
+//!
+//! pump.output().unwrap();
 //! ```
-
-use core::fmt;
 
 use alloc::{string::String, vec::Vec};
 
-use bounded_static::IntoBoundedStatic;
 use log::debug;
 use thiserror::Error;
 
 use crate::{
-    coroutine::*,
+    coroutine::SmtpIo,
     rfc5321::{SmtpDomain, SmtpReplyCode},
-    send::*,
-    smtp_try,
+    send::{SmtpCommandSendError, smtp_command_send},
 };
+use pimalaya_coroutine::{io::Io, net::Handle};
 
 /// The HELO command (RFC 5321 §4.1.1.1).
 pub struct SmtpHeloCommand<'a> {
@@ -85,67 +86,40 @@ pub enum SmtpHeloError {
     Send(#[from] SmtpCommandSendError),
 }
 
-/// I/O-free SMTP HELO coroutine.
-pub struct SmtpHelo {
-    state: State,
-}
-
-impl SmtpHelo {
-    /// Creates the coroutine from the client domain sent to the
-    /// server.
-    pub fn new(domain: SmtpDomain<'_>) -> Self {
-        let cmd = SmtpHeloCommand {
-            domain: domain.into_static(),
-        };
-
-        Self {
-            state: State::Send(SmtpCommandSend::new(cmd)),
-        }
+/// Sends `HELO <domain>`.
+pub async fn smtp_helo<V: SmtpIo>(
+    io: Io<V>,
+    handle: Handle,
+    domain: &SmtpDomain<'_>,
+) -> Result<(), SmtpHeloError> {
+    let command: Vec<u8> = SmtpHeloCommand {
+        domain: domain.clone(),
     }
-}
+    .into();
 
-impl SmtpCoroutine for SmtpHelo {
-    type Yield = SmtpYield;
-    type Return = Result<(), SmtpHeloError>;
+    let response = smtp_command_send(io, handle, &[&command]).await?;
 
-    fn resume(&mut self, arg: Option<&[u8]>) -> SmtpCoroutineState<Self::Yield, Self::Return> {
-        match &mut self.state {
-            State::Send(send) => {
-                let out = smtp_try!(send, arg);
-
-                if out.response.code == SmtpReplyCode::OK {
-                    debug!("helo accepted");
-                    return SmtpCoroutineState::Complete(Ok(()));
-                }
-
-                let code = out.response.code.code();
-                let message = out.response.message();
-                SmtpCoroutineState::Complete(Err(SmtpHeloError::Rejected { code, message }))
-            }
-        }
+    if response.code == SmtpReplyCode::OK {
+        debug!("helo accepted");
+        return Ok(());
     }
-}
 
-enum State {
-    Send(SmtpCommandSend<SmtpHeloCommand<'static>>),
-}
-
-impl fmt::Display for State {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Send(_) => f.write_str("send helo"),
-        }
-    }
+    let code = response.code.code();
+    let message = response.message();
+    Err(SmtpHeloError::Rejected { code, message })
 }
 
 #[cfg(test)]
 mod tests {
-    use alloc::vec::Vec;
-
     use crate::{
+        coroutine::{
+            Smtp,
+            script::{HANDLE, Step::*, script},
+        },
         rfc5321::{SmtpDomain, helo::*},
         send::SmtpCommandSendError,
     };
+    use pimalaya_coroutine::io::Io;
 
     fn domain() -> SmtpDomain<'static> {
         SmtpDomain::try_from("example.com").unwrap()
@@ -153,22 +127,21 @@ mod tests {
 
     #[test]
     fn success_returns_ok() {
-        let mut helo = SmtpHelo::new(domain());
+        let domain = domain();
+        let steps = [
+            Write(b"HELO example.com\r\n"),
+            Read(b"250 server.example.com\r\n"),
+        ];
 
-        let bytes = expect_wants_write(&mut helo, None);
-        assert_eq!(bytes, b"HELO example.com\r\n");
-
-        expect_wants_read(&mut helo);
-        expect_complete_ok(&mut helo, b"250 server.example.com\r\n");
+        script(smtp_helo(Io::<Smtp>::new(), HANDLE, &domain), &steps).unwrap();
     }
 
     #[test]
     fn rejected_returns_rejected_error() {
-        let mut helo = SmtpHelo::new(domain());
-        let _ = expect_wants_write(&mut helo, None);
-        expect_wants_read(&mut helo);
+        let domain = domain();
+        let steps = [Write(b"HELO example.com\r\n"), Read(b"550 bad domain\r\n")];
 
-        let err = expect_complete_err(&mut helo, b"550 bad domain\r\n");
+        let err = script(smtp_helo(Io::<Smtp>::new(), HANDLE, &domain), &steps).unwrap_err();
         let SmtpHeloError::Rejected { code, message } = err else {
             panic!("expected SmtpHeloError::Rejected, got {err:?}");
         };
@@ -178,42 +151,13 @@ mod tests {
 
     #[test]
     fn eof_returns_eof_error() {
-        let mut helo = SmtpHelo::new(domain());
-        let _ = expect_wants_write(&mut helo, None);
-        expect_wants_read(&mut helo);
+        let domain = domain();
+        let steps = [Write(b"HELO example.com\r\n"), Read(b"")];
 
-        let err = expect_complete_err(&mut helo, b"");
+        let err = script(smtp_helo(Io::<Smtp>::new(), HANDLE, &domain), &steps).unwrap_err();
         assert!(matches!(
             err,
             SmtpHeloError::Send(SmtpCommandSendError::Eof)
         ));
-    }
-
-    fn expect_wants_write(cor: &mut SmtpHelo, arg: Option<&[u8]>) -> Vec<u8> {
-        match cor.resume(arg) {
-            SmtpCoroutineState::Yielded(SmtpYield::WantsWrite(bytes)) => bytes,
-            state => panic!("expected WantsWrite, got {state:?}"),
-        }
-    }
-
-    fn expect_wants_read(cor: &mut SmtpHelo) {
-        match cor.resume(None) {
-            SmtpCoroutineState::Yielded(SmtpYield::WantsRead) => {}
-            state => panic!("expected WantsRead, got {state:?}"),
-        }
-    }
-
-    fn expect_complete_ok(cor: &mut SmtpHelo, reply: &[u8]) {
-        match cor.resume(Some(reply)) {
-            SmtpCoroutineState::Complete(Ok(())) => {}
-            state => panic!("expected Complete(Ok), got {state:?}"),
-        }
-    }
-
-    fn expect_complete_err(cor: &mut SmtpHelo, reply: &[u8]) -> SmtpHeloError {
-        match cor.resume(Some(reply)) {
-            SmtpCoroutineState::Complete(Err(err)) => err,
-            state => panic!("expected Complete(Err), got {state:?}"),
-        }
     }
 }

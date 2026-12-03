@@ -1,5 +1,5 @@
 //! Byte searches shared by the message rewrites of [`crate::message`] and
-//! [`crate::rfc5321::data`].
+//! [`crate::rfc5321::smtp_data`].
 
 /// The index of the first byte `hit` matches.
 ///

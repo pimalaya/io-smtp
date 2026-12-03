@@ -6,44 +6,51 @@
 //! use std::{
 //!     io::{Read, Write},
 //!     net::TcpStream,
+//!     pin::pin,
 //! };
 //!
 //! use io_smtp::{
-//!     coroutine::{SmtpCoroutine, SmtpCoroutineState, SmtpYield},
-//!     rfc5321::quit::SmtpQuit,
+//!     coroutine::{Smtp, SmtpReply, SmtpYield},
+//!     rfc5321::quit::smtp_quit,
 //! };
+//! use pimalaya_coroutine::{buffer::ReadBuffer, io::Io, net::Handle, pump::Pump};
 //!
 //! // Ready stream needed (TCP-connected, TLS-negociated, SMTP-handshaked)
 //! let mut stream = TcpStream::connect("localhost:25").unwrap();
 //!
-//! let mut buf = [0u8; 4096];
+//! let coroutine = pin!(smtp_quit(Io::<Smtp>::new(), Handle(0)));
+//! let buffer = ReadBuffer::new(4096, 128 * 1024);
+//! let mut pump = Pump::<Smtp, _, _>::new(coroutine, buffer);
 //!
-//! let mut coroutine = SmtpQuit::new();
-//! let mut arg = None;
-//!
-//! loop {
-//!     match coroutine.resume(arg.take()) {
-//!         SmtpCoroutineState::Yielded(SmtpYield::WantsWrite(bytes)) => {
+//! while let Some((ask, mut answer)) = pump.resume() {
+//!     match ask {
+//!         SmtpYield::Write((_, bytes)) => {
 //!             stream.write_all(&bytes).unwrap();
+//!             answer.reply(SmtpReply::Write(Ok(())));
 //!         }
-//!         SmtpCoroutineState::Yielded(SmtpYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
+//!         SmtpYield::Read((handle, _)) => {
+//!             let spare = answer.spare(handle).unwrap();
+//!             let n = stream.read(spare).unwrap();
+//!             answer.filled(handle, n);
 //!         }
-//!         SmtpCoroutineState::Complete(Ok(())) => break,
-//!         SmtpCoroutineState::Complete(Err(err)) => panic!("{err}"),
+//!         _ => unreachable!("QUIT only reads and writes"),
 //!     }
 //! }
+//!
+//! pump.output().unwrap();
 //! ```
-
-use core::fmt;
 
 use alloc::{string::String, vec::Vec};
 
 use log::debug;
 use thiserror::Error;
 
-use crate::{coroutine::*, rfc5321::SmtpReplyCode, send::*, smtp_try};
+use crate::{
+    coroutine::SmtpIo,
+    rfc5321::SmtpReplyCode,
+    send::{SmtpCommandSendError, smtp_command_send},
+};
+use pimalaya_coroutine::{io::Io, net::Handle};
 
 /// The QUIT command (RFC 5321 §4.1.1.10).
 pub struct SmtpQuitCommand;
@@ -70,84 +77,43 @@ pub enum SmtpQuitError {
     Send(#[from] SmtpCommandSendError),
 }
 
-/// I/O-free SMTP QUIT coroutine.
-pub struct SmtpQuit {
-    state: State,
-}
+/// Sends `QUIT`.
+pub async fn smtp_quit<V: SmtpIo>(io: Io<V>, handle: Handle) -> Result<(), SmtpQuitError> {
+    let response = smtp_command_send(io, handle, &[b"QUIT\r\n"]).await?;
 
-impl SmtpQuit {
-    /// Creates the coroutine.
-    pub fn new() -> Self {
-        Self {
-            state: State::Send(SmtpCommandSend::new(SmtpQuitCommand)),
-        }
+    if response.code == SmtpReplyCode::SERVICE_CLOSING {
+        debug!("quit accepted");
+        return Ok(());
     }
-}
 
-impl Default for SmtpQuit {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl SmtpCoroutine for SmtpQuit {
-    type Yield = SmtpYield;
-    type Return = Result<(), SmtpQuitError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> SmtpCoroutineState<Self::Yield, Self::Return> {
-        match &mut self.state {
-            State::Send(send) => {
-                let out = smtp_try!(send, arg);
-
-                if out.response.code == SmtpReplyCode::SERVICE_CLOSING {
-                    debug!("quit accepted");
-                    return SmtpCoroutineState::Complete(Ok(()));
-                }
-
-                let code = out.response.code.code();
-                let message = out.response.message();
-                SmtpCoroutineState::Complete(Err(SmtpQuitError::Rejected { code, message }))
-            }
-        }
-    }
-}
-
-enum State {
-    Send(SmtpCommandSend<SmtpQuitCommand>),
-}
-
-impl fmt::Display for State {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Send(_) => f.write_str("send quit"),
-        }
-    }
+    let code = response.code.code();
+    let message = response.message();
+    Err(SmtpQuitError::Rejected { code, message })
 }
 
 #[cfg(test)]
 mod tests {
-    use alloc::vec::Vec;
-
-    use crate::{rfc5321::quit::*, send::SmtpCommandSendError};
+    use crate::{
+        coroutine::{
+            Smtp,
+            script::{HANDLE, Step::*, script},
+        },
+        rfc5321::quit::*,
+        send::SmtpCommandSendError,
+    };
+    use pimalaya_coroutine::io::Io;
 
     #[test]
     fn success_returns_ok() {
-        let mut quit = SmtpQuit::new();
-
-        let bytes = expect_wants_write(&mut quit, None);
-        assert_eq!(bytes, b"QUIT\r\n");
-
-        expect_wants_read(&mut quit);
-        expect_complete_ok(&mut quit, b"221 service closing\r\n");
+        let steps = [Write(b"QUIT\r\n"), Read(b"221 service closing\r\n")];
+        script(smtp_quit(Io::<Smtp>::new(), HANDLE), &steps).unwrap();
     }
 
     #[test]
     fn rejected_returns_rejected_error() {
-        let mut quit = SmtpQuit::new();
-        let _ = expect_wants_write(&mut quit, None);
-        expect_wants_read(&mut quit);
+        let steps = [Write(b"QUIT\r\n"), Read(b"500 syntax error\r\n")];
+        let err = script(smtp_quit(Io::<Smtp>::new(), HANDLE), &steps).unwrap_err();
 
-        let err = expect_complete_err(&mut quit, b"500 syntax error\r\n");
         let SmtpQuitError::Rejected { code, message } = err else {
             panic!("expected SmtpQuitError::Rejected, got {err:?}");
         };
@@ -157,42 +123,11 @@ mod tests {
 
     #[test]
     fn eof_returns_eof_error() {
-        let mut quit = SmtpQuit::new();
-        let _ = expect_wants_write(&mut quit, None);
-        expect_wants_read(&mut quit);
-
-        let err = expect_complete_err(&mut quit, b"");
+        let steps = [Write(b"QUIT\r\n"), Read(b"")];
+        let err = script(smtp_quit(Io::<Smtp>::new(), HANDLE), &steps).unwrap_err();
         assert!(matches!(
             err,
             SmtpQuitError::Send(SmtpCommandSendError::Eof)
         ));
-    }
-
-    fn expect_wants_write(cor: &mut SmtpQuit, arg: Option<&[u8]>) -> Vec<u8> {
-        match cor.resume(arg) {
-            SmtpCoroutineState::Yielded(SmtpYield::WantsWrite(bytes)) => bytes,
-            state => panic!("expected WantsWrite, got {state:?}"),
-        }
-    }
-
-    fn expect_wants_read(cor: &mut SmtpQuit) {
-        match cor.resume(None) {
-            SmtpCoroutineState::Yielded(SmtpYield::WantsRead) => {}
-            state => panic!("expected WantsRead, got {state:?}"),
-        }
-    }
-
-    fn expect_complete_ok(cor: &mut SmtpQuit, reply: &[u8]) {
-        match cor.resume(Some(reply)) {
-            SmtpCoroutineState::Complete(Ok(())) => {}
-            state => panic!("expected Complete(Ok), got {state:?}"),
-        }
-    }
-
-    fn expect_complete_err(cor: &mut SmtpQuit, reply: &[u8]) -> SmtpQuitError {
-        match cor.resume(Some(reply)) {
-            SmtpCoroutineState::Complete(Err(err)) => err,
-            state => panic!("expected Complete(Err), got {state:?}"),
-        }
     }
 }

@@ -6,55 +6,56 @@
 //! use std::{
 //!     io::{Read, Write},
 //!     net::TcpStream,
+//!     pin::pin,
 //! };
 //!
 //! use io_smtp::{
-//!     coroutine::{SmtpCoroutine, SmtpCoroutineState, SmtpYield},
-//!     rfc5321::{SmtpForwardPath, SmtpMailbox, rcpt::SmtpRcpt},
+//!     coroutine::{Smtp, SmtpReply, SmtpYield},
+//!     rfc5321::{SmtpForwardPath, SmtpMailbox, rcpt::smtp_rcpt},
 //! };
+//! use pimalaya_coroutine::{buffer::ReadBuffer, io::Io, net::Handle, pump::Pump};
 //!
 //! // Ready stream needed (TCP-connected, TLS-negociated, MAIL FROM accepted)
 //! let mut stream = TcpStream::connect("localhost:25").unwrap();
 //!
-//! let mut buf = [0u8; 4096];
-//!
 //! let mailbox = SmtpMailbox::try_from("alice@example.com").unwrap();
 //! let forward_path = SmtpForwardPath(mailbox);
-//! let mut coroutine = SmtpRcpt::new(forward_path, Vec::new());
-//! let mut arg = None;
+//! let coroutine = pin!(smtp_rcpt(Io::<Smtp>::new(), Handle(0), &forward_path, &[]));
+//! let buffer = ReadBuffer::new(4096, 128 * 1024);
+//! let mut pump = Pump::<Smtp, _, _>::new(coroutine, buffer);
 //!
-//! loop {
-//!     match coroutine.resume(arg.take()) {
-//!         SmtpCoroutineState::Yielded(SmtpYield::WantsWrite(bytes)) => {
+//! while let Some((ask, mut answer)) = pump.resume() {
+//!     match ask {
+//!         SmtpYield::Write((_, bytes)) => {
 //!             stream.write_all(&bytes).unwrap();
+//!             answer.reply(SmtpReply::Write(Ok(())));
 //!         }
-//!         SmtpCoroutineState::Yielded(SmtpYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
+//!         SmtpYield::Read((handle, _)) => {
+//!             let spare = answer.spare(handle).unwrap();
+//!             let n = stream.read(spare).unwrap();
+//!             answer.filled(handle, n);
 //!         }
-//!         SmtpCoroutineState::Complete(Ok(())) => break,
-//!         SmtpCoroutineState::Complete(Err(err)) => panic!("{err}"),
+//!         _ => unreachable!("RCPT TO only reads and writes"),
 //!     }
 //! }
+//!
+//! pump.output().unwrap();
 //! ```
-
-use core::fmt;
 
 use alloc::{
     string::{String, ToString},
     vec::Vec,
 };
 
-use bounded_static::IntoBoundedStatic;
 use log::debug;
 use thiserror::Error;
 
 use crate::{
-    coroutine::*,
+    coroutine::SmtpIo,
     rfc5321::{SmtpForwardPath, SmtpParameter, SmtpReplyCode},
-    send::*,
-    smtp_try,
+    send::{SmtpCommandSendError, smtp_command_send},
 };
+use pimalaya_coroutine::{io::Io, net::Handle};
 
 /// The RCPT TO command (RFC 5321 §4.1.1.3).
 pub struct SmtpRcptCommand<'a> {
@@ -93,71 +94,45 @@ pub enum SmtpRcptError {
     Send(#[from] SmtpCommandSendError),
 }
 
-/// I/O-free SMTP RCPT TO coroutine.
-pub struct SmtpRcpt {
-    state: State,
-}
-
-impl SmtpRcpt {
-    /// Pass an empty `parameters` vector for the bare `RCPT TO`
-    /// form; non-empty entries are appended after the forward path
-    /// (e.g. DSN `NOTIFY=`, `ORCPT=`).
-    pub fn new(forward_path: SmtpForwardPath<'_>, parameters: Vec<SmtpParameter<'_>>) -> Self {
-        let cmd = SmtpRcptCommand {
-            forward_path: forward_path.into_static(),
-            parameters: parameters.into_iter().map(|p| p.into_static()).collect(),
-        };
-
-        Self {
-            state: State::Send(SmtpCommandSend::new(cmd)),
-        }
+/// Sends `RCPT TO:<forward-path>`, with its ESMTP parameters when
+/// `parameters` is not empty (e.g. DSN `NOTIFY=`, `ORCPT=`).
+pub async fn smtp_rcpt<V: SmtpIo>(
+    io: Io<V>,
+    handle: Handle,
+    forward_path: &SmtpForwardPath<'_>,
+    parameters: &[SmtpParameter<'_>],
+) -> Result<(), SmtpRcptError> {
+    let command: Vec<u8> = SmtpRcptCommand {
+        forward_path: forward_path.clone(),
+        parameters: parameters.to_vec(),
     }
-}
+    .into();
 
-impl SmtpCoroutine for SmtpRcpt {
-    type Yield = SmtpYield;
-    type Return = Result<(), SmtpRcptError>;
+    let response = smtp_command_send(io, handle, &[&command]).await?;
 
-    fn resume(&mut self, arg: Option<&[u8]>) -> SmtpCoroutineState<Self::Yield, Self::Return> {
-        match &mut self.state {
-            State::Send(send) => {
-                let out = smtp_try!(send, arg);
-
-                if out.response.code == SmtpReplyCode::OK
-                    || out.response.code == SmtpReplyCode::USER_NOT_LOCAL_WILL_FORWARD
-                {
-                    debug!("rcpt to accepted");
-                    return SmtpCoroutineState::Complete(Ok(()));
-                }
-
-                let code = out.response.code.code();
-                let message = out.response.message();
-                SmtpCoroutineState::Complete(Err(SmtpRcptError::Rejected { code, message }))
-            }
-        }
+    if response.code == SmtpReplyCode::OK
+        || response.code == SmtpReplyCode::USER_NOT_LOCAL_WILL_FORWARD
+    {
+        debug!("rcpt to accepted");
+        return Ok(());
     }
-}
 
-enum State {
-    Send(SmtpCommandSend<SmtpRcptCommand<'static>>),
-}
-
-impl fmt::Display for State {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Send(_) => f.write_str("send rcpt to"),
-        }
-    }
+    let code = response.code.code();
+    let message = response.message();
+    Err(SmtpRcptError::Rejected { code, message })
 }
 
 #[cfg(test)]
 mod tests {
-    use alloc::vec::Vec;
-
     use crate::{
+        coroutine::{
+            Smtp,
+            script::{HANDLE, Step::*, script},
+        },
         rfc5321::{SmtpForwardPath, SmtpMailbox, rcpt::*},
         send::SmtpCommandSendError,
     };
+    use pimalaya_coroutine::io::Io;
 
     fn forward_path() -> SmtpForwardPath<'static> {
         SmtpForwardPath(SmtpMailbox::try_from("alice@example.com").unwrap())
@@ -165,31 +140,35 @@ mod tests {
 
     #[test]
     fn success_returns_ok() {
-        let mut rcpt = SmtpRcpt::new(forward_path(), Vec::new());
+        let path = forward_path();
+        let steps = [
+            Write(b"RCPT TO:<alice@example.com>\r\n"),
+            Read(b"250 recipient ok\r\n"),
+        ];
 
-        let bytes = expect_wants_write(&mut rcpt, None);
-        assert!(bytes.starts_with(b"RCPT TO:"));
-
-        expect_wants_read(&mut rcpt);
-        expect_complete_ok(&mut rcpt, b"250 recipient ok\r\n");
+        script(smtp_rcpt(Io::<Smtp>::new(), HANDLE, &path, &[]), &steps).unwrap();
     }
 
     #[test]
     fn forwarded_returns_ok() {
-        let mut rcpt = SmtpRcpt::new(forward_path(), Vec::new());
-        let _ = expect_wants_write(&mut rcpt, None);
-        expect_wants_read(&mut rcpt);
+        let path = forward_path();
+        let steps = [
+            Write(b"RCPT TO:<alice@example.com>\r\n"),
+            Read(b"251 user not local, forwarding\r\n"),
+        ];
 
-        expect_complete_ok(&mut rcpt, b"251 user not local, forwarding\r\n");
+        script(smtp_rcpt(Io::<Smtp>::new(), HANDLE, &path, &[]), &steps).unwrap();
     }
 
     #[test]
     fn rejected_returns_rejected_error() {
-        let mut rcpt = SmtpRcpt::new(forward_path(), Vec::new());
-        let _ = expect_wants_write(&mut rcpt, None);
-        expect_wants_read(&mut rcpt);
+        let path = forward_path();
+        let steps = [
+            Write(b"RCPT TO:<alice@example.com>\r\n"),
+            Read(b"550 no such user\r\n"),
+        ];
 
-        let err = expect_complete_err(&mut rcpt, b"550 no such user\r\n");
+        let err = script(smtp_rcpt(Io::<Smtp>::new(), HANDLE, &path, &[]), &steps).unwrap_err();
         let SmtpRcptError::Rejected { code, message } = err else {
             panic!("expected SmtpRcptError::Rejected, got {err:?}");
         };
@@ -199,42 +178,13 @@ mod tests {
 
     #[test]
     fn eof_returns_eof_error() {
-        let mut rcpt = SmtpRcpt::new(forward_path(), Vec::new());
-        let _ = expect_wants_write(&mut rcpt, None);
-        expect_wants_read(&mut rcpt);
+        let path = forward_path();
+        let steps = [Write(b"RCPT TO:<alice@example.com>\r\n"), Read(b"")];
 
-        let err = expect_complete_err(&mut rcpt, b"");
+        let err = script(smtp_rcpt(Io::<Smtp>::new(), HANDLE, &path, &[]), &steps).unwrap_err();
         assert!(matches!(
             err,
             SmtpRcptError::Send(SmtpCommandSendError::Eof)
         ));
-    }
-
-    fn expect_wants_write(cor: &mut SmtpRcpt, arg: Option<&[u8]>) -> Vec<u8> {
-        match cor.resume(arg) {
-            SmtpCoroutineState::Yielded(SmtpYield::WantsWrite(bytes)) => bytes,
-            state => panic!("expected WantsWrite, got {state:?}"),
-        }
-    }
-
-    fn expect_wants_read(cor: &mut SmtpRcpt) {
-        match cor.resume(None) {
-            SmtpCoroutineState::Yielded(SmtpYield::WantsRead) => {}
-            state => panic!("expected WantsRead, got {state:?}"),
-        }
-    }
-
-    fn expect_complete_ok(cor: &mut SmtpRcpt, reply: &[u8]) {
-        match cor.resume(Some(reply)) {
-            SmtpCoroutineState::Complete(Ok(())) => {}
-            state => panic!("expected Complete(Ok), got {state:?}"),
-        }
-    }
-
-    fn expect_complete_err(cor: &mut SmtpRcpt, reply: &[u8]) -> SmtpRcptError {
-        match cor.resume(Some(reply)) {
-            SmtpCoroutineState::Complete(Err(err)) => err,
-            state => panic!("expected Complete(Err), got {state:?}"),
-        }
     }
 }

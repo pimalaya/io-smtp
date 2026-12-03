@@ -5,76 +5,58 @@
 
 #![cfg(feature = "client")]
 
-use std::borrow::Cow;
+use std::pin::pin;
 
 use io_smtp::{
     coroutine::*,
-    rfc5321::{SmtpEhloDomain, SmtpGreeting, ehlo::*, greeting::*, noop::*, quit::*, rset::*},
+    rfc5321::{SmtpEhloDomain, ehlo::*, greeting::*, noop::*, quit::*, rset::*},
 };
+use pimalaya_coroutine::{buffer::*, io::*, net::*, pump::*};
 
-fn run_greeting(
-    response: &[u8],
-) -> SmtpCoroutineState<SmtpYield, Result<SmtpGreeting<'static>, SmtpGreetingGetError>> {
-    let mut coroutine = SmtpGreetingGet::new();
-    let mut arg: Option<&[u8]> = None;
+/// The stream every coroutine of these tests runs on.
+const HANDLE: Handle = Handle(0);
 
-    loop {
-        match coroutine.resume(arg.take()) {
-            SmtpCoroutineState::Yielded(SmtpYield::WantsRead) => arg = Some(response),
-            any => return any,
+/// Pumps `coroutine` to completion, answering its reads with `reads` in
+/// order, then with EOF once they run out, and accepting every write.
+fn run<F: Future>(coroutine: F, reads: &[&[u8]]) -> F::Output {
+    let coroutine = pin!(coroutine);
+    let mut pump = Pump::<Smtp, _, _>::new(coroutine, ReadBuffer::new(4096, 128 * 1024));
+    let mut reads = reads.iter();
+
+    while let Some((ask, mut answer)) = pump.resume() {
+        match ask {
+            SmtpYield::Read((handle, _)) => {
+                let chunk = reads.next().copied().unwrap_or_default();
+                let spare = answer.spare(handle).unwrap();
+                spare[..chunk.len()].copy_from_slice(chunk);
+                answer.filled(handle, chunk.len());
+            }
+            SmtpYield::Write(_) => answer.reply(SmtpReply::Write(Ok(()))),
+            _ => panic!("unexpected transport request"),
         }
     }
-}
 
-fn run_ehlo(
-    response: &[u8],
-    domain: SmtpEhloDomain<'_>,
-) -> SmtpCoroutineState<SmtpYield, Result<Vec<Cow<'static, str>>, SmtpEhloError>> {
-    let mut coroutine = SmtpEhlo::new(domain);
-    let mut arg: Option<&[u8]> = None;
-
-    loop {
-        match coroutine.resume(arg.take()) {
-            SmtpCoroutineState::Yielded(SmtpYield::WantsWrite(_)) => arg = None,
-            SmtpCoroutineState::Yielded(SmtpYield::WantsRead) => arg = Some(response),
-            any => return any,
-        }
-    }
+    pump.output()
 }
 
 #[test]
 fn greeting_220() {
     let response = b"220 smtp.example.com ESMTP ready\r\n";
 
-    match run_greeting(response) {
-        SmtpCoroutineState::Complete(Ok(greeting)) => {
-            assert_eq!(greeting.domain.as_ref(), "smtp.example.com");
-        }
+    match run(smtp_greeting_get(Io::<Smtp>::new(), HANDLE), &[response]) {
+        Ok(greeting) => assert_eq!(greeting.domain.as_ref(), "smtp.example.com"),
         any => panic!("unexpected result: {any:?}"),
     }
 }
 
+/// No CRLF: the coroutine asks for more bytes, then gets EOF, which
+/// must end in an error.
 #[test]
 fn greeting_incomplete_rejected() {
-    // NOTE: no CRLF: resume the coroutine until it asks for more
-    // bytes, then signal EOF to force an error terminal.
-    let mut coroutine = SmtpGreetingGet::new();
-    let mut arg: Option<&[u8]> = None;
-    let mut sent = false;
+    let response = b"220 smtp.example.com";
 
-    let result = loop {
-        match coroutine.resume(arg.take()) {
-            SmtpCoroutineState::Yielded(SmtpYield::WantsRead) if !sent => {
-                sent = true;
-                arg = Some(b"220 smtp.example.com");
-            }
-            SmtpCoroutineState::Yielded(SmtpYield::WantsRead) => arg = Some(b""),
-            any => break any,
-        }
-    };
-
-    match result {
-        SmtpCoroutineState::Complete(Err(_)) => {}
+    match run(smtp_greeting_get(Io::<Smtp>::new(), HANDLE), &[response]) {
+        Err(_) => {}
         any => panic!("expected error for incomplete greeting, got: {any:?}"),
     }
 }
@@ -84,8 +66,8 @@ fn ehlo_single_line() {
     let response = b"250 smtp.example.com\r\n";
     let domain = SmtpEhloDomain::try_from("localhost").unwrap();
 
-    match run_ehlo(response, domain) {
-        SmtpCoroutineState::Complete(Ok(capabilities)) => assert!(capabilities.is_empty()),
+    match run(smtp_ehlo(Io::<Smtp>::new(), HANDLE, &domain), &[response]) {
+        Ok(capabilities) => assert!(capabilities.is_empty()),
         any => panic!("unexpected result: {any:?}"),
     }
 }
@@ -98,8 +80,8 @@ fn ehlo_with_capabilities() {
                      250 ENHANCEDSTATUSCODES\r\n";
     let domain = SmtpEhloDomain::try_from("localhost").unwrap();
 
-    match run_ehlo(response, domain) {
-        SmtpCoroutineState::Complete(Ok(capabilities)) => assert_eq!(capabilities.len(), 3),
+    match run(smtp_ehlo(Io::<Smtp>::new(), HANDLE, &domain), &[response]) {
+        Ok(capabilities) => assert_eq!(capabilities.len(), 3),
         any => panic!("unexpected result: {any:?}"),
     }
 }
@@ -107,59 +89,20 @@ fn ehlo_with_capabilities() {
 #[test]
 fn noop_ok() {
     let response = b"250 OK\r\n";
-    let mut coroutine = SmtpNoop::new();
-    let mut arg: Option<&[u8]> = None;
-
-    let result = loop {
-        match coroutine.resume(arg.take()) {
-            SmtpCoroutineState::Yielded(SmtpYield::WantsWrite(_)) => arg = None,
-            SmtpCoroutineState::Yielded(SmtpYield::WantsRead) => arg = Some(response),
-            any => break any,
-        }
-    };
-
-    assert!(matches!(
-        result,
-        SmtpCoroutineState::<SmtpYield, Result<(), SmtpNoopError>>::Complete(Ok(()))
-    ));
+    let result: Result<(), SmtpNoopError> = run(smtp_noop(Io::<Smtp>::new(), HANDLE), &[response]);
+    assert!(matches!(result, Ok(())));
 }
 
 #[test]
 fn quit_ok() {
     let response = b"221 Bye\r\n";
-    let mut coroutine = SmtpQuit::new();
-    let mut arg: Option<&[u8]> = None;
-
-    let result = loop {
-        match coroutine.resume(arg.take()) {
-            SmtpCoroutineState::Yielded(SmtpYield::WantsWrite(_)) => arg = None,
-            SmtpCoroutineState::Yielded(SmtpYield::WantsRead) => arg = Some(response),
-            any => break any,
-        }
-    };
-
-    assert!(matches!(
-        result,
-        SmtpCoroutineState::<SmtpYield, Result<(), SmtpQuitError>>::Complete(Ok(()))
-    ));
+    let result: Result<(), SmtpQuitError> = run(smtp_quit(Io::<Smtp>::new(), HANDLE), &[response]);
+    assert!(matches!(result, Ok(())));
 }
 
 #[test]
 fn rset_ok() {
     let response = b"250 OK\r\n";
-    let mut coroutine = SmtpRset::new();
-    let mut arg: Option<&[u8]> = None;
-
-    let result = loop {
-        match coroutine.resume(arg.take()) {
-            SmtpCoroutineState::Yielded(SmtpYield::WantsWrite(_)) => arg = None,
-            SmtpCoroutineState::Yielded(SmtpYield::WantsRead) => arg = Some(response),
-            any => break any,
-        }
-    };
-
-    assert!(matches!(
-        result,
-        SmtpCoroutineState::<SmtpYield, Result<(), SmtpRsetError>>::Complete(Ok(()))
-    ));
+    let result: Result<(), SmtpRsetError> = run(smtp_rset(Io::<Smtp>::new(), HANDLE), &[response]);
+    assert!(matches!(result, Ok(())));
 }

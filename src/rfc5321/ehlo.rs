@@ -7,40 +7,41 @@
 //! use std::{
 //!     io::{Read, Write},
 //!     net::TcpStream,
+//!     pin::pin,
 //! };
 //!
 //! use io_smtp::{
-//!     coroutine::{SmtpCoroutine, SmtpCoroutineState, SmtpYield},
-//!     rfc5321::{SmtpEhloDomain, ehlo::SmtpEhlo},
+//!     coroutine::{Smtp, SmtpReply, SmtpYield},
+//!     rfc5321::{SmtpEhloDomain, ehlo::smtp_ehlo},
 //! };
+//! use pimalaya_coroutine::{buffer::ReadBuffer, io::Io, net::Handle, pump::Pump};
 //!
 //! // Ready stream needed (TCP-connected, TLS-negociated, greeting consumed)
 //! let mut stream = TcpStream::connect("localhost:25").unwrap();
 //!
-//! let mut buf = [0u8; 4096];
-//!
 //! let domain = SmtpEhloDomain::try_from("example.com").unwrap();
-//! let mut coroutine = SmtpEhlo::new(domain);
-//! let mut arg = None;
+//! let coroutine = pin!(smtp_ehlo(Io::<Smtp>::new(), Handle(0), &domain));
+//! let buffer = ReadBuffer::new(4096, 128 * 1024);
+//! let mut pump = Pump::<Smtp, _, _>::new(coroutine, buffer);
 //!
-//! let capabilities = loop {
-//!     match coroutine.resume(arg.take()) {
-//!         SmtpCoroutineState::Yielded(SmtpYield::WantsWrite(bytes)) => {
+//! while let Some((ask, mut answer)) = pump.resume() {
+//!     match ask {
+//!         SmtpYield::Write((_, bytes)) => {
 //!             stream.write_all(&bytes).unwrap();
+//!             answer.reply(SmtpReply::Write(Ok(())));
 //!         }
-//!         SmtpCoroutineState::Yielded(SmtpYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
+//!         SmtpYield::Read((handle, _)) => {
+//!             let spare = answer.spare(handle).unwrap();
+//!             let n = stream.read(spare).unwrap();
+//!             answer.filled(handle, n);
 //!         }
-//!         SmtpCoroutineState::Complete(Ok(caps)) => break caps,
-//!         SmtpCoroutineState::Complete(Err(err)) => panic!("{err}"),
+//!         _ => unreachable!("EHLO only reads and writes"),
 //!     }
-//! };
+//! }
 //!
+//! let capabilities = pump.output().unwrap();
 //! println!("{capabilities:?}");
 //! ```
-
-use core::{fmt, mem};
 
 use alloc::{
     borrow::Cow,
@@ -53,10 +54,13 @@ use log::{debug, trace};
 use thiserror::Error;
 
 use crate::{
-    coroutine::*,
-    rfc5321::{SmtpEhloDomain, SmtpEhloResponse, SmtpReplyCode, SmtpResponse},
-    send::SMTP_MAX_REPLY_LEN,
-    utils::{escape_byte_string, parsers::format_rich_errors},
+    coroutine::SmtpIo,
+    rfc5321::{SmtpEhloDomain, SmtpEhloResponse, SmtpReplyCode},
+    send::{SmtpCommandSendError, response_read},
+};
+use pimalaya_coroutine::{
+    io::Io,
+    net::{Handle, NetError},
 };
 
 /// The EHLO command (RFC 5321 §4.1.1.1).
@@ -94,126 +98,60 @@ pub enum SmtpEhloError {
     /// The reply could not be parsed as an SMTP reply.
     #[error("SMTP EHLO failed: parse error: {0}")]
     ParseResponse(String),
+    /// The host failed a network request.
+    #[error("SMTP EHLO failed: {0}")]
+    Net(#[from] NetError),
 }
 
-/// I/O-free SMTP EHLO coroutine.
-pub struct SmtpEhlo {
-    state: State,
-    wants_write: Option<Vec<u8>>,
-    wants_read: bool,
-    buf: Vec<u8>,
-}
-
-impl SmtpEhlo {
-    /// Creates the coroutine from the client identity sent to the
-    /// server.
-    pub fn new(domain: SmtpEhloDomain<'_>) -> Self {
-        let bytes = SmtpEhloCommand {
-            domain: domain.into_static(),
-        }
-        .into();
-
-        Self {
-            state: State::Write,
-            wants_write: Some(bytes),
-            wants_read: false,
-            buf: Vec::new(),
-        }
+/// Sends `EHLO <domain>` and returns the capability lines.
+pub async fn smtp_ehlo<V: SmtpIo>(
+    io: Io<V>,
+    handle: Handle,
+    domain: &SmtpEhloDomain<'_>,
+) -> Result<Vec<Cow<'static, str>>, SmtpEhloError> {
+    let command: Vec<u8> = SmtpEhloCommand {
+        domain: domain.clone(),
     }
-}
+    .into();
 
-impl SmtpCoroutine for SmtpEhlo {
-    type Yield = SmtpYield;
-    type Return = Result<Vec<Cow<'static, str>>, SmtpEhloError>;
+    io.write(handle, &[&command]).await?;
+    debug!("ehlo sent, awaiting response");
 
-    fn resume(&mut self, mut arg: Option<&[u8]>) -> SmtpCoroutineState<Self::Yield, Self::Return> {
-        loop {
-            if let Some(bytes) = self.wants_write.take() {
-                self.state = State::Read;
-                debug!("ehlo sent, awaiting response");
-                return SmtpCoroutineState::Yielded(SmtpYield::WantsWrite(bytes));
-            }
-
-            if mem::take(&mut self.wants_read) {
-                return SmtpCoroutineState::Yielded(SmtpYield::WantsRead);
-            }
-
-            match &mut self.state {
-                State::Write => unreachable!("Write state handled above"),
-                State::Read => match arg.take() {
-                    Some(&[]) => {
-                        return SmtpCoroutineState::Complete(Err(SmtpEhloError::Eof));
-                    }
-                    Some(data) => {
-                        trace!("read bytes: {}", escape_byte_string(data));
-                        self.buf.extend_from_slice(data);
-
-                        if self.buf.len() > SMTP_MAX_REPLY_LEN {
-                            let err = SmtpEhloError::TooLarge(SMTP_MAX_REPLY_LEN);
-                            return SmtpCoroutineState::Complete(Err(err));
-                        }
-
-                        if !SmtpEhloResponse::is_complete(&self.buf) {
-                            self.wants_read = true;
-                            continue;
-                        }
-
-                        self.state = State::Parse;
-                        debug!("ehlo response complete, parsing");
-                    }
-                    None => {
-                        self.wants_read = true;
-                    }
-                },
-                State::Parse => {
-                    return match SmtpResponse::parse(&self.buf) {
-                        Ok(response) if response.code == SmtpReplyCode::OK => {
-                            let response = SmtpEhloResponse::from_response(response);
-                            let capabilities = response.into_static().capabilities;
-                            let _ = mem::take(&mut self.buf);
-                            debug!("ehlo response parsed");
-                            trace!("{capabilities:?}");
-                            SmtpCoroutineState::Complete(Ok(capabilities))
-                        }
-                        Ok(response) => {
-                            let code = response.code.code();
-                            let message = response.message();
-                            debug!("ehlo rejected");
-                            let err = SmtpEhloError::Rejected { code, message };
-                            SmtpCoroutineState::Complete(Err(err))
-                        }
-                        Err(errors) => {
-                            let reason = format_rich_errors(errors);
-                            SmtpCoroutineState::Complete(Err(SmtpEhloError::ParseResponse(reason)))
-                        }
-                    };
-                }
-            }
+    let response = match response_read(io, handle, SmtpEhloResponse::is_complete).await {
+        Ok(response) => response,
+        Err(SmtpCommandSendError::Eof) => return Err(SmtpEhloError::Eof),
+        Err(SmtpCommandSendError::TooLarge(n)) => return Err(SmtpEhloError::TooLarge(n)),
+        Err(SmtpCommandSendError::ParseResponse(reason)) => {
+            return Err(SmtpEhloError::ParseResponse(reason));
         }
-    }
-}
+        Err(SmtpCommandSendError::Net(err)) => return Err(SmtpEhloError::Net(err)),
+    };
 
-enum State {
-    Write,
-    Read,
-    Parse,
-}
-
-impl fmt::Display for State {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Write => f.write_str("send ehlo"),
-            Self::Read => f.write_str("read ehlo response"),
-            Self::Parse => f.write_str("parse ehlo response"),
-        }
+    if response.code != SmtpReplyCode::OK {
+        let code = response.code.code();
+        let message = response.message();
+        debug!("ehlo rejected");
+        return Err(SmtpEhloError::Rejected { code, message });
     }
+
+    let response = SmtpEhloResponse::from_response(response);
+    let capabilities = response.into_static().capabilities;
+    debug!("ehlo response parsed");
+    trace!("{capabilities:?}");
+    Ok(capabilities)
 }
 
 #[cfg(test)]
 mod tests {
-    use alloc::{borrow::Cow, vec::Vec};
-
-    use crate::rfc5321::{SmtpEhloDomain, ehlo::*};
+    use crate::{
+        coroutine::{
+            Smtp,
+            script::{HANDLE, Step::*, script},
+        },
+        rfc5321::{SmtpEhloDomain, ehlo::*},
+        send::SMTP_MAX_REPLY_LEN,
+    };
+    use pimalaya_coroutine::{io::Io, net::NetError};
 
     fn ehlo_domain() -> SmtpEhloDomain<'static> {
         SmtpEhloDomain::try_from("example.com").unwrap()
@@ -221,83 +159,78 @@ mod tests {
 
     #[test]
     fn single_line_success_returns_empty_capabilities() {
-        let mut ehlo = SmtpEhlo::new(ehlo_domain());
+        let domain = ehlo_domain();
+        let steps = [
+            Write(b"EHLO example.com\r\n"),
+            Read(b"250 server.example.com\r\n"),
+        ];
 
-        let bytes = expect_wants_write(&mut ehlo, None);
-        assert_eq!(bytes, b"EHLO example.com\r\n");
-
-        expect_wants_read(&mut ehlo);
-        let caps = expect_complete_ok(&mut ehlo, b"250 server.example.com\r\n");
+        let caps = script(smtp_ehlo(Io::<Smtp>::new(), HANDLE, &domain), &steps).unwrap();
         assert!(caps.is_empty());
     }
 
+    /// The reply comes in two reads, the first one filling the scripted
+    /// buffer's 64 bytes of first capacity.
     #[test]
     fn multi_line_success_returns_capabilities() {
-        let mut ehlo = SmtpEhlo::new(ehlo_domain());
-        let _ = expect_wants_write(&mut ehlo, None);
-        expect_wants_read(&mut ehlo);
-
+        let domain = ehlo_domain();
         let reply = b"250-server.example.com\r\n250-AUTH PLAIN LOGIN\r\n250 SIZE 10485760\r\n";
-        let caps = expect_complete_ok(&mut ehlo, reply);
+        let (head, tail) = reply.split_at(64);
+        let steps = [Write(b"EHLO example.com\r\n"), Read(head), Read(tail)];
+
+        let caps = script(smtp_ehlo(Io::<Smtp>::new(), HANDLE, &domain), &steps).unwrap();
         assert_eq!(caps.len(), 2);
         assert!(caps.iter().any(|c| c.as_ref() == "AUTH PLAIN LOGIN"));
         assert!(caps.iter().any(|c| c.as_ref() == "SIZE 10485760"));
     }
 
+    /// The line is 64 bytes, the scripted buffer's first capacity, so
+    /// every read fits the free space while the buffer doubles.
     #[test]
     fn endless_response_returns_too_large() {
-        let mut ehlo = SmtpEhlo::new(ehlo_domain());
-        let _ = expect_wants_write(&mut ehlo, None);
-        let line = [b"250-".as_slice(), &[b'x'; 1018], b"\r\n"].concat();
-        let mut arg = None;
+        let domain = ehlo_domain();
+        let line = [b"250-".as_slice(), &[b'x'; 58], b"\r\n"].concat();
+        let steps = [Write(b"EHLO example.com\r\n"), ReadForever(&line)];
 
-        let err = (0..100)
-            .find_map(|_| match ehlo.resume(arg.take()) {
-                SmtpCoroutineState::Yielded(SmtpYield::WantsRead) => {
-                    arg = Some(line.as_slice());
-                    None
-                }
-                SmtpCoroutineState::Complete(Err(err)) => Some(err),
-                state => panic!("expected WantsRead or Complete(Err), got {state:?}"),
-            })
-            .expect("the reply never hit the limit");
-
+        let err = script(smtp_ehlo(Io::<Smtp>::new(), HANDLE, &domain), &steps).unwrap_err();
         assert!(matches!(err, SmtpEhloError::TooLarge(SMTP_MAX_REPLY_LEN)));
     }
 
     #[test]
     fn incomplete_response_re_yields_read() {
-        let mut ehlo = SmtpEhlo::new(ehlo_domain());
-        let _ = expect_wants_write(&mut ehlo, None);
-        expect_wants_read(&mut ehlo);
+        let domain = ehlo_domain();
+        let steps = [
+            Write(b"EHLO example.com\r\n"),
+            Read(b"250-server.example.com\r\n250-AUTH PLAIN"),
+            Read(b"\r\n250 SIZE 10485760\r\n"),
+        ];
 
-        match ehlo.resume(Some(b"250-server.example.com\r\n250-AUTH PLAIN")) {
-            SmtpCoroutineState::Yielded(SmtpYield::WantsRead) => {}
-            state => panic!("expected WantsRead, got {state:?}"),
-        }
+        let caps = script(smtp_ehlo(Io::<Smtp>::new(), HANDLE, &domain), &steps).unwrap();
+        assert_eq!(caps, ["AUTH PLAIN", "SIZE 10485760"]);
     }
 
     #[test]
     fn server_name_outside_the_grammar_returns_capabilities() {
-        for name in ["[192.0.2.1]", "mail_gw.corp.local", "mail.example.org."] {
-            let mut ehlo = SmtpEhlo::new(ehlo_domain());
-            let _ = expect_wants_write(&mut ehlo, None);
-            expect_wants_read(&mut ehlo);
+        let domain = ehlo_domain();
 
+        for name in ["[192.0.2.1]", "mail_gw.corp.local", "mail.example.org."] {
             let reply = [b"250-", name.as_bytes(), b" Hello\r\n250 PIPELINING\r\n"].concat();
-            let caps = expect_complete_ok(&mut ehlo, &reply);
+            let steps = [Write(b"EHLO example.com\r\n"), Read(&reply)];
+
+            let caps = script(smtp_ehlo(Io::<Smtp>::new(), HANDLE, &domain), &steps).unwrap();
             assert_eq!(caps, ["PIPELINING"]);
         }
     }
 
     #[test]
     fn refused_ehlo_returns_rejected_error() {
-        let mut ehlo = SmtpEhlo::new(ehlo_domain());
-        let _ = expect_wants_write(&mut ehlo, None);
-        expect_wants_read(&mut ehlo);
+        let domain = ehlo_domain();
+        let steps = [
+            Write(b"EHLO example.com\r\n"),
+            Read(b"550-Access denied\r\n550 Invalid HELO name\r\n"),
+        ];
 
-        let reply = b"550-Access denied\r\n550 Invalid HELO name\r\n";
-        let err = expect_complete_err(&mut ehlo, reply);
+        let err = script(smtp_ehlo(Io::<Smtp>::new(), HANDLE, &domain), &steps).unwrap_err();
         let SmtpEhloError::Rejected { code, message } = err else {
             panic!("expected SmtpEhloError::Rejected, got {err:?}");
         };
@@ -307,49 +240,42 @@ mod tests {
 
     #[test]
     fn parse_error_returns_parse_error() {
-        let mut ehlo = SmtpEhlo::new(ehlo_domain());
-        let _ = expect_wants_write(&mut ehlo, None);
-        expect_wants_read(&mut ehlo);
+        let domain = ehlo_domain();
+        let steps = [
+            Write(b"EHLO example.com\r\n"),
+            Read(b"999 not a reply code\r\n"),
+        ];
 
-        let err = expect_complete_err(&mut ehlo, b"999 not a reply code\r\n");
+        let err = script(smtp_ehlo(Io::<Smtp>::new(), HANDLE, &domain), &steps).unwrap_err();
         assert!(matches!(err, SmtpEhloError::ParseResponse(_)));
     }
 
     #[test]
     fn eof_returns_eof_error() {
-        let mut ehlo = SmtpEhlo::new(ehlo_domain());
-        let _ = expect_wants_write(&mut ehlo, None);
-        expect_wants_read(&mut ehlo);
+        let domain = ehlo_domain();
+        let steps = [Write(b"EHLO example.com\r\n"), Read(b"")];
 
-        let err = expect_complete_err(&mut ehlo, b"");
+        let err = script(smtp_ehlo(Io::<Smtp>::new(), HANDLE, &domain), &steps).unwrap_err();
         assert!(matches!(err, SmtpEhloError::Eof));
     }
 
-    fn expect_wants_write(cor: &mut SmtpEhlo, arg: Option<&[u8]>) -> Vec<u8> {
-        match cor.resume(arg) {
-            SmtpCoroutineState::Yielded(SmtpYield::WantsWrite(bytes)) => bytes,
-            state => panic!("expected WantsWrite, got {state:?}"),
-        }
+    #[test]
+    fn a_failed_write_returns_net_error() {
+        let steps = [Fail(NetError::Interrupted)];
+
+        let domain = ehlo_domain();
+        let ehlo = smtp_ehlo(Io::<Smtp>::new(), HANDLE, &domain);
+        let err = script(ehlo, &steps).unwrap_err();
+        assert!(matches!(err, SmtpEhloError::Net(NetError::Interrupted)));
     }
 
-    fn expect_wants_read(cor: &mut SmtpEhlo) {
-        match cor.resume(None) {
-            SmtpCoroutineState::Yielded(SmtpYield::WantsRead) => {}
-            state => panic!("expected WantsRead, got {state:?}"),
-        }
-    }
+    #[test]
+    fn a_failed_read_returns_net_error() {
+        let steps = [Write(b"EHLO example.com\r\n"), Fail(NetError::TimedOut)];
 
-    fn expect_complete_ok(cor: &mut SmtpEhlo, reply: &[u8]) -> Vec<Cow<'static, str>> {
-        match cor.resume(Some(reply)) {
-            SmtpCoroutineState::Complete(Ok(value)) => value,
-            state => panic!("expected Complete(Ok), got {state:?}"),
-        }
-    }
-
-    fn expect_complete_err(cor: &mut SmtpEhlo, reply: &[u8]) -> SmtpEhloError {
-        match cor.resume(Some(reply)) {
-            SmtpCoroutineState::Complete(Err(err)) => err,
-            state => panic!("expected Complete(Err), got {state:?}"),
-        }
+        let domain = ehlo_domain();
+        let ehlo = smtp_ehlo(Io::<Smtp>::new(), HANDLE, &domain);
+        let err = script(ehlo, &steps).unwrap_err();
+        assert!(matches!(err, SmtpEhloError::Net(NetError::TimedOut)));
     }
 }

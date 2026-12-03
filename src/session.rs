@@ -9,7 +9,7 @@
 //! all of that in a std client would put it out of reach of every other
 //! runtime, so it lives here as a coroutine instead.
 //!
-//! Unlike a command coroutine, [`SmtpSessionOpen`] yields transport
+//! Unlike a command coroutine, [`smtp_session_open`] yields transport
 //! requests as well as reads and writes: connect this socket, upgrade
 //! that one to TLS. The caller answers them with whatever sockets its
 //! runtime has, and inherits the ordering for free. A caller that skips
@@ -26,13 +26,20 @@
 //! use std::{
 //!     io::{Read, Write},
 //!     net::TcpStream,
+//!     pin::pin,
 //! };
 //!
 //! use io_sasl::rfc4616::plain::SaslPlainCreds;
 //! use io_smtp::{
-//!     coroutine::{SmtpCoroutine, SmtpCoroutineState},
+//!     coroutine::{Smtp, SmtpReply, SmtpYield},
 //!     rfc5321::SmtpEhloDomain,
-//!     session::{SmtpSessionOpen, SmtpSessionOpenOptions, SmtpSessionOpenYield, SmtpSessionTransport},
+//!     session::{SmtpSessionOpenOptions, SmtpSessionTransport, smtp_session_open},
+//! };
+//! use pimalaya_coroutine::{
+//!     buffer::ReadBuffer,
+//!     io::Io,
+//!     net::{Handle, NetEndpoint},
+//!     pump::Pump,
 //! };
 //!
 //! let transport = SmtpSessionTransport::Tcp {
@@ -48,45 +55,38 @@
 //!     passwd: String::from("secret").into(),
 //! };
 //!
-//! let mut coroutine = SmtpSessionOpen::new(
-//!     transport,
-//!     domain,
-//!     Some(sasl),
-//!     SmtpSessionOpenOptions::default(),
-//! );
-//!
+//! let opts = SmtpSessionOpenOptions::default();
+//! let coroutine = pin!(smtp_session_open(Io::<Smtp>::new(), &transport, &domain, Some(sasl), &opts));
+//! let buffer = ReadBuffer::new(4096, 128 * 1024);
+//! let mut pump = Pump::<Smtp, _, _>::new(coroutine, buffer);
 //! let mut stream: Option<TcpStream> = None;
-//! let mut buf = [0u8; 4096];
-//! let mut arg = None;
 //!
-//! let session = loop {
-//!     match coroutine.resume(arg.take()) {
-//!         SmtpCoroutineState::Yielded(SmtpSessionOpenYield::WantsTcpConnect { host, port }) => {
+//! while let Some((ask, mut answer)) = pump.resume() {
+//!     match ask {
+//!         SmtpYield::Connect(NetEndpoint::Tcp { host, port }) => {
 //!             stream = Some(TcpStream::connect((host.as_str(), port)).unwrap());
+//!             answer.reply(SmtpReply::Connect(Ok(Handle(0))));
 //!         }
-//!         SmtpCoroutineState::Yielded(SmtpSessionOpenYield::WantsWrite(bytes)) => {
+//!         SmtpYield::Write((_, bytes)) => {
 //!             stream.as_mut().unwrap().write_all(&bytes).unwrap();
+//!             answer.reply(SmtpReply::Write(Ok(())));
 //!         }
-//!         SmtpCoroutineState::Yielded(SmtpSessionOpenYield::WantsRead) => {
-//!             let n = stream.as_mut().unwrap().read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
+//!         SmtpYield::Read((handle, _)) => {
+//!             let n = stream.as_mut().unwrap().read(answer.spare(handle).unwrap()).unwrap();
+//!             answer.filled(handle, n);
 //!         }
-//!         SmtpCoroutineState::Yielded(yielded) => panic!("unexpected {yielded:?} over plain TCP"),
-//!         SmtpCoroutineState::Complete(Ok(session)) => break session,
-//!         SmtpCoroutineState::Complete(Err(err)) => panic!("{err}"),
+//!         _ => unreachable!("plain TCP without STARTTLS"),
 //!     }
-//! };
+//! }
 //!
+//! let (_handle, session) = pump.output().unwrap();
 //! println!("{:?}", session.capabilities);
 //! ```
 
-use core::fmt;
-
 #[cfg(feature = "url")]
 use alloc::string::ToString;
-use alloc::{borrow::Cow, boxed::Box, string::String, vec, vec::Vec};
+use alloc::{borrow::Cow, string::String, vec, vec::Vec};
 
-use bounded_static::IntoBoundedStatic;
 #[cfg(feature = "scram")]
 use io_sasl::rfc5802::SaslScramOptions;
 use io_sasl::{
@@ -105,12 +105,15 @@ use url::{Host, Url};
 #[cfg(feature = "scram")]
 use crate::rfc7677::auth_scram_sha_256::*;
 use crate::{
-    coroutine::*,
+    coroutine::{SmtpIo, SmtpSessionIo},
     rfc3207::starttls::*,
     rfc5321::{SmtpEhloDomain, ehlo::*, greeting::*},
     rfc7628::auth_oauthbearer::*,
     sasl::{auth_anonymous::*, auth_login::*, auth_plain::*, auth_xoauth2::*},
-    smtp_try,
+};
+use pimalaya_coroutine::{
+    io::Io,
+    net::{Handle, NetEndpoint, NetError},
 };
 
 /// Failure causes while opening an SMTP session.
@@ -134,6 +137,9 @@ pub enum SmtpSessionOpenError {
     /// caller learns which of its credentials this crate cannot use.
     #[error("{} SASL mechanism is not supported by this crate", .0.as_str())]
     UnsupportedMechanism(SaslMechanism),
+    /// The host failed to connect or to upgrade the stream to TLS.
+    #[error("SMTP session failed: {0}")]
+    Net(#[from] NetError),
     /// The URL carries no host to connect to.
     #[cfg(feature = "url")]
     #[error("SMTP URL `{0}` has no host")]
@@ -238,7 +244,7 @@ impl SmtpSessionTransport {
     }
 }
 
-/// Policy options for [`SmtpSessionOpen::new`].
+/// Policy options for [`smtp_session_open`].
 ///
 /// The default upgrades nothing, which is what an `smtps://` transport
 /// and a local socket proxy both want.
@@ -265,293 +271,132 @@ pub struct SmtpSessionOpenData {
     pub capabilities: Vec<Cow<'static, str>>,
 }
 
-/// Requests emitted while opening a session.
+/// Opens an SMTP session: connects as `transport` says, reads the
+/// greeting, sends EHLO, upgrades with STARTTLS and sends EHLO again
+/// when `opts.starttls`, then authenticates with `sasl`.
 ///
-/// The three connect variants and the upgrade are what set this
-/// coroutine apart from a command coroutine: the caller answers them
-/// with its own sockets, whatever the runtime.
-#[derive(Debug)]
-pub enum SmtpSessionOpenYield {
-    /// The caller opens a plain TCP connection and resumes.
-    WantsTcpConnect {
-        /// The server host name.
-        host: String,
-        /// The server port.
-        port: u16,
-    },
-    /// The caller opens a TLS connection and resumes.
-    WantsTlsConnect {
-        /// The server host name, also the certificate name to verify.
-        host: String,
-        /// The server port.
-        port: u16,
-    },
-    /// The caller connects to the unix socket at this path and resumes.
-    WantsUnixConnect(String),
-    /// The caller upgrades the open connection to TLS and resumes.
-    ///
-    /// Emitted only once the STARTTLS exchange completed cleanly; the
-    /// coroutine refuses the upgrade itself when the server appended
-    /// bytes to its 220 reply.
-    WantsTlsUpgrade,
-    /// The caller reads from its stream and resumes with the bytes.
-    WantsRead,
-    /// The caller writes the given bytes to its stream and resumes.
-    WantsWrite(Vec<u8>),
+/// The connect and the upgrade are requests like reads and writes: the
+/// host answers them with its own sockets and inherits the ordering.
+/// EHLO is sent again over TLS because RFC 3207 §4.2 invalidates the
+/// capabilities learnt before, and the upgrade is refused when the
+/// server sent bytes past its 220 reply. `sasl` of `None` stops after
+/// EHLO, which is what a pre-authenticated socket proxy wants. A SCRAM
+/// exchange draws nothing: its nonce travels with the credentials.
+pub async fn smtp_session_open<V: SmtpSessionIo>(
+    io: Io<V>,
+    transport: &SmtpSessionTransport,
+    domain: &SmtpEhloDomain<'_>,
+    sasl: Option<impl Into<Sasl>>,
+    opts: &SmtpSessionOpenOptions,
+) -> Result<(Handle, SmtpSessionOpenData), SmtpSessionOpenError> {
+    let endpoint = match transport {
+        SmtpSessionTransport::Tcp { host, port } => NetEndpoint::Tcp {
+            host: host.clone(),
+            port: *port,
+        },
+        SmtpSessionTransport::Tls { .. } if opts.starttls => {
+            return Err(SmtpSessionOpenError::StartTlsOverTls);
+        }
+        SmtpSessionTransport::Tls { host, port } => NetEndpoint::Tls {
+            host: host.clone(),
+            port: *port,
+        },
+        SmtpSessionTransport::Unix(path) => NetEndpoint::Unix(path.clone()),
+    };
+
+    debug!("open connection");
+    let handle = io.connect(endpoint).await?;
+
+    debug!("read greeting");
+    smtp_greeting_get(io, handle).await?;
+
+    debug!("send ehlo");
+    let mut capabilities = smtp_ehlo(io, handle, domain).await?;
+
+    if opts.starttls {
+        debug!("send starttls");
+
+        if smtp_start_tls(io, handle).await? > 0 {
+            return Err(SmtpSessionOpenError::StartTlsInjection);
+        }
+
+        io.tls_upgrade(handle).await?;
+
+        debug!("send ehlo over tls");
+        capabilities = smtp_ehlo(io, handle, domain).await?;
+    }
+
+    if let Some(sasl) = sasl {
+        auth(io, handle, sasl.into(), domain, opts).await?;
+    }
+
+    Ok((handle, SmtpSessionOpenData { capabilities }))
 }
 
-impl From<SmtpYield> for SmtpSessionOpenYield {
-    fn from(y: SmtpYield) -> Self {
-        match y {
-            SmtpYield::WantsRead => Self::WantsRead,
-            SmtpYield::WantsWrite(bytes) => Self::WantsWrite(bytes),
+/// Runs the exchange of the mechanism the credentials name.
+#[cfg_attr(not(feature = "scram"), allow(unused_variables))]
+async fn auth<V: SmtpIo>(
+    io: Io<V>,
+    handle: Handle,
+    sasl: Sasl,
+    domain: &SmtpEhloDomain<'_>,
+    opts: &SmtpSessionOpenOptions,
+) -> Result<(), SmtpSessionOpenError> {
+    debug!("authenticate with {}", sasl.mechanism().as_str());
+
+    match sasl {
+        Sasl::Anonymous(SaslAnonymousCreds { message }) => {
+            let opts = SmtpAuthAnonymousOptions::default();
+            smtp_auth_anonymous(io, handle, message.as_deref(), domain, &opts).await?;
+        }
+        Sasl::Login(SaslLoginCreds { username, password }) => {
+            let opts = SmtpAuthLoginOptions::default();
+            smtp_auth_login(io, handle, &username, &password, domain, &opts).await?;
+        }
+        Sasl::Plain(SaslPlainCreds {
+            authzid,
+            authcid,
+            passwd,
+        }) => {
+            let opts = SmtpAuthPlainOptions::default();
+            let authzid = authzid.as_deref();
+            smtp_auth_plain(io, handle, authzid, &authcid, &passwd, domain, &opts).await?;
+        }
+        Sasl::Oauthbearer(SaslOauthbearerCreds {
+            username,
+            host,
+            port,
+            token,
+        }) => {
+            let opts = SmtpAuthOauthbearerOptions::default();
+            smtp_auth_oauthbearer(io, handle, &username, &host, port, &token, domain, &opts)
+                .await?;
+        }
+        Sasl::Xoauth2(SaslXoauth2Creds { username, token }) => {
+            let opts = SmtpAuthXoauth2Options::default();
+            smtp_auth_xoauth2(io, handle, &username, &token, domain, &opts).await?;
+        }
+        #[cfg(feature = "scram")]
+        Sasl::ScramSha256(creds) => {
+            let scram = SaslScramOptions {
+                min_iterations: opts.scram_min_iterations,
+                max_iterations: opts.scram_max_iterations,
+            };
+
+            let opts = SmtpAuthScramSha256Options {
+                scram,
+                ..Default::default()
+            };
+
+            smtp_auth_scram_sha256(io, handle, creds, domain, &opts).await?;
+        }
+        sasl => {
+            let mechanism = sasl.mechanism();
+            return Err(SmtpSessionOpenError::UnsupportedMechanism(mechanism));
         }
     }
-}
 
-/// I/O-free SMTP session-opening coroutine.
-pub struct SmtpSessionOpen {
-    state: State,
-    transport: SmtpSessionTransport,
-    domain: SmtpEhloDomain<'static>,
-    sasl: Option<Sasl>,
-    capabilities: Vec<Cow<'static, str>>,
-    opts: SmtpSessionOpenOptions,
-}
-
-impl SmtpSessionOpen {
-    /// Builds a session-opening coroutine reaching `transport`,
-    /// identifying itself with `domain` and authenticating with `sasl`.
-    ///
-    /// `sasl` of `None` stops after the EHLO exchange, which is what a
-    /// pre-authenticated socket proxy wants. A SCRAM exchange draws
-    /// nothing here: its client nonce travels with the credentials, so
-    /// this coroutine stays free of both I/O and randomness.
-    pub fn new(
-        transport: SmtpSessionTransport,
-        domain: SmtpEhloDomain<'_>,
-        sasl: Option<impl Into<Sasl>>,
-        opts: SmtpSessionOpenOptions,
-    ) -> Self {
-        Self {
-            state: State::Connect,
-            transport,
-            domain: domain.into_static(),
-            sasl: sasl.map(Into::into),
-            capabilities: Vec::new(),
-            opts,
-        }
-    }
-
-    /// Picks the SASL mechanism and hands it the EHLO domain, which
-    /// every SMTP authentication exchange carries for its optional
-    /// post-auth capability refresh.
-    ///
-    /// Returns `None` when there is nothing to authenticate, meaning no
-    /// mechanism was given.
-    fn wants_auth(&mut self) -> Result<Option<State>, SmtpSessionOpenError> {
-        let Some(sasl) = self.sasl.take() else {
-            return Ok(None);
-        };
-
-        let domain = self.domain.clone();
-
-        let auth = match sasl {
-            Sasl::Anonymous(SaslAnonymousCreds { message }) => {
-                let opts = SmtpAuthAnonymousOptions::default();
-                let trace = message.as_deref();
-
-                Auth::Anonymous(SmtpAuthAnonymous::new(trace, domain, opts))
-            }
-            Sasl::Login(SaslLoginCreds { username, password }) => {
-                let opts = SmtpAuthLoginOptions::default();
-
-                Auth::Login(SmtpAuthLogin::new(&username, &password, domain, opts))
-            }
-            Sasl::Plain(SaslPlainCreds {
-                authzid,
-                authcid,
-                passwd,
-            }) => {
-                let opts = SmtpAuthPlainOptions::default();
-
-                Auth::Plain(SmtpAuthPlain::new(authzid, &authcid, &passwd, domain, opts))
-            }
-            Sasl::Oauthbearer(SaslOauthbearerCreds {
-                username,
-                host,
-                port,
-                token,
-            }) => {
-                let opts = SmtpAuthOauthbearerOptions::default();
-
-                Auth::Oauthbearer(SmtpAuthOauthbearer::new(
-                    &username, &host, port, &token, domain, opts,
-                ))
-            }
-            Sasl::Xoauth2(SaslXoauth2Creds { username, token }) => {
-                let opts = SmtpAuthXoauth2Options::default();
-
-                Auth::Xoauth2(SmtpAuthXoauth2::new(&username, &token, domain, opts))
-            }
-            #[cfg(feature = "scram")]
-            Sasl::ScramSha256(creds) => {
-                let scram = SaslScramOptions {
-                    min_iterations: self.opts.scram_min_iterations,
-                    max_iterations: self.opts.scram_max_iterations,
-                };
-
-                let opts = SmtpAuthScramSha256Options {
-                    scram,
-                    ..Default::default()
-                };
-
-                Auth::ScramSha256(SmtpAuthScramSha256::new(creds, domain, opts))
-            }
-            // NOTE: RFC 4954 frames any mechanism, but each one still
-            // needs its own coroutine here, and these have none. The arm
-            // also catches whatever io-sasl gains under a feature this
-            // crate does not enable but another crate in the build does.
-            sasl => {
-                let mechanism = sasl.mechanism();
-                return Err(SmtpSessionOpenError::UnsupportedMechanism(mechanism));
-            }
-        };
-
-        Ok(Some(State::Auth(Box::new(auth))))
-    }
-
-    /// Terminal value, taking the capabilities observed along the way.
-    fn complete(
-        &mut self,
-    ) -> SmtpCoroutineState<SmtpSessionOpenYield, <Self as SmtpCoroutine>::Return> {
-        let data = SmtpSessionOpenData {
-            capabilities: core::mem::take(&mut self.capabilities),
-        };
-
-        SmtpCoroutineState::Complete(Ok(data))
-    }
-}
-
-impl SmtpCoroutine for SmtpSessionOpen {
-    type Yield = SmtpSessionOpenYield;
-    type Return = Result<SmtpSessionOpenData, SmtpSessionOpenError>;
-
-    fn resume(&mut self, mut arg: Option<&[u8]>) -> SmtpCoroutineState<Self::Yield, Self::Return> {
-        loop {
-            match &mut self.state {
-                State::Connect => {
-                    let is_tls = matches!(self.transport, SmtpSessionTransport::Tls { .. });
-
-                    if self.opts.starttls && is_tls {
-                        let err = SmtpSessionOpenError::StartTlsOverTls;
-                        return SmtpCoroutineState::Complete(Err(err));
-                    }
-
-                    // NOTE: the transport is small and read once per
-                    // session, so cloning it out beats threading an
-                    // Option through the whole state machine.
-                    let yielded = match &self.transport {
-                        SmtpSessionTransport::Tcp { host, port } => {
-                            SmtpSessionOpenYield::WantsTcpConnect {
-                                host: host.clone(),
-                                port: *port,
-                            }
-                        }
-                        SmtpSessionTransport::Tls { host, port } => {
-                            SmtpSessionOpenYield::WantsTlsConnect {
-                                host: host.clone(),
-                                port: *port,
-                            }
-                        }
-                        SmtpSessionTransport::Unix(path) => {
-                            SmtpSessionOpenYield::WantsUnixConnect(path.clone())
-                        }
-                    };
-
-                    self.state = State::Greeting(SmtpGreetingGet::new());
-                    debug!("{}", self.state);
-
-                    return SmtpCoroutineState::Yielded(yielded);
-                }
-                State::Greeting(greeting) => {
-                    // NOTE: the banner identifies the server and adds
-                    // nothing to the session, unlike its IMAP
-                    // counterpart which carries the capabilities and the
-                    // PREAUTH signal.
-                    let _ = smtp_try!(greeting, arg.take());
-
-                    self.state = State::Ehlo(SmtpEhlo::new(self.domain.clone()));
-                    debug!("{}", self.state);
-                }
-                State::Ehlo(ehlo) => {
-                    self.capabilities = smtp_try!(ehlo, arg.take());
-
-                    if self.opts.starttls {
-                        self.state = State::StartTls(SmtpStartTls::new());
-                        debug!("{}", self.state);
-                        continue;
-                    }
-
-                    match self.wants_auth() {
-                        Err(err) => return SmtpCoroutineState::Complete(Err(err)),
-                        Ok(None) => return self.complete(),
-                        Ok(Some(next)) => {
-                            self.state = next;
-                            debug!("{}", self.state);
-                        }
-                    }
-                }
-                State::StartTls(starttls) => {
-                    let trailing = smtp_try!(starttls, arg.take());
-
-                    if !trailing.is_empty() {
-                        let err = SmtpSessionOpenError::StartTlsInjection;
-                        return SmtpCoroutineState::Complete(Err(err));
-                    }
-
-                    self.state = State::Upgraded;
-                    debug!("{}", self.state);
-
-                    return SmtpCoroutineState::Yielded(SmtpSessionOpenYield::WantsTlsUpgrade);
-                }
-                State::Upgraded => {
-                    // NOTE: RFC 3207 §4.2 invalidates the pre-upgrade
-                    // capability list, so EHLO is re-issued over TLS
-                    // rather than the list carried across. The greeting
-                    // is not repeated: the server answers the upgrade
-                    // with the TLS handshake, not a new banner.
-                    self.state = State::EhloTls(SmtpEhlo::new(self.domain.clone()));
-                    debug!("{}", self.state);
-                }
-                State::EhloTls(ehlo) => {
-                    self.capabilities = smtp_try!(ehlo, arg.take());
-
-                    match self.wants_auth() {
-                        Err(err) => return SmtpCoroutineState::Complete(Err(err)),
-                        Ok(None) => return self.complete(),
-                        Ok(Some(next)) => {
-                            self.state = next;
-                            debug!("{}", self.state);
-                        }
-                    }
-                }
-                State::Auth(auth) => {
-                    match auth.as_mut() {
-                        Auth::Anonymous(auth) => smtp_try!(auth, arg.take()),
-                        Auth::Login(auth) => smtp_try!(auth, arg.take()),
-                        Auth::Plain(auth) => smtp_try!(auth, arg.take()),
-                        Auth::Oauthbearer(auth) => smtp_try!(auth, arg.take()),
-                        Auth::Xoauth2(auth) => smtp_try!(auth, arg.take()),
-                        #[cfg(feature = "scram")]
-                        Auth::ScramSha256(auth) => smtp_try!(auth, arg.take()),
-                    }
-
-                    return self.complete();
-                }
-            }
-        }
-    }
+    Ok(())
 }
 
 /// Default ALPN identifier for SMTP submission over TLS ([RFC 7595]).
@@ -570,62 +415,21 @@ pub fn default_port(scheme: &str) -> u16 {
     }
 }
 
-enum State {
-    Connect,
-    Greeting(SmtpGreetingGet),
-    Ehlo(SmtpEhlo),
-    StartTls(SmtpStartTls),
-    Upgraded,
-    EhloTls(SmtpEhlo),
-    // NOTE: boxed because a mechanism holding its own credentials
-    // dwarfs every other state, and the enum is as large as its largest
-    // variant for the whole session.
-    Auth(Box<Auth>),
-}
-
-impl fmt::Display for State {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Connect => f.write_str("open connection"),
-            Self::Greeting(_) => f.write_str("read greeting"),
-            Self::Ehlo(_) => f.write_str("send ehlo"),
-            Self::StartTls(_) => f.write_str("send starttls"),
-            Self::Upgraded => f.write_str("connection upgraded to tls"),
-            Self::EhloTls(_) => f.write_str("send ehlo over tls"),
-            Self::Auth(auth) => write!(f, "authenticate with {auth}"),
-        }
-    }
-}
-
-enum Auth {
-    Anonymous(SmtpAuthAnonymous),
-    Login(SmtpAuthLogin),
-    Plain(SmtpAuthPlain),
-    Oauthbearer(SmtpAuthOauthbearer),
-    Xoauth2(SmtpAuthXoauth2),
-    #[cfg(feature = "scram")]
-    ScramSha256(SmtpAuthScramSha256),
-}
-
-impl fmt::Display for Auth {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Anonymous(_) => f.write_str("anonymous"),
-            Self::Login(_) => f.write_str("login"),
-            Self::Plain(_) => f.write_str("plain"),
-            Self::Oauthbearer(_) => f.write_str("oauthbearer"),
-            Self::Xoauth2(_) => f.write_str("xoauth2"),
-            #[cfg(feature = "scram")]
-            Self::ScramSha256(_) => f.write_str("scram-sha-256"),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use alloc::string::ToString;
 
-    use crate::session::*;
+    use crate::{
+        coroutine::{
+            Smtp,
+            script::{Step, Step::*, script},
+        },
+        session::*,
+    };
+    use pimalaya_coroutine::{
+        io::Io,
+        net::{NetEndpoint, NetError},
+    };
 
     fn domain() -> SmtpEhloDomain<'static> {
         SmtpEhloDomain::try_from("client.example.org").unwrap()
@@ -638,57 +442,32 @@ mod tests {
             port: 25,
         };
 
-        let mut session =
-            SmtpSessionOpen::new(transport, domain(), None::<Sasl>, Default::default());
+        let steps = [
+            Connect(NetEndpoint::Tcp {
+                host: "localhost".into(),
+                port: 25,
+            }),
+            Read(b"220 server.example.org ready\r\n"),
+            Write(b"EHLO client.example.org\r\n"),
+            Read(b"250-server.example.org\r\n250 STARTTLS\r\n"),
+        ];
 
-        match session.resume(None) {
-            SmtpCoroutineState::Yielded(SmtpSessionOpenYield::WantsTcpConnect { host, port }) => {
-                assert_eq!(host, "localhost");
-                assert_eq!(port, 25);
-            }
-            state => panic!("expected WantsTcpConnect, got {state:?}"),
-        }
-
-        match session.resume(None) {
-            SmtpCoroutineState::Yielded(SmtpSessionOpenYield::WantsRead) => {}
-            state => panic!("expected WantsRead, got {state:?}"),
-        }
-
-        let greeting = b"220 server.example.org ready\r\n";
-        let command = match session.resume(Some(greeting)) {
-            SmtpCoroutineState::Yielded(SmtpSessionOpenYield::WantsWrite(bytes)) => bytes,
-            state => panic!("expected WantsWrite, got {state:?}"),
-        };
-
-        assert_eq!(command, b"EHLO client.example.org\r\n");
-
-        match session.resume(None) {
-            SmtpCoroutineState::Yielded(SmtpSessionOpenYield::WantsRead) => {}
-            state => panic!("expected WantsRead, got {state:?}"),
-        }
-
-        let reply = b"250-server.example.org\r\n250 STARTTLS\r\n";
-        match session.resume(Some(reply)) {
-            SmtpCoroutineState::Complete(Ok(data)) => {
-                assert_eq!(data.capabilities, vec![Cow::Borrowed("STARTTLS")]);
-            }
-            state => panic!("expected Complete(Ok), got {state:?}"),
-        }
+        let (_, data) = open(&transport, None::<Sasl>, &Default::default(), &steps).unwrap();
+        assert_eq!(data.capabilities, vec![Cow::Borrowed("STARTTLS")]);
     }
 
     #[test]
     fn unix_transport_yields_unix_connect() {
         let transport = SmtpSessionTransport::Unix("/run/sirup.sock".to_string());
 
-        let mut session =
-            SmtpSessionOpen::new(transport, domain(), None::<Sasl>, Default::default());
+        let steps = [
+            Connect(NetEndpoint::Unix("/run/sirup.sock".into())),
+            Read(b"220 server.example.org ready\r\n"),
+            Write(b"EHLO client.example.org\r\n"),
+            Read(b"250 server.example.org\r\n"),
+        ];
 
-        match session.resume(None) {
-            SmtpCoroutineState::Yielded(SmtpSessionOpenYield::WantsUnixConnect(path)) => {
-                assert_eq!(path, "/run/sirup.sock");
-            }
-            state => panic!("expected WantsUnixConnect, got {state:?}"),
-        }
+        open(&transport, None::<Sasl>, &Default::default(), &steps).unwrap();
     }
 
     #[test]
@@ -703,99 +482,49 @@ mod tests {
             ..Default::default()
         };
 
-        let mut session = SmtpSessionOpen::new(transport, domain(), None::<Sasl>, opts);
-
-        match session.resume(None) {
-            SmtpCoroutineState::Complete(Err(SmtpSessionOpenError::StartTlsOverTls)) => {}
-            state => panic!("expected StartTlsOverTls, got {state:?}"),
-        }
+        let err = open(&transport, None::<Sasl>, &opts, &[]).unwrap_err();
+        assert!(matches!(err, SmtpSessionOpenError::StartTlsOverTls));
     }
 
     #[test]
     fn starttls_reaches_the_upgrade_then_reissues_ehlo() {
-        let mut session = starttls_session();
+        let steps = [
+            Connect(NetEndpoint::Tcp {
+                host: "localhost".into(),
+                port: 587,
+            }),
+            Read(b"220 server.example.org ready\r\n"),
+            Write(b"EHLO client.example.org\r\n"),
+            Read(b"250-server.example.org\r\n250 STARTTLS\r\n"),
+            Write(b"STARTTLS\r\n"),
+            Read(b"220 go ahead\r\n"),
+            TlsUpgrade,
+            Write(b"EHLO client.example.org\r\n"),
+            Read(b"250-server.example.org\r\n250 AUTH PLAIN\r\n"),
+        ];
 
-        assert!(matches!(
-            session.resume(None),
-            SmtpCoroutineState::Yielded(SmtpSessionOpenYield::WantsTcpConnect { .. })
-        ));
-        assert!(matches!(
-            session.resume(None),
-            SmtpCoroutineState::Yielded(SmtpSessionOpenYield::WantsRead)
-        ));
-
-        let greeting = b"220 server.example.org ready\r\n";
-        assert!(matches!(
-            session.resume(Some(greeting)),
-            SmtpCoroutineState::Yielded(SmtpSessionOpenYield::WantsWrite(_))
-        ));
-        assert!(matches!(
-            session.resume(None),
-            SmtpCoroutineState::Yielded(SmtpSessionOpenYield::WantsRead)
-        ));
-
-        let reply = b"250-server.example.org\r\n250 STARTTLS\r\n";
-        let command = match session.resume(Some(reply)) {
-            SmtpCoroutineState::Yielded(SmtpSessionOpenYield::WantsWrite(bytes)) => bytes,
-            state => panic!("expected WantsWrite, got {state:?}"),
-        };
-
-        assert_eq!(command, b"STARTTLS\r\n");
-
-        assert!(matches!(
-            session.resume(None),
-            SmtpCoroutineState::Yielded(SmtpSessionOpenYield::WantsRead)
-        ));
-
-        let reply = b"220 go ahead\r\n";
-        assert!(matches!(
-            session.resume(Some(reply)),
-            SmtpCoroutineState::Yielded(SmtpSessionOpenYield::WantsTlsUpgrade)
-        ));
-
-        // NOTE: the caller has swapped in the TLS stream; the coroutine
-        // must now re-issue EHLO rather than trust the cleartext
-        // capability list.
-        let command = match session.resume(None) {
-            SmtpCoroutineState::Yielded(SmtpSessionOpenYield::WantsWrite(bytes)) => bytes,
-            state => panic!("expected WantsWrite, got {state:?}"),
-        };
-
-        assert_eq!(command, b"EHLO client.example.org\r\n");
-
-        assert!(matches!(
-            session.resume(None),
-            SmtpCoroutineState::Yielded(SmtpSessionOpenYield::WantsRead)
-        ));
-
-        let reply = b"250-server.example.org\r\n250 AUTH PLAIN\r\n";
-        match session.resume(Some(reply)) {
-            SmtpCoroutineState::Complete(Ok(data)) => {
-                assert_eq!(data.capabilities, vec![Cow::Borrowed("AUTH PLAIN")]);
-            }
-            state => panic!("expected Complete(Ok), got {state:?}"),
-        }
+        let (_, data) = starttls_open(&steps).unwrap();
+        assert_eq!(data.capabilities, vec![Cow::Borrowed("AUTH PLAIN")]);
     }
 
+    /// The injected NOOP rides in the same TCP segment as the 220 reply,
+    /// so the server would replay it inside the TLS session.
     #[test]
     fn starttls_trailing_bytes_refuse_the_upgrade() {
-        let mut session = starttls_session();
+        let steps = [
+            Connect(NetEndpoint::Tcp {
+                host: "localhost".into(),
+                port: 587,
+            }),
+            Read(b"220 server.example.org ready\r\n"),
+            Write(b"EHLO client.example.org\r\n"),
+            Read(b"250 STARTTLS\r\n"),
+            Write(b"STARTTLS\r\n"),
+            Read(b"220 go ahead\r\nNOOP\r\n"),
+        ];
 
-        session.resume(None);
-        session.resume(None);
-        session.resume(Some(b"220 server.example.org ready\r\n"));
-        session.resume(None);
-        session.resume(Some(b"250 STARTTLS\r\n"));
-        session.resume(None);
-
-        // NOTE: the injected NOOP rides in the same TCP segment as the
-        // 220 reply, so the server would replay it inside the TLS
-        // session.
-        let reply = b"220 go ahead\r\nNOOP\r\n";
-        match session.resume(Some(reply)) {
-            SmtpCoroutineState::Complete(Err(SmtpSessionOpenError::StartTlsInjection)) => {}
-            state => panic!("expected StartTlsInjection, got {state:?}"),
-        }
+        let err = starttls_open(&steps).unwrap_err();
+        assert!(matches!(err, SmtpSessionOpenError::StartTlsInjection));
     }
 
     #[cfg(feature = "url")]
@@ -845,6 +574,8 @@ mod tests {
         assert_eq!(SmtpSessionTransport::from_url(&url).unwrap(), expected);
     }
 
+    /// The challenge outgrows the 64 free bytes of the scripted host's
+    /// first read, so it arrives in two reads.
     #[cfg(feature = "scram")]
     #[test]
     fn scram_iteration_bounds_follow_the_options() {
@@ -871,42 +602,92 @@ mod tests {
             ..Default::default()
         };
 
-        let sasl = Some(Sasl::ScramSha256(creds));
-        let mut session = SmtpSessionOpen::new(transport, domain(), sasl, opts);
-
-        session.resume(None);
-        session.resume(None);
-        session.resume(Some(b"220 server.example.org ready\r\n"));
-        session.resume(None);
-        session.resume(Some(b"250 AUTH SCRAM-SHA-256\r\n"));
-        session.resume(None);
-
         let server_first = "r=fyko+d2lbbFgONRv9qkxdawLServerExtra,s=QSXCR+Q6sek8bf92,i=4097";
         let mut payload = Vec::new();
         Base64Codec::default().encode_vec(server_first.as_bytes(), &mut payload);
         let challenge = [b"334 ", payload.as_slice(), b"\r\n"].concat();
 
-        let cancel = match session.resume(Some(&challenge)) {
-            SmtpCoroutineState::Yielded(SmtpSessionOpenYield::WantsWrite(bytes)) => bytes,
-            state => panic!("expected WantsWrite, got {state:?}"),
-        };
+        let (first, rest) = challenge.split_at(64);
 
-        assert_eq!(cancel, b"*\r\n");
+        let steps = [
+            Connect(NetEndpoint::Tcp {
+                host: "localhost".into(),
+                port: 25,
+            }),
+            Read(b"220 server.example.org ready\r\n"),
+            Write(b"EHLO client.example.org\r\n"),
+            Read(b"250 AUTH SCRAM-SHA-256\r\n"),
+            Write(b"AUTH SCRAM-SHA-256 biwsbj11c2VyLHI9ZnlrbytkMmxiYkZnT05Sdjlxa3hkYXdM\r\n"),
+            Read(first),
+            Read(rest),
+            Write(b"*\r\n"),
+            Read(b"501 5.7.0 cancelled\r\n"),
+        ];
 
-        session.resume(None);
+        let sasl = Some(Sasl::ScramSha256(creds));
+        let err = open(&transport, sasl, &opts, &steps).unwrap_err();
 
-        match session.resume(Some(b"501 5.7.0 cancelled\r\n")) {
-            SmtpCoroutineState::Complete(Err(SmtpSessionOpenError::AuthScramSha256(
-                SmtpAuthScramSha256Error::Mechanism(SaslScramError::IterationCountTooHigh {
+        assert!(matches!(
+            err,
+            SmtpSessionOpenError::AuthScramSha256(SmtpAuthScramSha256Error::Mechanism(
+                SaslScramError::IterationCountTooHigh {
                     count: 4097,
                     max: 4096,
-                }),
-            ))) => {}
-            state => panic!("expected IterationCountTooHigh, got {state:?}"),
-        }
+                }
+            ))
+        ));
     }
 
-    fn starttls_session() -> SmtpSessionOpen {
+    #[test]
+    fn a_refused_connect_fails_the_session() {
+        let transport = SmtpSessionTransport::Unix("/run/sirup.sock".to_string());
+        let steps = [Fail(NetError::Interrupted)];
+
+        let err = open(&transport, None::<Sasl>, &Default::default(), &steps).unwrap_err();
+        assert!(matches!(
+            err,
+            SmtpSessionOpenError::Net(NetError::Interrupted)
+        ));
+    }
+
+    #[test]
+    fn a_failed_upgrade_fails_the_session() {
+        let steps = [
+            Connect(NetEndpoint::Tcp {
+                host: "localhost".into(),
+                port: 587,
+            }),
+            Read(b"220 server.example.org ready\r\n"),
+            Write(b"EHLO client.example.org\r\n"),
+            Read(b"250 STARTTLS\r\n"),
+            Write(b"STARTTLS\r\n"),
+            Read(b"220 go ahead\r\n"),
+            Fail(NetError::TimedOut),
+        ];
+
+        let err = starttls_open(&steps).unwrap_err();
+        assert!(matches!(err, SmtpSessionOpenError::Net(NetError::TimedOut)));
+    }
+
+    /// Opens a session over `transport` against `steps`.
+    fn open(
+        transport: &SmtpSessionTransport,
+        sasl: Option<Sasl>,
+        opts: &SmtpSessionOpenOptions,
+        steps: &[Step<'_>],
+    ) -> Result<(Handle, SmtpSessionOpenData), SmtpSessionOpenError> {
+        let io = Io::<Smtp>::new();
+        script(
+            smtp_session_open(io, transport, &domain(), sasl, opts),
+            steps,
+        )
+    }
+
+    /// Opens a session over plain TCP on port 587, upgraded with
+    /// STARTTLS, against `steps`.
+    fn starttls_open(
+        steps: &[Step<'_>],
+    ) -> Result<(Handle, SmtpSessionOpenData), SmtpSessionOpenError> {
         let transport = SmtpSessionTransport::Tcp {
             host: "localhost".to_string(),
             port: 587,
@@ -917,6 +698,6 @@ mod tests {
             ..Default::default()
         };
 
-        SmtpSessionOpen::new(transport, domain(), None::<Sasl>, opts)
+        open(&transport, None, &opts, steps)
     }
 }

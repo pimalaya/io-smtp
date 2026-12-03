@@ -10,3 +10,5 @@ pub mod auth;
 #[cfg_attr(docsrs, doc(cfg(feature = "client")))]
 pub mod auth_data;
 pub mod capability;
+#[cfg(feature = "client")]
+pub(crate) mod exchange;

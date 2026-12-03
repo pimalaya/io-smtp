@@ -5,10 +5,10 @@
 //! # io-smtp
 //!
 //! I/O-free SMTP client coroutines and SMTP/LMTP server session:
-//! every network exchange is a resumable state machine emitting read
-//! and write requests instead of performing I/O itself, so the caller
-//! owns the socket and pumps the coroutine (see the std feature for a
-//! ready-made std-blocking client pump).
+//! every client exchange is an `async fn` asking its host for reads and
+//! writes instead of performing I/O itself, so the caller owns the
+//! socket and pumps the coroutine, with no async runtime (see the std
+//! feature for a ready-made std-blocking client pump).
 //!
 //! ## Features
 //!
@@ -21,23 +21,22 @@
 //!
 //! ## The coroutine contract
 //!
-//! Every coroutine implements [`coroutine::SmtpCoroutine`], whose
-//! resume method takes an optional byte slice and yields a
-//! [`coroutine::SmtpCoroutineState`]: either an intermediate
-//! [`coroutine::SmtpYield`] asking the caller to read bytes from the
-//! stream (fed back on the next resume, an empty slice signalling
-//! EOF) or to write the yielded bytes, or a terminal value carrying
-//! the result. Each module ships a runnable example of the pump loop,
-//! and [`client::SmtpClientStd`] implements it once for blocking std
+//! Every client coroutine is an `async fn` taking a vocabulary token
+//! ([`pimalaya_coroutine::io::Io`]) and a stream handle
+//! ([`pimalaya_coroutine::net::Handle`]). Each request it awaits (read, write,
+//! connect, TLS upgrade) suspends it until its host answers. A host
+//! drives any coroutine with a [`pimalaya_coroutine::pump::Pump`]: it receives
+//! each request, performs it with its own streams (std, tokio, anything
+//! else) and answers it. Reads land in the host's buffers, bounded by a
+//! limit the host sets, and the coroutine parses them in place. Each
+//! module ships a runnable example of the pump loop, and
+//! [`client::SmtpClientStd`] implements it once for blocking std
 //! streams.
 //!
 //! Most coroutines delegate their wire exchange to
-//! [`send::SmtpCommandSend`], the base coroutine owning the
-//! serialise, write, read and parse cycle; they only interpret the
-//! parsed reply code. The exceptions are the pure read coroutines
-//! (the greeting and EHLO ones), which own their read loop because
-//! nothing is written first, or because the multi-line reply needs
-//! dedicated parsing.
+//! [`send::smtp_command_send`], which writes one command, then reads and
+//! parses its reply; they only interpret the reply code. The greeting
+//! coroutine only reads, nothing being written first.
 //!
 //! ## Layout: one folder per RFC
 //!
@@ -59,8 +58,8 @@
 //! mechanisms with no such glue: PLAIN, LOGIN, ANONYMOUS and XOAUTH2.
 //!
 //! Code spanning the RFC modules lives at the crate root:
-//! [`coroutine`] defines the coroutine contract and the smtp_try
-//! macro, [`send`] the base send-one-command coroutine, [`message`]
+//! [`coroutine`] defines the requests, the vocabularies, the pump and
+//! the layers, [`send`] the base send-one-command coroutine, [`message`]
 //! the composite whole-message send coroutine, [`session`] the
 //! composite session-opening coroutine, the private utils module the shared
 //! byte-escaping and parser helpers, and [`client`] the optional
@@ -70,11 +69,11 @@
 //!
 //! ## Opening a session
 //!
-//! [`session`] provides `SmtpSessionOpen`, the composite coroutine
+//! [`session`] provides [`session::smtp_session_open`], the composite coroutine
 //! covering everything between an address and an authenticated session:
 //! transport selection, the greeting, the EHLO exchange, the optional
 //! STARTTLS upgrade with a second EHLO over TLS, and the SASL exchange.
-//! It yields transport requests (connect this socket, upgrade that one)
+//! It asks for transport requests (connect this socket, upgrade that one)
 //! alongside the usual reads and writes, so a caller on any runtime
 //! answers them with its own sockets and inherits the ordering. The std
 //! client is a thirty-line pump over it.

@@ -23,21 +23,21 @@
 //! use std::{
 //!     io::{Read, Write},
 //!     net::TcpStream,
+//!     pin::pin,
 //! };
 //!
 //! use secrecy::SecretString;
 //!
 //! use io_sasl::{rfc5801::SaslGs2ChannelBinding, rfc5802::SaslScramCreds};
 //! use io_smtp::{
-//!     coroutine::{SmtpCoroutine, SmtpCoroutineState, SmtpYield},
+//!     coroutine::{Smtp, SmtpReply, SmtpYield},
 //!     rfc5321::SmtpEhloDomain,
-//!     rfc7677::auth_scram_sha_256::{SmtpAuthScramSha256, SmtpAuthScramSha256Options},
+//!     rfc7677::auth_scram_sha_256::{SmtpAuthScramSha256Options, smtp_auth_scram_sha256},
 //! };
+//! use pimalaya_coroutine::{buffer::ReadBuffer, io::Io, net::Handle, pump::Pump};
 //!
 //! // Ready stream needed (TCP-connected, TLS-negociated, EHLO consumed)
 //! let mut stream = TcpStream::connect("localhost:25").unwrap();
-//!
-//! let mut buf = [0u8; 4096];
 //!
 //! // NOTE: a real client draws its nonce from a cryptographic source.
 //! let creds = SaslScramCreds {
@@ -49,32 +49,35 @@
 //!
 //! let domain = SmtpEhloDomain::try_from("client.example.org").unwrap();
 //! let opts = SmtpAuthScramSha256Options::default();
-//! let mut coroutine = SmtpAuthScramSha256::new(creds, domain, opts);
-//! let mut arg = None;
 //!
-//! loop {
-//!     match coroutine.resume(arg.take()) {
-//!         SmtpCoroutineState::Yielded(SmtpYield::WantsWrite(bytes)) => {
+//! let io = Io::<Smtp>::new();
+//! let coroutine = pin!(smtp_auth_scram_sha256(io, Handle(0), creds, &domain, &opts));
+//! let buffer = ReadBuffer::new(4096, 128 * 1024);
+//! let mut pump = Pump::<Smtp, _, _>::new(coroutine, buffer);
+//!
+//! while let Some((ask, mut answer)) = pump.resume() {
+//!     match ask {
+//!         SmtpYield::Write((_, bytes)) => {
 //!             stream.write_all(&bytes).unwrap();
+//!             answer.reply(SmtpReply::Write(Ok(())));
 //!         }
-//!         SmtpCoroutineState::Yielded(SmtpYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
+//!         SmtpYield::Read((handle, _)) => {
+//!             let spare = answer.spare(handle).unwrap();
+//!             let n = stream.read(spare).unwrap();
+//!             answer.filled(handle, n);
 //!         }
-//!         SmtpCoroutineState::Complete(Ok(())) => break,
-//!         SmtpCoroutineState::Complete(Err(err)) => panic!("{err}"),
+//!         _ => unreachable!("AUTH SCRAM-SHA-256 only reads and writes"),
 //!     }
 //! }
+//!
+//! pump.output().unwrap();
 //! ```
-
-use core::fmt;
 
 use alloc::{borrow::Cow, string::String, vec::Vec};
 
 use base64_codec::codec::Base64Codec;
-use bounded_static::IntoBoundedStatic;
 use io_sasl::{
-    coroutine::*,
+    coroutine::SaslArg,
     rfc5802::{SaslScramCreds, SaslScramError, SaslScramOptions},
     rfc7677::scram_sha_256::SaslScramSha256,
 };
@@ -83,23 +86,21 @@ use secrecy::SecretBox;
 use thiserror::Error;
 
 use crate::{
-    coroutine::*,
+    coroutine::SmtpIo,
     rfc4954::{
         auth::{SmtpAuthCommand, SmtpAuthMechanism},
-        auth_data::{SmtpAuthChallengeError, SmtpAuthData, parse_challenge},
+        auth_data::SmtpAuthChallengeError,
+        exchange::{auth_cancel, auth_continue, auth_done, sasl_answer, sasl_resume},
     },
-    rfc5321::{
-        SmtpEhloDomain, SmtpReplyCode,
-        ehlo::{SmtpEhlo, SmtpEhloError},
-    },
-    send::*,
-    smtp_try,
+    rfc5321::{SmtpEhloDomain, SmtpReplyCode, ehlo::SmtpEhloError},
+    send::{SmtpCommandSendError, smtp_command_send},
 };
+use pimalaya_coroutine::{io::Io, net::Handle};
 
 /// The SASL mechanism name as it appears on the wire.
 pub const SCRAM_SHA_256: &str = "SCRAM-SHA-256";
 
-/// Options for [`SmtpAuthScramSha256::new`].
+/// Options for [`smtp_auth_scram_sha256`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SmtpAuthScramSha256Options {
     /// Ignored (SCRAM always sends client-first SASL-IR); kept for
@@ -153,246 +154,75 @@ pub enum SmtpAuthScramSha256Error {
     Ehlo(#[from] SmtpEhloError),
 }
 
-/// I/O-free SMTP AUTH SCRAM-SHA-256 coroutine.
-pub struct SmtpAuthScramSha256 {
-    state: State,
-    mechanism: SaslScramSha256,
-    domain: Option<SmtpEhloDomain<'static>>,
-    opts: SmtpAuthScramSha256Options,
-}
+/// Authenticates with `AUTH SCRAM-SHA-256` (RFC 7677).
+///
+/// The credentials carry the client nonce, so the coroutine stays free
+/// of randomness. A server may put its server-final-message in the
+/// success reply instead of a last challenge, behind its enhanced status
+/// code (RFC 4954 §4): what decodes there goes to the mechanism, and a
+/// success it cannot verify is refused.
+pub async fn smtp_auth_scram_sha256<V: SmtpIo>(
+    io: Io<V>,
+    handle: Handle,
+    creds: SaslScramCreds,
+    domain: &SmtpEhloDomain<'_>,
+    opts: &SmtpAuthScramSha256Options,
+) -> Result<(), SmtpAuthScramSha256Error> {
+    type E = SmtpAuthScramSha256Error;
 
-impl SmtpAuthScramSha256 {
-    /// Creates the coroutine from the credentials and the client
-    /// identity used by the capability refresh.
-    ///
-    /// The credentials carry the client nonce, which must be printable
-    /// ASCII without commas and which RFC 5802 wants drawn from at
-    /// least 18 bytes of cryptographic randomness. It is an input
-    /// rather than something drawn here, an I/O-free coroutine having
-    /// no source of randomness, and it makes the exchange
-    /// deterministically testable.
-    ///
-    /// They also carry the channel binding, which decides whether the
-    /// exchange announces `SCRAM-SHA-256` or `SCRAM-SHA-256-PLUS`. This
-    /// crate never asks a TLS session what it exported, so a caller
-    /// wanting a bound exchange extracts the material itself.
-    pub fn new(
-        creds: SaslScramCreds,
-        domain: SmtpEhloDomain<'_>,
-        opts: SmtpAuthScramSha256Options,
-    ) -> Self {
-        Self {
-            state: State::Start,
-            mechanism: SaslScramSha256::new(creds, opts.scram.clone()),
-            domain: Some(domain.into_static()),
-            opts,
+    let mut mechanism = SaslScramSha256::new(creds, opts.scram.clone());
+    let payload = sasl_resume::<_, E>(&mut mechanism, SaslArg::None)?.unwrap_or_default();
+
+    let command: Vec<u8> = SmtpAuthCommand {
+        mechanism: SmtpAuthMechanism(Cow::Borrowed(SCRAM_SHA_256)),
+        initial_response: Some(SecretBox::new(payload.into_boxed_slice())),
+    }
+    .into();
+
+    debug!("send client-first");
+    let mut response = smtp_command_send(io, handle, &[&command]).await?;
+
+    if response.code != SmtpReplyCode::AUTH_CONTINUE {
+        if response.code == SmtpReplyCode::AUTH_SUCCESSFUL {
+            sasl_resume::<_, E>(&mut mechanism, SaslArg::Done)?;
         }
+
+        let code = response.code.code();
+        let message = response.message();
+        return Err(E::Rejected { code, message });
     }
 
-    // helper that resumes the SASL coroutine
-    fn resume_sasl(
-        &mut self,
-        arg: SaslArg<'_>,
-    ) -> Result<Option<Vec<u8>>, SmtpAuthScramSha256Error> {
-        match self.mechanism.resume(arg) {
-            SaslCoroutineState::Yielded(SaslYield::WantsWrite(payload)) => Ok(Some(payload)),
-            SaslCoroutineState::Yielded(SaslYield::WantsRead) => Ok(None),
-            SaslCoroutineState::Complete(result) => result.map(|()| None).map_err(Into::into),
+    loop {
+        if response.code == SmtpReplyCode::AUTH_CONTINUE {
+            let payload = match sasl_answer::<_, E>(&mut mechanism, &response) {
+                Ok(payload) => payload,
+                Err(err) => return Err(auth_cancel(io, handle, err).await),
+            };
+
+            debug!("send client-final");
+            response = auth_continue(io, handle, payload).await?;
+            continue;
         }
-    }
 
-    // helper that moves to the capability refresh, or completes
-    fn advance_after_auth(&mut self) -> Option<State> {
-        debug!("authenticated");
+        if response.code == SmtpReplyCode::AUTH_SUCCESSFUL {
+            let text = strip_enhanced_status(&response.text().0).trim();
+            let mut server_final = Vec::new();
 
-        let domain = self.domain.take()?;
-        self.opts
-            .ensure_capabilities
-            .then(|| State::Ehlo(SmtpEhlo::new(domain)))
-    }
-}
-
-impl SmtpCoroutine for SmtpAuthScramSha256 {
-    type Yield = SmtpYield;
-    type Return = Result<(), SmtpAuthScramSha256Error>;
-
-    fn resume(&mut self, mut arg: Option<&[u8]>) -> SmtpCoroutineState<Self::Yield, Self::Return> {
-        loop {
-            match &mut self.state {
-                State::Start => {
-                    let payload = match self.resume_sasl(SaslArg::None) {
-                        Ok(payload) => payload.unwrap_or_default(),
-                        Err(err) => return SmtpCoroutineState::Complete(Err(err)),
-                    };
-
-                    let cmd = SmtpAuthCommand {
-                        mechanism: SmtpAuthMechanism(Cow::Borrowed(SCRAM_SHA_256)),
-                        initial_response: Some(SecretBox::new(payload.into_boxed_slice())),
-                    };
-
-                    self.state = State::Send(SmtpCommandSend::new(cmd));
-                    debug!("{}", self.state);
-                }
-                State::Send(send) => {
-                    let out = smtp_try!(send, arg.take());
-
-                    if out.response.code != SmtpReplyCode::AUTH_CONTINUE {
-                        // NOTE: a server accepting here never sent its
-                        // server-first-message, so the mechanism is told the
-                        // exchange is over and refuses what it never verified.
-                        if out.response.code == SmtpReplyCode::AUTH_SUCCESSFUL
-                            && let Err(err) = self.resume_sasl(SaslArg::Done)
-                        {
-                            return SmtpCoroutineState::Complete(Err(err));
-                        }
-
-                        let code = out.response.code.code();
-                        let message = out.response.message();
-                        let err = SmtpAuthScramSha256Error::Rejected { code, message };
-                        return SmtpCoroutineState::Complete(Err(err));
-                    }
-
-                    let challenge = match parse_challenge(&out.response.text().0) {
-                        Ok(challenge) => challenge,
-                        Err(err) => {
-                            self.state = State::cancel(err.into());
-                            debug!("{}", self.state);
-                            continue;
-                        }
-                    };
-
-                    let payload = match self.resume_sasl(SaslArg::Input(&challenge)) {
-                        Ok(payload) => payload.unwrap_or_default(),
-                        Err(err) => {
-                            self.state = State::cancel(err);
-                            debug!("{}", self.state);
-                            continue;
-                        }
-                    };
-
-                    let data = SmtpAuthData::r#continue(payload.into_boxed_slice());
-                    self.state = State::Continue(SmtpCommandSend::new(data));
-                    debug!("{}", self.state);
-                }
-                State::Continue(send) => {
-                    let out = smtp_try!(send, arg.take());
-
-                    if out.response.code == SmtpReplyCode::AUTH_CONTINUE {
-                        let challenge = match parse_challenge(&out.response.text().0) {
-                            Ok(challenge) => challenge,
-                            Err(err) => {
-                                self.state = State::cancel(err.into());
-                                debug!("{}", self.state);
-                                continue;
-                            }
-                        };
-
-                        let payload = match self.resume_sasl(SaslArg::Input(&challenge)) {
-                            Ok(payload) => payload.unwrap_or_default(),
-                            Err(err) => {
-                                self.state = State::cancel(err);
-                                debug!("{}", self.state);
-                                continue;
-                            }
-                        };
-
-                        let data = SmtpAuthData::r#continue(payload.into_boxed_slice());
-                        self.state = State::Continue(SmtpCommandSend::new(data));
-                        debug!("{}", self.state);
-                        continue;
-                    }
-
-                    if out.response.code == SmtpReplyCode::AUTH_SUCCESSFUL {
-                        // NOTE: RFC 4954 section 4 lets a server put the
-                        // server-final-message in the success reply instead of
-                        // a last challenge, behind its enhanced status code.
-                        // What decodes there is handed to the mechanism, and an
-                        // empty reply leaves it with nothing to verify, which
-                        // it refuses. This crate used to report that as a
-                        // success.
-                        let text = strip_enhanced_status(&out.response.text().0).trim();
-                        let mut server_final = Vec::new();
-
-                        // NOTE: the decoder skips blanks, so a text such as
-                        // `Authentication successful` decodes too: only one
-                        // token decoding to a server-final-message is one.
-                        if !text.contains(char::is_whitespace)
-                            && Base64Codec::default().decode_vec(text.as_bytes(), &mut server_final)
-                            && (server_final.starts_with(b"v=") || server_final.starts_with(b"e="))
-                            && let Err(err) = self.resume_sasl(SaslArg::Input(&server_final))
-                        {
-                            return SmtpCoroutineState::Complete(Err(err));
-                        }
-
-                        if let Err(err) = self.resume_sasl(SaslArg::Done) {
-                            return SmtpCoroutineState::Complete(Err(err));
-                        }
-
-                        match self.advance_after_auth() {
-                            Some(next) => {
-                                self.state = next;
-                                debug!("{}", self.state);
-                                continue;
-                            }
-                            None => return SmtpCoroutineState::Complete(Ok(())),
-                        }
-                    }
-
-                    let code = out.response.code.code();
-                    let message = out.response.message();
-                    let err = SmtpAuthScramSha256Error::Rejected { code, message };
-                    return SmtpCoroutineState::Complete(Err(err));
-                }
-                State::Ehlo(ehlo) => {
-                    let _ = smtp_try!(ehlo, arg.take());
-                    debug!("capabilities refreshed");
-                    return SmtpCoroutineState::Complete(Ok(()));
-                }
-                State::Cancel { send, error } => {
-                    // NOTE: whatever the server answers, error is the outcome
-                    if let SmtpCoroutineState::Yielded(y) = send.resume(arg.take()) {
-                        return SmtpCoroutineState::Yielded(y);
-                    }
-
-                    let error = error.take().expect("error taken twice");
-                    return SmtpCoroutineState::Complete(Err(error));
-                }
+            if !text.contains(char::is_whitespace)
+                && Base64Codec::default().decode_vec(text.as_bytes(), &mut server_final)
+                && (server_final.starts_with(b"v=") || server_final.starts_with(b"e="))
+            {
+                sasl_resume::<_, E>(&mut mechanism, SaslArg::Input(&server_final))?;
             }
-        }
-    }
-}
 
-enum State {
-    Start,
-    Send(SmtpCommandSend<SmtpAuthCommand<'static>>),
-    Continue(SmtpCommandSend<SmtpAuthData>),
-    Ehlo(SmtpEhlo),
-    Cancel {
-        send: SmtpCommandSend<SmtpAuthData>,
-        error: Option<SmtpAuthScramSha256Error>,
-    },
-}
-
-impl State {
-    /// The state cancelling the exchange (RFC 4954 §4) before it fails
-    /// with `error`.
-    fn cancel(error: SmtpAuthScramSha256Error) -> Self {
-        Self::Cancel {
-            send: SmtpCommandSend::new(SmtpAuthData::Cancel),
-            error: Some(error),
+            sasl_resume::<_, E>(&mut mechanism, SaslArg::Done)?;
+            auth_done(io, handle, domain, opts.ensure_capabilities).await?;
+            return Ok(());
         }
-    }
-}
 
-impl fmt::Display for State {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Start => f.write_str("start mechanism"),
-            Self::Send(_) => f.write_str("send client-first"),
-            Self::Continue(_) => f.write_str("send client-final"),
-            Self::Ehlo(_) => f.write_str("refresh capabilities"),
-            Self::Cancel { .. } => f.write_str("cancel exchange"),
-        }
+        let code = response.code.code();
+        let message = response.message();
+        return Err(E::Rejected { code, message });
     }
 }
 
@@ -418,41 +248,80 @@ fn strip_enhanced_status(text: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use alloc::{format, string::ToString, vec::Vec};
+    use alloc::{format, string::ToString, vec, vec::Vec};
 
     use base64_codec::codec::Base64Codec;
     use hmac::{Hmac, KeyInit, Mac};
     use io_sasl::rfc5801::SaslGs2ChannelBinding;
     use secrecy::SecretString;
-    use sha2::Sha256;
+    use sha2::{Digest, Sha256};
 
     use crate::{
-        rfc5321::SmtpEhloDomain, rfc7677::auth_scram_sha_256::*, send::SmtpCommandSendError,
+        coroutine::{
+            Smtp,
+            script::{HANDLE, Step, Step::*, script},
+        },
+        rfc5321::SmtpEhloDomain,
+        rfc7677::auth_scram_sha_256::*,
+        send::SmtpCommandSendError,
     };
+    use pimalaya_coroutine::io::Io;
 
     type HmacSha256 = Hmac<Sha256>;
 
     const NONCE: &[u8] = b"fyko+d2lbbFgONRv9qkxdawL";
+    const CLIENT_FIRST: &str = "n,,n=user,r=fyko+d2lbbFgONRv9qkxdawL";
     const SALT_B64: &str = "QSXCR+Q6sek8bf92";
     const ITERATIONS: u32 = 4096;
 
-    fn domain() -> SmtpEhloDomain<'static> {
-        SmtpEhloDomain::try_from("example.com").unwrap()
+    /// The messages of an exchange the server completes, on the wire.
+    struct Exchange {
+        auth: Vec<u8>,
+        challenge: Vec<u8>,
+        client_final: Vec<u8>,
+        server_final: String,
     }
 
-    fn password() -> SecretString {
-        SecretString::from("pencil".to_string())
+    impl Exchange {
+        fn new() -> Self {
+            let server_first = server_first(CLIENT_FIRST);
+            let client_final = client_final(CLIENT_FIRST, &server_first);
+            let server_final = server_final(CLIENT_FIRST, &server_first, &client_final);
+
+            Self {
+                auth: auth_line(),
+                challenge: format!("334 {}\r\n", encode(&server_first)).into_bytes(),
+                client_final: format!("{}\r\n", encode(&client_final)).into_bytes(),
+                server_final,
+            }
+        }
+
+        /// The steps up to the client-final-message.
+        fn steps(&self) -> Vec<Step<'_>> {
+            let mut steps = vec![Write(&self.auth)];
+            steps.extend(read(&self.challenge));
+            steps.push(Write(&self.client_final));
+            steps
+        }
     }
 
-    fn auth(opts: SmtpAuthScramSha256Options) -> SmtpAuthScramSha256 {
+    fn run(
+        opts: &SmtpAuthScramSha256Options,
+        steps: &[Step<'_>],
+    ) -> Result<(), SmtpAuthScramSha256Error> {
         let creds = SaslScramCreds {
             username: "user".to_string(),
-            password: password(),
+            password: SecretString::from("pencil".to_string()),
             nonce: NONCE.to_vec(),
             channel_binding: SaslGs2ChannelBinding::Unsupported,
         };
 
-        SmtpAuthScramSha256::new(creds, domain(), opts)
+        let domain = SmtpEhloDomain::try_from("example.com").unwrap();
+        let io = Io::<Smtp>::new();
+        script(
+            smtp_auth_scram_sha256(io, HANDLE, creds, &domain, opts),
+            steps,
+        )
     }
 
     #[test]
@@ -460,6 +329,9 @@ mod tests {
         assert!(!SmtpAuthScramSha256Options::default().ensure_capabilities);
     }
 
+    /// The server proves itself in a last challenge, which the client
+    /// answers with an empty response before the success reply, whose
+    /// text decodes as base64 or not.
     #[test]
     fn success_with_server_final_in_a_challenge_returns_ok() {
         let replies: [&[u8]; 3] = [
@@ -469,75 +341,42 @@ mod tests {
         ];
 
         for reply in replies {
-            let mut auth = auth(SmtpAuthScramSha256Options::default());
+            let ex = Exchange::new();
+            let challenge = format!("334 {}\r\n", encode(&ex.server_final));
 
-            let bytes = expect_wants_write(&mut auth, None);
-            let client_first = decode_last_base64_token(&bytes);
+            let mut steps = ex.steps();
+            steps.extend(read(challenge.as_bytes()));
+            steps.push(Write(b"\r\n"));
+            steps.push(Read(reply));
 
-            expect_wants_read(&mut auth);
-
-            let server_first = server_first(&client_first);
-            let challenge = format!("334 {}\r\n", encode(&server_first));
-            let bytes = expect_wants_write(&mut auth, Some(challenge.as_bytes()));
-            let client_final = decode_last_base64_token(&bytes);
-
-            expect_wants_read(&mut auth);
-
-            // NOTE: the server proves itself in a last challenge, which the
-            // client answers with an empty response before the success
-            // reply, whose text decodes as base64 or not.
-            let server_final = server_final(&client_first, &server_first, &client_final);
-            let challenge = format!("334 {}\r\n", encode(&server_final));
-            let ack = expect_wants_write(&mut auth, Some(challenge.as_bytes()));
-            assert_eq!(ack, b"\r\n");
-
-            expect_wants_read(&mut auth);
-            expect_complete_ok(&mut auth, reply);
+            run(&SmtpAuthScramSha256Options::default(), &steps).unwrap();
         }
     }
 
+    /// RFC 4954 section 4 also lets the server prove itself in the
+    /// success reply, behind its enhanced status code.
     #[test]
     fn success_with_server_final_in_the_success_reply_returns_ok() {
-        let mut auth = auth(SmtpAuthScramSha256Options::default());
+        let ex = Exchange::new();
+        let reply = format!("235 2.7.0 {}\r\n", encode(&ex.server_final));
 
-        let bytes = expect_wants_write(&mut auth, None);
-        let client_first = decode_last_base64_token(&bytes);
+        let mut steps = ex.steps();
+        steps.extend(read(reply.as_bytes()));
 
-        expect_wants_read(&mut auth);
-
-        let server_first = server_first(&client_first);
-        let challenge = format!("334 {}\r\n", encode(&server_first));
-        let bytes = expect_wants_write(&mut auth, Some(challenge.as_bytes()));
-        let client_final = decode_last_base64_token(&bytes);
-
-        expect_wants_read(&mut auth);
-
-        // NOTE: RFC 4954 section 4 also lets the server prove itself in the
-        // success reply, behind its enhanced status code.
-        let server_final = server_final(&client_first, &server_first, &client_final);
-        let reply = format!("235 2.7.0 {}\r\n", encode(&server_final));
-        expect_complete_ok(&mut auth, reply.as_bytes());
+        run(&SmtpAuthScramSha256Options::default(), &steps).unwrap();
     }
 
+    /// A success reply arriving in place of the server-final-message ends
+    /// the exchange with the server signature unchecked, which the
+    /// mechanism refuses. This crate used to report it as a success.
     #[test]
     fn success_without_server_final_returns_mechanism_error() {
-        let mut auth = auth(SmtpAuthScramSha256Options::default());
+        let ex = Exchange::new();
+        let mut steps = ex.steps();
+        steps.push(Read(b"235 2.7.0 Authentication successful\r\n"));
 
-        let bytes = expect_wants_write(&mut auth, None);
-        let client_first = decode_last_base64_token(&bytes);
+        let err = run(&SmtpAuthScramSha256Options::default(), &steps).unwrap_err();
 
-        expect_wants_read(&mut auth);
-
-        let challenge = format!("334 {}\r\n", encode(server_first(&client_first)));
-        let _client_final = expect_wants_write(&mut auth, Some(challenge.as_bytes()));
-
-        expect_wants_read(&mut auth);
-
-        // NOTE: a success reply arriving in place of the
-        // server-final-message ends the exchange with the server signature
-        // unchecked, which the mechanism refuses. This crate used to report
-        // it as a success.
-        let err = expect_complete_err(&mut auth, b"235 2.7.0 Authentication successful\r\n");
         let SmtpAuthScramSha256Error::Mechanism(SaslScramError::ServerSignatureNotVerified) = err
         else {
             panic!("expected SmtpAuthScramSha256Error::Mechanism, got {err:?}");
@@ -546,21 +385,15 @@ mod tests {
 
     #[test]
     fn forged_server_signature_returns_mechanism_error() {
-        let mut auth = auth(SmtpAuthScramSha256Options::default());
-
-        let bytes = expect_wants_write(&mut auth, None);
-        let client_first = decode_last_base64_token(&bytes);
-
-        expect_wants_read(&mut auth);
-
-        let challenge = format!("334 {}\r\n", encode(server_first(&client_first)));
-        let _client_final = expect_wants_write(&mut auth, Some(challenge.as_bytes()));
-
-        expect_wants_read(&mut auth);
-
+        let ex = Exchange::new();
         let forged = format!("v={}", encode("not the signature"));
         let reply = format!("235 2.7.0 {}\r\n", encode(&forged));
-        let err = expect_complete_err(&mut auth, reply.as_bytes());
+
+        let mut steps = ex.steps();
+        steps.extend(read(reply.as_bytes()));
+
+        let err = run(&SmtpAuthScramSha256Options::default(), &steps).unwrap_err();
+
         let SmtpAuthScramSha256Error::Mechanism(SaslScramError::ServerSignatureMismatch) = err
         else {
             panic!("expected SmtpAuthScramSha256Error::Mechanism, got {err:?}");
@@ -569,36 +402,34 @@ mod tests {
 
     #[test]
     fn rejected_without_continuation_returns_rejected() {
-        let mut auth = auth(SmtpAuthScramSha256Options::default());
+        let auth = auth_line();
+        let steps = [Write(&auth), Read(b"504 mechanism disabled\r\n")];
+        let err = run(&SmtpAuthScramSha256Options::default(), &steps).unwrap_err();
 
-        let _ = expect_wants_write(&mut auth, None);
-        expect_wants_read(&mut auth);
-
-        let err = expect_complete_err(&mut auth, b"504 mechanism disabled\r\n");
         let SmtpAuthScramSha256Error::Rejected { code, .. } = err else {
             panic!("expected SmtpAuthScramSha256Error::Rejected, got {err:?}");
         };
         assert_eq!(code, 504);
     }
 
+    /// The last reply is the connection dying under the cancellation.
     #[test]
     fn invalid_server_first_is_cancelled_with_the_mechanism_error() {
-        // NOTE: the last reply is the connection dying under the cancellation
         for reply in [b"501 5.7.0 cancelled\r\n".as_slice(), b""] {
-            let mut auth = auth(SmtpAuthScramSha256Options::default());
+            let auth = auth_line();
+            let steps = [
+                Write(&auth),
+                Read(b"334 Zm9v\r\n"),
+                Write(b"*\r\n"),
+                Read(reply),
+            ];
 
-            let _ = expect_wants_write(&mut auth, None);
-            expect_wants_read(&mut auth);
-
-            let cancel = expect_wants_write(&mut auth, Some(b"334 Zm9v\r\n"));
-            assert_eq!(cancel, b"*\r\n");
-            expect_wants_read(&mut auth);
-
-            let err = expect_complete_err(&mut auth, reply);
+            let err = run(&SmtpAuthScramSha256Options::default(), &steps).unwrap_err();
             assert!(matches!(err, SmtpAuthScramSha256Error::Mechanism(_)));
         }
     }
 
+    /// Deriving for a count of [`u32::MAX`] would take hours.
     #[test]
     fn iteration_count_above_the_ceiling_is_cancelled_without_deriving() {
         let opts = SmtpAuthScramSha256Options {
@@ -609,23 +440,19 @@ mod tests {
             ..Default::default()
         };
 
-        let mut auth = auth(opts);
-
-        let bytes = expect_wants_write(&mut auth, None);
-        let client_first = decode_last_base64_token(&bytes);
-        let client_nonce = client_first.rsplit_once("r=").expect("r=").1;
-
-        expect_wants_read(&mut auth);
-
-        // NOTE: deriving for this count would take hours
+        let client_nonce = CLIENT_FIRST.rsplit_once("r=").expect("r=").1;
         let count = u32::MAX;
         let server_first = format!("r={client_nonce}ServerExtra,s={SALT_B64},i={count}");
         let challenge = format!("334 {}\r\n", encode(&server_first));
-        let cancel = expect_wants_write(&mut auth, Some(challenge.as_bytes()));
-        assert_eq!(cancel, b"*\r\n");
-        expect_wants_read(&mut auth);
+        let auth = auth_line();
 
-        let err = expect_complete_err(&mut auth, b"501 5.7.0 cancelled\r\n");
+        let mut steps = vec![Write(&auth)];
+        steps.extend(read(challenge.as_bytes()));
+        steps.push(Write(b"*\r\n"));
+        steps.push(Read(b"501 5.7.0 cancelled\r\n"));
+
+        let err = run(&opts, &steps).unwrap_err();
+
         let SmtpAuthScramSha256Error::Mechanism(SaslScramError::IterationCountTooHigh {
             count: u32::MAX,
             max: 100_000,
@@ -637,25 +464,17 @@ mod tests {
 
     #[test]
     fn forged_server_final_in_a_challenge_is_cancelled() {
-        let mut auth = auth(SmtpAuthScramSha256Options::default());
-
-        let bytes = expect_wants_write(&mut auth, None);
-        let client_first = decode_last_base64_token(&bytes);
-
-        expect_wants_read(&mut auth);
-
-        let challenge = format!("334 {}\r\n", encode(server_first(&client_first)));
-        let _client_final = expect_wants_write(&mut auth, Some(challenge.as_bytes()));
-
-        expect_wants_read(&mut auth);
-
+        let ex = Exchange::new();
         let forged = format!("v={}", encode("not the signature"));
         let challenge = format!("334 {}\r\n", encode(&forged));
-        let cancel = expect_wants_write(&mut auth, Some(challenge.as_bytes()));
-        assert_eq!(cancel, b"*\r\n");
-        expect_wants_read(&mut auth);
 
-        let err = expect_complete_err(&mut auth, b"501 5.7.0 cancelled\r\n");
+        let mut steps = ex.steps();
+        steps.extend(read(challenge.as_bytes()));
+        steps.push(Write(b"*\r\n"));
+        steps.push(Read(b"501 5.7.0 cancelled\r\n"));
+
+        let err = run(&SmtpAuthScramSha256Options::default(), &steps).unwrap_err();
+
         let SmtpAuthScramSha256Error::Mechanism(SaslScramError::ServerSignatureMismatch) = err
         else {
             panic!("expected SmtpAuthScramSha256Error::Mechanism, got {err:?}");
@@ -664,19 +483,12 @@ mod tests {
 
     #[test]
     fn final_rejection_returns_rejected() {
-        let mut auth = auth(SmtpAuthScramSha256Options::default());
+        let ex = Exchange::new();
+        let mut steps = ex.steps();
+        steps.push(Read(b"535 authentication failed\r\n"));
 
-        let bytes = expect_wants_write(&mut auth, None);
-        let client_first = decode_last_base64_token(&bytes);
+        let err = run(&SmtpAuthScramSha256Options::default(), &steps).unwrap_err();
 
-        expect_wants_read(&mut auth);
-
-        let challenge = format!("334 {}\r\n", encode(server_first(&client_first)));
-        let _client_final = expect_wants_write(&mut auth, Some(challenge.as_bytes()));
-
-        expect_wants_read(&mut auth);
-
-        let err = expect_complete_err(&mut auth, b"535 authentication failed\r\n");
         let SmtpAuthScramSha256Error::Rejected { code, .. } = err else {
             panic!("expected SmtpAuthScramSha256Error::Rejected, got {err:?}");
         };
@@ -685,12 +497,10 @@ mod tests {
 
     #[test]
     fn eof_returns_eof_error() {
-        let mut auth = auth(SmtpAuthScramSha256Options::default());
+        let auth = auth_line();
+        let steps = [Write(&auth), Read(b"")];
+        let err = run(&SmtpAuthScramSha256Options::default(), &steps).unwrap_err();
 
-        let _ = expect_wants_write(&mut auth, None);
-        expect_wants_read(&mut auth);
-
-        let err = expect_complete_err(&mut auth, b"");
         assert!(matches!(
             err,
             SmtpAuthScramSha256Error::Send(SmtpCommandSendError::Eof)
@@ -703,6 +513,16 @@ mod tests {
         assert_eq!(strip_enhanced_status("dj1wYXlsb2Fk"), "dj1wYXlsb2Fk");
     }
 
+    /// Splits a reply in reads the scripted host's buffer can hold.
+    fn read(bytes: &[u8]) -> impl Iterator<Item = Step<'_>> {
+        bytes.chunks(64).map(Read)
+    }
+
+    /// The AUTH command carrying the client-first-message.
+    fn auth_line() -> Vec<u8> {
+        format!("AUTH SCRAM-SHA-256 {}\r\n", encode(CLIENT_FIRST)).into_bytes()
+    }
+
     fn server_first(client_first: &str) -> String {
         let client_nonce = client_first
             .rsplit_once("r=")
@@ -712,31 +532,64 @@ mod tests {
         format!("r={client_nonce}ServerExtra,s={SALT_B64},i={ITERATIONS}")
     }
 
+    /// ClientProof = ClientKey XOR HMAC(H(ClientKey), AuthMessage), where
+    /// ClientKey = HMAC(SaltedPassword, "Client Key").
+    fn client_final(client_first: &str, server_first: &str) -> String {
+        let nonce = server_first
+            .strip_prefix("r=")
+            .and_then(|rest| rest.split(',').next())
+            .expect("server-first has r=");
+        let client_final_without_proof = format!("c=biws,r={nonce}");
+        let auth_message = auth_message(client_first, server_first, &client_final_without_proof);
+
+        let client_key = hmac(&salted_password(), b"Client Key");
+        let stored_key = Sha256::digest(&client_key);
+        let client_signature = hmac(&stored_key, auth_message.as_bytes());
+        let proof: Vec<u8> = client_key
+            .iter()
+            .zip(&client_signature)
+            .map(|(key, sig)| key ^ sig)
+            .collect();
+
+        format!("{client_final_without_proof},p={}", encode(proof))
+    }
+
+    /// ServerSignature = HMAC(ServerKey, AuthMessage), where ServerKey =
+    /// HMAC(SaltedPassword, "Server Key").
     fn server_final(client_first: &str, server_first: &str, client_final: &str) -> String {
-        let client_first_bare = client_first.strip_prefix("n,,").expect("gs2 header");
         let client_final_without_proof = client_final
             .rsplit_once(",p=")
             .expect("client-final has p=")
             .0;
-        let auth_message =
-            format!("{client_first_bare},{server_first},{client_final_without_proof}");
-        let salt = decode(SALT_B64);
+        let auth_message = auth_message(client_first, server_first, client_final_without_proof);
 
-        // NOTE: SaltedPassword = PBKDF2(SHA-256, password, salt, iterations).
-        let mut salted_password = [0u8; 32];
-        pbkdf2::pbkdf2_hmac::<Sha256>(b"pencil", &salt, ITERATIONS, &mut salted_password);
-
-        // NOTE: ServerKey = HMAC(SaltedPassword, "Server Key").
-        let mut mac = HmacSha256::new_from_slice(&salted_password).expect("any key length");
-        mac.update(b"Server Key");
-        let server_key = mac.finalize().into_bytes();
-
-        // NOTE: ServerSignature = HMAC(ServerKey, AuthMessage).
-        let mut mac = HmacSha256::new_from_slice(&server_key).expect("any key length");
-        mac.update(auth_message.as_bytes());
-        let server_signature = mac.finalize().into_bytes();
+        let server_key = hmac(&salted_password(), b"Server Key");
+        let server_signature = hmac(&server_key, auth_message.as_bytes());
 
         format!("v={}", encode(server_signature))
+    }
+
+    fn auth_message(
+        client_first: &str,
+        server_first: &str,
+        client_final_without_proof: &str,
+    ) -> String {
+        let client_first_bare = client_first.strip_prefix("n,,").expect("gs2 header");
+        format!("{client_first_bare},{server_first},{client_final_without_proof}")
+    }
+
+    /// SaltedPassword = PBKDF2(SHA-256, password, salt, iterations).
+    fn salted_password() -> [u8; 32] {
+        let salt = decode(SALT_B64);
+        let mut salted_password = [0u8; 32];
+        pbkdf2::pbkdf2_hmac::<Sha256>(b"pencil", &salt, ITERATIONS, &mut salted_password);
+        salted_password
+    }
+
+    fn hmac(key: &[u8], data: &[u8]) -> Vec<u8> {
+        let mut mac = HmacSha256::new_from_slice(key).expect("any key length");
+        mac.update(data);
+        mac.finalize().into_bytes().to_vec()
     }
 
     fn encode(bytes: impl AsRef<[u8]>) -> String {
@@ -749,48 +602,5 @@ mod tests {
         let mut decoded = Vec::new();
         assert!(Base64Codec::default().decode_vec(text.as_bytes(), &mut decoded));
         decoded
-    }
-
-    fn decode_last_base64_token(line: &[u8]) -> String {
-        let line = core::str::from_utf8(line).expect("utf8 line");
-        let token = line
-            .trim_end()
-            .rsplit_terminator(char::is_whitespace)
-            .next()
-            .expect("token");
-        let bytes = decode(token);
-
-        String::from_utf8(bytes).expect("valid utf8")
-    }
-
-    fn expect_wants_write(cor: &mut SmtpAuthScramSha256, arg: Option<&[u8]>) -> Vec<u8> {
-        match cor.resume(arg) {
-            SmtpCoroutineState::Yielded(SmtpYield::WantsWrite(bytes)) => bytes,
-            state => panic!("expected WantsWrite, got {state:?}"),
-        }
-    }
-
-    fn expect_wants_read(cor: &mut SmtpAuthScramSha256) {
-        match cor.resume(None) {
-            SmtpCoroutineState::Yielded(SmtpYield::WantsRead) => {}
-            state => panic!("expected WantsRead, got {state:?}"),
-        }
-    }
-
-    fn expect_complete_ok(cor: &mut SmtpAuthScramSha256, reply: &[u8]) {
-        match cor.resume(Some(reply)) {
-            SmtpCoroutineState::Complete(Ok(())) => {}
-            state => panic!("expected Complete(Ok), got {state:?}"),
-        }
-    }
-
-    fn expect_complete_err(
-        cor: &mut SmtpAuthScramSha256,
-        reply: &[u8],
-    ) -> SmtpAuthScramSha256Error {
-        match cor.resume(Some(reply)) {
-            SmtpCoroutineState::Complete(Err(err)) => err,
-            state => panic!("expected Complete(Err), got {state:?}"),
-        }
     }
 }

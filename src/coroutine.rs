@@ -1,10 +1,27 @@
-//! Generator-shape coroutine contract. Mirrors `core::ops::Coroutine`:
-//! `Yield` for intermediate progress, `Return` for terminal output,
-//! [`SmtpCoroutineState`] for both.
+//! The SMTP side of the coroutine core: the vocabulary the SMTP
+//! coroutines run over, and the capabilities they ask of any other.
+//!
+//! The core itself (requests, vocabularies, driver, pump, buffers,
+//! layers) lives in [pimalaya-coroutine](pimalaya_coroutine). Every
+//! coroutine of this crate is an `async fn` bounded by [`SmtpIo`] or
+//! [`SmtpSessionIo`], so it runs over any vocabulary holding the network
+//! requests it asks: [`Smtp`] for a host speaking SMTP only, or an
+//! application's own vocabulary declared with
+//! [`vocab!`](pimalaya_coroutine::vocab!).
+//!
+//! [`SmtpCoroutineState`] is the state of the server session, still a
+//! hand-written state machine.
 
-use alloc::vec::Vec;
+#[cfg(all(test, feature = "client"))]
+pub(crate) mod script;
 
-/// State yielded by an [`SmtpCoroutine::resume`] step.
+use pimalaya_coroutine::{
+    net::{NetConnect, NetRead, NetTlsUpgrade, NetWrite},
+    vocab,
+    vocab::Yields,
+};
+
+/// State yielded by a hand-written coroutine step (the server session).
 #[derive(Debug)]
 pub enum SmtpCoroutineState<Y, R> {
     /// Intermediate yield; the caller reacts and resumes.
@@ -13,43 +30,21 @@ pub enum SmtpCoroutineState<Y, R> {
     Complete(R),
 }
 
-/// Standard-shape SMTP coroutine.
-pub trait SmtpCoroutine {
-    /// Per-step value.
-    type Yield;
-    /// Terminal value; by convention `Result<Output, Error>`.
-    type Return;
+/// What every SMTP command consumes.
+pub trait SmtpIo: Yields<NetRead> + Yields<NetWrite> {}
 
-    /// Advances the coroutine one step. Pass `None` for the initial
-    /// call or after a [`SmtpYield::WantsWrite`]; `Some(data)` after
-    /// a [`SmtpYield::WantsRead`]; `Some(&[])` to signal EOF.
-    fn resume(&mut self, arg: Option<&[u8]>) -> SmtpCoroutineState<Self::Yield, Self::Return>;
-}
+impl<V: Yields<NetRead> + Yields<NetWrite>> SmtpIo for V {}
 
-/// Standard I/O-only Yield; every coroutine in this crate picks it.
-#[derive(Debug)]
-pub enum SmtpYield {
-    /// The caller should read more bytes and feed them back on
-    /// resume.
-    WantsRead,
-    /// The caller should write these bytes; the next resume takes
-    /// `None`.
-    WantsWrite(Vec<u8>),
-}
+/// What opening an SMTP session consumes.
+pub trait SmtpSessionIo: SmtpIo + Yields<NetConnect> + Yields<NetTlsUpgrade> {}
 
-/// Coroutine `?`: forwards `Yielded` (via `Into`), short-circuits
-/// on `Err`, evaluates to the inner `Ok` value.
-#[macro_export]
-macro_rules! smtp_try {
-    ($coroutine:expr, $arg:expr $(,)?) => {
-        match $crate::coroutine::SmtpCoroutine::resume($coroutine, $arg) {
-            $crate::coroutine::SmtpCoroutineState::Yielded(y) => {
-                return $crate::coroutine::SmtpCoroutineState::Yielded(y.into());
-            }
-            $crate::coroutine::SmtpCoroutineState::Complete(Err(err)) => {
-                return $crate::coroutine::SmtpCoroutineState::Complete(Err(err.into()));
-            }
-            $crate::coroutine::SmtpCoroutineState::Complete(Ok(value)) => value,
-        }
-    };
+impl<V: SmtpIo + Yields<NetConnect> + Yields<NetTlsUpgrade>> SmtpSessionIo for V {}
+
+vocab! {
+    Smtp, SmtpYield, SmtpReply {
+        Read(NetRead),
+        Write(NetWrite),
+        Connect(NetConnect),
+        TlsUpgrade(NetTlsUpgrade),
+    }
 }

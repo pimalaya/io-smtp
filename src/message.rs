@@ -7,67 +7,74 @@
 //! use std::{
 //!     io::{Read, Write},
 //!     net::TcpStream,
+//!     pin::pin,
 //! };
 //!
 //! use io_smtp::{
-//!     coroutine::{SmtpCoroutine, SmtpCoroutineState, SmtpYield},
-//!     message::{SmtpMessageSend, SmtpMessageSendOptions},
+//!     coroutine::{Smtp, SmtpReply, SmtpYield},
+//!     message::{SmtpMessageSendOptions, smtp_message_send},
 //!     rfc5321::{SmtpForwardPath, SmtpMailbox, SmtpReversePath},
 //! };
+//! use pimalaya_coroutine::{buffer::ReadBuffer, io::Io, net::Handle, pump::Pump};
 //!
 //! // Ready stream needed (TCP-connected, TLS-negociated, AUTH consumed)
 //! let mut stream = TcpStream::connect("localhost:25").unwrap();
 //!
-//! let mut buf = [0u8; 4096];
-//!
 //! let alice = SmtpMailbox::try_from("alice@example.org").unwrap();
 //! let bob = SmtpMailbox::try_from("bob@example.org").unwrap();
-//! let message =
-//!     b"From: alice@example.org\r\nTo: bob@example.org\r\nSubject: hi\r\n\r\nhello\r\n".to_vec();
+//! let message = b"From: alice@example.org\r\nTo: bob@example.org\r\nSubject: hi\r\n\r\nhello\r\n";
 //!
-//! let mut coroutine = SmtpMessageSend::new(
-//!     SmtpReversePath::SmtpMailbox(alice),
-//!     [SmtpForwardPath(bob)],
+//! let reverse_path = SmtpReversePath::SmtpMailbox(alice);
+//! let forward_paths = [SmtpForwardPath(bob)];
+//! let options = SmtpMessageSendOptions::default();
+//!
+//! let coroutine = pin!(smtp_message_send(
+//!     Io::<Smtp>::new(),
+//!     Handle(0),
+//!     &reverse_path,
+//!     &forward_paths,
 //!     message,
-//!     SmtpMessageSendOptions::default(),
-//! );
-//! let mut arg = None;
+//!     &options,
+//! ));
+//! let buffer = ReadBuffer::new(4096, 128 * 1024);
+//! let mut pump = Pump::<Smtp, _, _>::new(coroutine, buffer);
 //!
-//! loop {
-//!     match coroutine.resume(arg.take()) {
-//!         SmtpCoroutineState::Yielded(SmtpYield::WantsWrite(bytes)) => {
+//! while let Some((ask, mut answer)) = pump.resume() {
+//!     match ask {
+//!         SmtpYield::Write((_, bytes)) => {
 //!             stream.write_all(&bytes).unwrap();
+//!             answer.reply(SmtpReply::Write(Ok(())));
 //!         }
-//!         SmtpCoroutineState::Yielded(SmtpYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
+//!         SmtpYield::Read((handle, _)) => {
+//!             let spare = answer.spare(handle).unwrap();
+//!             let n = stream.read(spare).unwrap();
+//!             answer.filled(handle, n);
 //!         }
-//!         SmtpCoroutineState::Complete(Ok(_refused)) => break,
-//!         SmtpCoroutineState::Complete(Err(err)) => panic!("{err}"),
+//!         _ => unreachable!("sending a message only reads and writes"),
 //!     }
 //! }
+//!
+//! let _refused = pump.output().unwrap();
 //! ```
 
-use core::{fmt, mem};
-
-use alloc::{collections::VecDeque, string::String, vec::Vec};
+use alloc::{borrow::Cow, string::String, vec::Vec};
 
 use bounded_static::IntoBoundedStatic;
 use log::debug;
 use thiserror::Error;
 
 use crate::{
-    coroutine::*,
+    coroutine::SmtpIo,
     rfc5321::{
         SmtpForwardPath, SmtpParameter, SmtpReversePath,
-        data::{SmtpData, SmtpDataError},
-        mail::{SmtpMail, SmtpMailError},
-        rcpt::{SmtpRcpt, SmtpRcptError},
-        rset::SmtpRset,
+        data::{SmtpDataError, smtp_data},
+        mail::{SmtpMailError, smtp_mail},
+        rcpt::{SmtpRcptError, smtp_rcpt},
+        rset::smtp_rset,
     },
     scan::position,
-    smtp_try,
 };
+use pimalaya_coroutine::{io::Io, net::Handle};
 
 const CR: u8 = b'\r';
 const LF: u8 = b'\n';
@@ -113,7 +120,7 @@ pub struct SmtpMessageSendRefusal {
     pub message: String,
 }
 
-/// Options for [`SmtpMessageSend`].
+/// Options for [`smtp_message_send`].
 #[derive(Clone, Debug, Default)]
 pub struct SmtpMessageSendOptions {
     /// Transmit the `Bcc` and `Resent-Bcc` fields instead of removing
@@ -130,210 +137,108 @@ pub struct SmtpMessageSendOptions {
     pub skip_refused_recipients: bool,
 }
 
-/// I/O-free SMTP composite send coroutine.
+/// Sends `message` (headers plus body): `MAIL FROM`, one `RCPT TO` per
+/// recipient, then `DATA`.
 ///
 /// It submits a message rather than relaying one: unless told to keep
 /// them, the `Bcc` and `Resent-Bcc` fields are removed from the
 /// transmitted header section, so the blind recipients reached through
-/// the forward paths stay hidden.
+/// the forward paths stay hidden. The message is copied only then.
 ///
 /// One refused recipient fails the whole send, naming it, unless
 /// [`SmtpMessageSendOptions::skip_refused_recipients`] is set: the
 /// refused recipients are then returned once the others got the
-/// message.
-pub struct SmtpMessageSend {
-    state: State,
-    forward_paths: VecDeque<SmtpForwardPath<'static>>,
-    rcpt_parameters: Vec<SmtpParameter<'static>>,
-    skip_refused_recipients: bool,
-    accepted: bool,
-    refused: Vec<SmtpMessageSendRefusal>,
-    message: Option<Vec<u8>>,
-}
+/// message. When the server refused a recipient or the DATA command,
+/// `RSET` is sent before failing, whatever it answers.
+pub async fn smtp_message_send<V: SmtpIo>(
+    io: Io<V>,
+    handle: Handle,
+    reverse_path: &SmtpReversePath<'_>,
+    forward_paths: &[SmtpForwardPath<'_>],
+    message: &[u8],
+    options: &SmtpMessageSendOptions,
+) -> Result<Vec<SmtpMessageSendRefusal>, SmtpMessageSendError> {
+    let message = match options.keep_bcc {
+        true => Cow::Borrowed(message),
+        false => strip_bcc(message),
+    };
 
-impl SmtpMessageSend {
-    /// Creates the coroutine from the sender path, the recipient
-    /// paths and the complete message (headers plus body).
-    pub fn new<'a>(
-        reverse_path: SmtpReversePath<'_>,
-        forward_paths: impl IntoIterator<Item = SmtpForwardPath<'a>>,
-        message: Vec<u8>,
-        options: SmtpMessageSendOptions,
-    ) -> Self {
-        let forward_paths = forward_paths
-            .into_iter()
-            .map(IntoBoundedStatic::into_static)
-            .collect();
+    smtp_mail(io, handle, reverse_path, &options.mail_parameters).await?;
 
-        Self {
-            state: State::MailFrom(SmtpMail::new(
-                reverse_path.into_static(),
-                options.mail_parameters,
-            )),
-            forward_paths,
-            rcpt_parameters: options.rcpt_parameters,
-            skip_refused_recipients: options.skip_refused_recipients,
-            accepted: false,
-            refused: Vec::new(),
-            message: Some(match options.keep_bcc {
-                true => message,
-                false => strip_bcc(message),
-            }),
-        }
-    }
-}
+    let mut accepted = false;
+    let mut refused = Vec::new();
 
-impl SmtpCoroutine for SmtpMessageSend {
-    type Yield = SmtpYield;
-    type Return = Result<Vec<SmtpMessageSendRefusal>, SmtpMessageSendError>;
+    for forward_path in forward_paths {
+        let error = match smtp_rcpt(io, handle, forward_path, &options.rcpt_parameters).await {
+            Ok(()) => {
+                accepted = true;
+                continue;
+            }
+            Err(error) => error,
+        };
 
-    fn resume(&mut self, mut arg: Option<&[u8]>) -> SmtpCoroutineState<Self::Yield, Self::Return> {
-        loop {
-            match &mut self.state {
-                State::MailFrom(mail) => {
-                    let () = smtp_try!(mail, arg.take());
-                    self.state = self.next_rcpt_or_data();
-                    debug!("mail from accepted, next: {}", self.state);
-                }
-                State::RcptTo { rcpt, forward_path } => {
-                    let error = match rcpt.resume(arg.take()) {
-                        SmtpCoroutineState::Yielded(y) => {
-                            return SmtpCoroutineState::Yielded(y);
-                        }
-                        SmtpCoroutineState::Complete(Ok(())) => {
-                            self.accepted = true;
-                            self.state = self.next_rcpt_or_data();
-                            debug!("rcpt to accepted, next: {}", self.state);
-                            continue;
-                        }
-                        SmtpCoroutineState::Complete(Err(error)) => error,
-                    };
+        let forward_path = forward_path.clone().into_static();
 
-                    let forward_path = forward_path.clone();
+        let reset = match error {
+            SmtpRcptError::Rejected { code, .. } => code != CLOSING,
+            SmtpRcptError::Send(_) => false,
+        };
 
-                    let reset = match error {
-                        SmtpRcptError::Rejected { code, .. } => code != CLOSING,
-                        SmtpRcptError::Send(_) => false,
-                    };
+        match error {
+            SmtpRcptError::Rejected { code, message }
+                if reset && options.skip_refused_recipients =>
+            {
+                debug!("rcpt to refused, skipped");
 
-                    self.state = match error {
-                        SmtpRcptError::Rejected { code, message }
-                            if reset && self.skip_refused_recipients =>
-                        {
-                            self.refused.push(SmtpMessageSendRefusal {
-                                forward_path,
-                                code,
-                                message,
-                            });
+                refused.push(SmtpMessageSendRefusal {
+                    forward_path,
+                    code,
+                    message,
+                });
+            }
+            error => {
+                let error = SmtpMessageSendError::RcptTo {
+                    forward_path,
+                    error,
+                };
 
-                            self.next_rcpt_or_data()
-                        }
-                        error => {
-                            let error = SmtpMessageSendError::RcptTo {
-                                forward_path,
-                                error,
-                            };
-
-                            if !reset {
-                                return SmtpCoroutineState::Complete(Err(error));
-                            }
-
-                            State::rset(error)
-                        }
-                    };
-
-                    debug!("rcpt to refused, next: {}", self.state);
-                }
-                State::Data(data) => {
-                    let error = match data.resume(arg.take()) {
-                        SmtpCoroutineState::Yielded(y) => {
-                            return SmtpCoroutineState::Yielded(y);
-                        }
-                        SmtpCoroutineState::Complete(Ok(())) => {
-                            debug!("message sent");
-                            let refused = mem::take(&mut self.refused);
-                            return SmtpCoroutineState::Complete(Ok(refused));
-                        }
-                        SmtpCoroutineState::Complete(Err(error)) => error,
-                    };
-
-                    let reset = match error {
-                        SmtpDataError::CommandRejected { code, .. } => code != CLOSING,
-                        _ => false,
-                    };
-
-                    if !reset {
-                        return SmtpCoroutineState::Complete(Err(error.into()));
-                    }
-
-                    self.state = State::rset(error.into());
-                    debug!("data refused, next: {}", self.state);
-                }
-                State::Rset { rset, error } => {
-                    // NOTE: whatever RSET ends with, the send fails with error
-                    if let SmtpCoroutineState::Yielded(y) = rset.resume(arg.take()) {
-                        return SmtpCoroutineState::Yielded(y);
-                    }
-
-                    let error = error.take().expect("error taken twice");
-                    return SmtpCoroutineState::Complete(Err(error));
-                }
+                return Err(abort(io, handle, reset, error).await);
             }
         }
     }
-}
 
-impl SmtpMessageSend {
-    fn next_rcpt_or_data(&mut self) -> State {
-        if let Some(forward_path) = self.forward_paths.pop_front() {
-            let parameters = self.rcpt_parameters.clone();
-            let rcpt = SmtpRcpt::new(forward_path.clone(), parameters);
-            return State::RcptTo { rcpt, forward_path };
-        }
-
-        if !self.accepted && !self.refused.is_empty() {
-            let refused = mem::take(&mut self.refused);
-            return State::rset(SmtpMessageSendError::NoRecipient(refused));
-        }
-
-        let body = self.message.take().expect("message taken twice");
-        State::Data(SmtpData::new(body))
+    if !accepted && !refused.is_empty() {
+        let error = SmtpMessageSendError::NoRecipient(refused);
+        return Err(abort(io, handle, true, error).await);
     }
-}
 
-enum State {
-    MailFrom(SmtpMail),
-    RcptTo {
-        rcpt: SmtpRcpt,
-        forward_path: SmtpForwardPath<'static>,
-    },
-    Data(SmtpData),
-    Rset {
-        rset: SmtpRset,
-        error: Option<SmtpMessageSendError>,
-    },
-}
-
-impl State {
-    /// The state closing the transaction before the send fails with
-    /// `error`.
-    fn rset(error: SmtpMessageSendError) -> Self {
-        Self::Rset {
-            rset: SmtpRset::new(),
-            error: Some(error),
+    match smtp_data(io, handle, &message).await {
+        Ok(()) => {
+            debug!("message sent");
+            Ok(refused)
+        }
+        Err(error) => {
+            let reset =
+                matches!(error, SmtpDataError::CommandRejected { code, .. } if code != CLOSING);
+            Err(abort(io, handle, reset, error.into()).await)
         }
     }
 }
 
-impl fmt::Display for State {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::MailFrom(_) => f.write_str("mail from"),
-            Self::RcptTo { .. } => f.write_str("rcpt to"),
-            Self::Data(_) => f.write_str("data"),
-            Self::Rset { .. } => f.write_str("rset"),
-        }
+/// Closes the transaction with `RSET` when `reset`, then fails with
+/// `error` whatever the server answered.
+async fn abort<V: SmtpIo>(
+    io: Io<V>,
+    handle: Handle,
+    reset: bool,
+    error: SmtpMessageSendError,
+) -> SmtpMessageSendError {
+    if reset {
+        debug!("rset after: {error}");
+        let _ = smtp_rset(io, handle).await;
     }
+
+    error
 }
 
 /// Removes every `Bcc` and `Resent-Bcc` field, folded lines included,
@@ -341,7 +246,7 @@ impl fmt::Display for State {
 ///
 /// A line ends where `DATA` ends it: at CRLF, a bare CR or a bare LF.
 /// `message` is returned as is when it carries no such field.
-fn strip_bcc(message: Vec<u8>) -> Vec<u8> {
+fn strip_bcc(message: &[u8]) -> Cow<'_, [u8]> {
     let mut out = Vec::new();
     // NOTE: message[..copied] is in out already, once a field was stripped.
     let mut copied = 0;
@@ -388,11 +293,11 @@ fn strip_bcc(message: Vec<u8>) -> Vec<u8> {
     }
 
     if !stripped {
-        return message;
+        return Cow::Borrowed(message);
     }
 
     out.extend_from_slice(&message[copied..]);
-    out
+    Cow::Owned(out)
 }
 
 /// Whether a header line opens a `Bcc` or `Resent-Bcc` field, allowing
@@ -408,20 +313,24 @@ fn is_bcc(line: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use core::pin::pin;
+
     use alloc::{vec, vec::Vec};
 
     use crate::{
+        coroutine::{Smtp, SmtpReply, SmtpYield, script::HANDLE},
         message::*,
         rfc3461::parameter::{SmtpDsnNotify, SmtpDsnRet},
-        rfc5321::SmtpMailbox,
+        rfc5321::{SmtpMailbox, data::SmtpDataPieces},
     };
+    use pimalaya_coroutine::{buffer::ReadBuffer, io::Io, pump::Pump};
 
     #[test]
     fn removes_the_bcc_field_and_keeps_everything_else() {
         let raw =
             b"From: a@x\r\nTo: b@x\r\nBcc: c@x\r\nSubject: s\r\n\r\nBcc: in the body stays\r\n";
         assert_eq!(
-            strip_bcc(raw.to_vec()),
+            &*strip_bcc(raw),
             b"From: a@x\r\nTo: b@x\r\nSubject: s\r\n\r\nBcc: in the body stays\r\n"
         );
     }
@@ -429,25 +338,19 @@ mod tests {
     #[test]
     fn removes_folded_continuation_lines_and_any_case() {
         let raw = b"From: a@x\r\nBCC: c@x,\r\n d@x,\r\n\te@x\r\nTo: b@x\r\n\r\nbody\r\n";
-        assert_eq!(
-            strip_bcc(raw.to_vec()),
-            b"From: a@x\r\nTo: b@x\r\n\r\nbody\r\n"
-        );
+        assert_eq!(&*strip_bcc(raw), b"From: a@x\r\nTo: b@x\r\n\r\nbody\r\n");
     }
 
     #[test]
     fn removes_the_obsolete_spelling_with_space_before_the_colon() {
         let raw = b"From: a@x\r\nBcc : c@x\r\nTo: b@x\r\n\r\nbody\r\n";
-        assert_eq!(
-            strip_bcc(raw.to_vec()),
-            b"From: a@x\r\nTo: b@x\r\n\r\nbody\r\n"
-        );
+        assert_eq!(&*strip_bcc(raw), b"From: a@x\r\nTo: b@x\r\n\r\nbody\r\n");
     }
 
     #[test]
     fn leaves_a_message_without_bcc_byte_identical() {
         let raw = b"From: a@x\nTo: b@x\nX-Bccish: keep\n\nbody\n";
-        assert_eq!(strip_bcc(raw.to_vec()), raw.to_vec());
+        assert_eq!(&*strip_bcc(raw), raw);
     }
 
     #[test]
@@ -468,7 +371,7 @@ mod tests {
     fn removes_the_resent_bcc_field() {
         let raw = b"Resent-To: b@x\r\nResent-Bcc: c@x,\r\n d@x\r\nTo: e@x\r\n\r\nbody\r\n";
         assert_eq!(
-            strip_bcc(raw.to_vec()),
+            &*strip_bcc(raw),
             b"Resent-To: b@x\r\nTo: e@x\r\n\r\nbody\r\n"
         );
     }
@@ -490,8 +393,8 @@ mod tests {
                     n /= alphabet.len();
                 }
 
-                let kept = SmtpData::prepare_body(message.clone());
-                let sent = SmtpData::prepare_body(strip_bcc(message.clone()));
+                let kept = body(&message);
+                let sent = body(&strip_bcc(&message));
                 let expected = line_by_line(&kept);
 
                 assert_eq!(sent, expected, "{}", message.escape_ascii());
@@ -499,7 +402,13 @@ mod tests {
         }
     }
 
-    /// A `DATA` payload without the lines of its blind fields.
+    /// The `DATA` payload of `message`, its pieces joined.
+    fn body(message: &[u8]) -> Vec<u8> {
+        SmtpDataPieces::new(message).collect::<Vec<_>>().concat()
+    }
+
+    /// A `DATA` payload without the lines of its blind fields, an empty
+    /// message being transmitted as one empty line.
     fn line_by_line(payload: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
         let mut in_header = true;
@@ -527,7 +436,6 @@ mod tests {
             out.extend_from_slice(line);
         }
 
-        // NOTE: an empty message is transmitted as one empty line
         if out.is_empty() {
             out.extend_from_slice(b"\r\n");
         }
@@ -693,6 +601,8 @@ mod tests {
 
     const OK: &[u8] = b"250 ok\r\n";
 
+    type SendResult = Result<Vec<SmtpMessageSendRefusal>, SmtpMessageSendError>;
+
     fn path(address: &'static str) -> SmtpForwardPath<'static> {
         SmtpForwardPath(SmtpMailbox::try_from(address).unwrap())
     }
@@ -712,35 +622,47 @@ mod tests {
         recipients: &[&'static str],
         options: SmtpMessageSendOptions,
         replies: &[&[u8]],
-    ) -> (Vec<Vec<u8>>, <SmtpMessageSend as SmtpCoroutine>::Return) {
+    ) -> (Vec<Vec<u8>>, SendResult) {
         run(recipients, b"body\r\n", options, replies)
     }
 
+    /// Drives the send over a host recording every write, its pieces
+    /// joined, and answering each read with the next canned reply, an
+    /// empty one meaning EOF.
     fn run(
         recipients: &[&'static str],
         raw: &[u8],
         options: SmtpMessageSendOptions,
         replies: &[&[u8]],
-    ) -> (Vec<Vec<u8>>, <SmtpMessageSend as SmtpCoroutine>::Return) {
+    ) -> (Vec<Vec<u8>>, SendResult) {
         let SmtpForwardPath(sender) = path("a@x");
+        let reverse_path = SmtpReversePath::SmtpMailbox(sender);
+        let forward_paths: Vec<_> = recipients.iter().copied().map(path).collect();
 
-        let mut send = SmtpMessageSend::new(
-            SmtpReversePath::SmtpMailbox(sender),
-            recipients.iter().copied().map(path),
-            raw.to_vec(),
-            options,
-        );
+        let io = Io::<Smtp>::new();
+        let send = smtp_message_send(io, HANDLE, &reverse_path, &forward_paths, raw, &options);
+        let send = pin!(send);
 
+        let mut pump = Pump::<Smtp, _, _>::new(send, ReadBuffer::new(4096, 1024 * 1024));
         let mut replies = replies.iter().copied();
-        let mut arg = None;
         let mut written = Vec::new();
 
-        loop {
-            match send.resume(arg.take()) {
-                SmtpCoroutineState::Yielded(SmtpYield::WantsWrite(bytes)) => written.push(bytes),
-                SmtpCoroutineState::Yielded(SmtpYield::WantsRead) => arg = replies.next(),
-                SmtpCoroutineState::Complete(result) => break (written, result),
+        while let Some((ask, mut answer)) = pump.resume() {
+            match ask {
+                SmtpYield::Write((_, pieces)) => {
+                    written.push(pieces);
+                    answer.reply(SmtpReply::Write(Ok(())));
+                }
+                SmtpYield::Read((handle, _)) => {
+                    let reply = replies.next().expect("no canned reply left");
+                    let spare = answer.spare(handle).unwrap();
+                    spare[..reply.len()].copy_from_slice(reply);
+                    answer.filled(handle, reply.len());
+                }
+                _ => panic!("expected a read or a write"),
             }
         }
+
+        (written, pump.output())
     }
 }

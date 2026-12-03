@@ -1,6 +1,9 @@
 //! Blocking, rustls-only example: open a TCP+TLS connection by hand,
-//! pump [`SmtpGreetingGet`] manually, print the server's greeting.
+//! drive [`smtp_greeting_get`] with a [`Pump`], print the server's greeting.
 //! No io-smtp features required.
+//!
+//! The host owns the socket and the read buffer; the coroutine yields
+//! requests and parses the reply in place.
 //!
 //! Run with: `HOST=smtp.example.org cargo run --example std_coroutine`
 
@@ -9,13 +12,12 @@ use std::{
     error::Error,
     io::{Read, Write},
     net::TcpStream,
+    pin::pin,
     sync::Arc,
 };
 
-use io_smtp::{
-    coroutine::{SmtpCoroutine, SmtpCoroutineState, SmtpYield},
-    rfc5321::greeting::SmtpGreetingGet,
-};
+use io_smtp::{coroutine::*, rfc5321::greeting::smtp_greeting_get};
+use pimalaya_coroutine::{buffer::*, io::*, net::*, pump::*};
 use rustls::{ClientConfig, ClientConnection, StreamOwned, crypto::ring, pki_types::ServerName};
 use rustls_platform_verifier::ConfigVerifierExt;
 
@@ -36,26 +38,25 @@ fn main() -> Result<(), Box<dyn Error>> {
     let sock = TcpStream::connect((host.as_str(), port))?;
     let mut stream = StreamOwned::new(tls, sock);
 
-    let mut buf = [0u8; 4096];
+    let coroutine = pin!(smtp_greeting_get(Io::<Smtp>::new(), Handle(0)));
+    let mut pump = Pump::<Smtp, _, _>::new(coroutine, ReadBuffer::new(4096, 128 * 1024));
 
-    let mut coroutine = SmtpGreetingGet::new();
-    let mut arg = None;
+    while let Some((ask, mut answer)) = pump.resume() {
+        match ask {
+            SmtpYield::Read((handle, _)) => {
+                let n = stream.read(answer.spare(handle)?)?;
+                answer.filled(handle, n);
+            }
+            SmtpYield::Write((_, pieces)) => {
+                stream.write_all(&pieces)?;
 
-    let greeting = loop {
-        match coroutine.resume(arg.take()) {
-            SmtpCoroutineState::Yielded(SmtpYield::WantsWrite(bytes)) => {
-                stream.write_all(&bytes)?;
+                answer.reply(SmtpReply::Write(Ok(())));
             }
-            SmtpCoroutineState::Yielded(SmtpYield::WantsRead) => {
-                let n = stream.read(&mut buf)?;
-                arg = Some(&buf[..n]);
-            }
-            SmtpCoroutineState::Complete(Ok(greeting)) => break greeting,
-            SmtpCoroutineState::Complete(Err(err)) => return Err(err.into()),
+            _ => return Err("unexpected transport request".into()),
         }
-    };
+    }
 
-    println!("{greeting:?}");
+    println!("{:?}", pump.output()?);
 
     Ok(())
 }

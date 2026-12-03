@@ -1,0 +1,132 @@
+//! Whole SMTP sessions under Miri, every request borrowing and every
+//! read split, driven directly and through a layer. The core's own misuse
+//! tests live in pimalaya-coroutine.
+//!
+//! ```sh
+//! cargo miri test --no-default-features --features client --test soundness
+//! ```
+
+#![cfg(feature = "client")]
+
+use std::{future::Future, pin::pin};
+
+use io_sasl::mechanism::Sasl;
+use io_smtp::{
+    coroutine::{Smtp, SmtpSessionIo},
+    message::{SmtpMessageSendOptions, smtp_message_send},
+    rfc5321::{SmtpEhloDomain, SmtpForwardPath, SmtpMailbox, SmtpReversePath, quit::smtp_quit},
+    session::{SmtpSessionOpenOptions, SmtpSessionTransport, smtp_session_open},
+};
+use pimalaya_coroutine::{buffer::ReadBuffer, io::Io, net::*, pump::Pump, vocab};
+
+vocab! {
+    Wire, WireYield, WireReply {
+        Read(NetRead),
+        Write(NetWrite),
+        Connect(NetConnect),
+        TlsUpgrade(NetTlsUpgrade),
+    }
+}
+
+/// A layer passing every request down untouched.
+async fn relay<V: SmtpSessionIo, F: Future>(io: Io<V>, inner: F) -> F::Output {
+    let inner = pin!(inner);
+    let mut pump = Pump::<Smtp, _, _>::new(inner, ReadBuffer::new(64, 1024));
+
+    while let Some((ask, answer)) = pump.resume() {
+        ask.forward(io, answer).await;
+    }
+
+    pump.output()
+}
+
+/// Opens a session, sends a message, quits.
+async fn session<V: SmtpSessionIo>(io: Io<V>) -> Result<(), String> {
+    let transport = SmtpSessionTransport::Tcp {
+        host: "localhost".into(),
+        port: 25,
+    };
+    let domain = SmtpEhloDomain::try_from("localhost").unwrap();
+    let opts = SmtpSessionOpenOptions::default();
+    let (handle, _) = smtp_session_open(io, &transport, &domain, None::<Sasl>, &opts)
+        .await
+        .map_err(|err| err.to_string())?;
+
+    let from = SmtpReversePath::SmtpMailbox(SmtpMailbox::try_from("alice@localhost").unwrap());
+    let to = [SmtpForwardPath(
+        SmtpMailbox::try_from("bob@localhost").unwrap(),
+    )];
+    let message = b"Subject: hi\r\n\r\nHello.\r\n";
+    let options = SmtpMessageSendOptions::default();
+    smtp_message_send(io, handle, &from, &to, message, &options)
+        .await
+        .map_err(|err| err.to_string())?;
+
+    smtp_quit(io, handle).await.map_err(|err| err.to_string())
+}
+
+/// A server replying by the first word of each line, three bytes per
+/// read.
+fn serve<F: Future>(coroutine: F) -> F::Output {
+    let coroutine = pin!(coroutine);
+    let mut pump = Pump::<Wire, _, _>::new(coroutine, ReadBuffer::new(8, 1024));
+    let (mut inbox, mut outbox, mut data) = (Vec::new(), Vec::new(), false);
+
+    while let Some((ask, mut answer)) = pump.resume() {
+        match ask {
+            WireYield::Connect(_) => {
+                outbox.extend_from_slice(b"220 localhost ESMTP\r\n");
+                answer.reply(WireReply::Connect(Ok(Handle(0))));
+            }
+            WireYield::TlsUpgrade(_) => answer.reply(WireReply::TlsUpgrade(Ok(()))),
+            WireYield::Read((handle, _)) => {
+                let spare = answer.spare(handle).unwrap();
+                let n = 3.min(outbox.len()).min(spare.len());
+                spare[..n].copy_from_slice(&outbox[..n]);
+                outbox.drain(..n);
+                answer.filled(handle, n);
+            }
+            WireYield::Write((_, bytes)) => {
+                inbox.extend_from_slice(&bytes);
+
+                while let Some(end) = inbox.windows(2).position(|w| w == b"\r\n") {
+                    let line: Vec<u8> = inbox.drain(..end + 2).collect();
+
+                    if data {
+                        if line == b".\r\n" {
+                            data = false;
+                            outbox.extend_from_slice(b"250 queued\r\n");
+                        }
+                        continue;
+                    }
+
+                    data = line.starts_with(b"DATA");
+                    let reply: &[u8] = match line.get(..4).unwrap_or_default() {
+                        b"EHLO" => b"250-localhost\r\n250 8BITMIME\r\n",
+                        b"MAIL" | b"RCPT" => b"250 ok\r\n",
+                        b"DATA" => b"354 go\r\n",
+                        b"QUIT" => b"221 bye\r\n",
+                        _ => b"500 what\r\n",
+                    };
+                    outbox.extend_from_slice(reply);
+                }
+
+                answer.reply(WireReply::Write(Ok(())));
+            }
+        }
+    }
+
+    pump.output()
+}
+
+/// A whole session, every request borrowing and every read split.
+#[test]
+fn session_direct() {
+    serve(session(Io::<Wire>::new())).unwrap();
+}
+
+/// The same session through a layer forwarding everything.
+#[test]
+fn session_through_a_layer() {
+    serve(relay(Io::<Wire>::new(), session(Io::<Smtp>::new()))).unwrap();
+}

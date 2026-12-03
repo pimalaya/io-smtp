@@ -3,33 +3,32 @@
 //! Coverage-guided fuzz target for the reply parsers. The oracle:
 //! whatever a server sends, split however the transport splits it, the
 //! coroutines answer or fail, never panic, never spin on EOF, and never
-//! refuse a reply as too large before it outgrew the limit. A reply reads
-//! as a greeting when its code is 220, as an EHLO response when it is 250,
-//! and neither is ever reported as refused.
+//! refuse a reply as too large before it outgrew the limit, nor fill the
+//! host's read buffer before. A reply reads as a greeting when its code is
+//! 220, as an EHLO response when it is 250, and neither is ever reported as
+//! refused.
+
+use std::{future::Future, pin::pin};
 
 use arbitrary::Arbitrary;
 use io_sasl::{
     rfc5801::SaslGs2ChannelBinding,
     rfc5802::{SaslScramCreds, SaslScramOptions},
 };
-use io_smtp::{
-    coroutine::*,
-    rfc3207::starttls::SmtpStartTls,
-    rfc4954::auth_data::{SmtpAuthData, parse_challenge},
-    rfc5321::{
+use pimalaya_coroutine::{buffer::ReadBuffer, io::Io, net::Handle, pump::Pump};
+use io_smtp::{coroutine::{Smtp, SmtpReply, SmtpYield}, rfc3207::starttls::smtp_start_tls, rfc4954::auth_data::{SmtpAuthData, parse_challenge}, rfc5321::{
         SmtpEhloDomain, SmtpEhloResponse, SmtpGreeting, SmtpResponse,
-        ehlo::{SmtpEhlo, SmtpEhloError},
-        greeting::{SmtpGreetingGet, SmtpGreetingGetError},
-    },
-    rfc7677::auth_scram_sha_256::{SmtpAuthScramSha256, SmtpAuthScramSha256Options},
-    sasl::auth_login::{SmtpAuthLogin, SmtpAuthLoginOptions},
-    send::{SMTP_MAX_REPLY_LEN, SmtpCommandSend, SmtpCommandSendError},
-};
+        ehlo::{SmtpEhloError, smtp_ehlo},
+        greeting::{SmtpGreetingGetError, smtp_greeting_get},
+    }, rfc7677::auth_scram_sha_256::{SmtpAuthScramSha256Options, smtp_auth_scram_sha256}, sasl::auth_login::{SmtpAuthLoginOptions, smtp_auth_login}, send::{SMTP_MAX_REPLY_LEN, SmtpCommandSendError, smtp_command_send}};
 use libfuzzer_sys::fuzz_target;
 use secrecy::SecretString;
 
 /// How many reads a coroutine may still ask for once EOF was reported.
 const MAX_READS_AFTER_EOF: usize = 2;
+
+const IO: Io<Smtp> = Io::new();
+const HANDLE: Handle = Handle(0);
 
 #[derive(Arbitrary, Debug)]
 struct Input {
@@ -48,23 +47,23 @@ fuzz_target!(|input: Input| {
         let _ = parse_challenge(&String::from_utf8_lossy(first));
     }
 
-    let domain = || SmtpEhloDomain::try_from("example.com").unwrap();
+    let domain = SmtpEhloDomain::try_from("example.com").unwrap();
 
-    let (_, result) = check(SmtpGreetingGet::new(), &input.reads);
+    let (_, result) = check(smtp_greeting_get(IO, HANDLE), &input.reads);
 
     if let Err(SmtpGreetingGetError::Rejected { code, .. }) = result {
         assert_ne!(code, 220, "refused a greeting");
     }
 
-    let (_, result) = check(SmtpEhlo::new(domain()), &input.reads);
+    let (_, result) = check(smtp_ehlo(IO, HANDLE, &domain), &input.reads);
 
     if let Err(SmtpEhloError::Rejected { code, .. }) = result {
         assert_ne!(code, 250, "refused an EHLO response");
     }
 
-    let _ = check(SmtpStartTls::new(), &input.reads);
+    let _ = check(smtp_start_tls(IO, HANDLE), &input.reads);
 
-    let send = SmtpCommandSend::new(b"NOOP\r\n".to_vec());
+    let send = smtp_command_send(IO, HANDLE, &[b"NOOP\r\n"]);
     let (fed, result) = check(send, &input.reads);
 
     if let Err(SmtpCommandSendError::TooLarge(limit)) = result {
@@ -78,10 +77,8 @@ fuzz_target!(|input: Input| {
         initial_request: input.initial_request,
         ensure_capabilities: input.ensure_capabilities,
     };
-    let _ = check(
-        SmtpAuthLogin::new("alice", &password, domain(), opts),
-        &input.reads,
-    );
+    let login = smtp_auth_login(IO, HANDLE, "alice", &password, &domain, &opts);
+    let _ = check(login, &input.reads);
 
     let creds = SaslScramCreds {
         username: "user".into(),
@@ -99,38 +96,50 @@ fuzz_target!(|input: Input| {
         ensure_capabilities: input.ensure_capabilities,
         scram,
     };
-    let _ = check(
-        SmtpAuthScramSha256::new(creds, domain(), opts),
-        &input.reads,
-    );
+    let scram = smtp_auth_scram_sha256(IO, HANDLE, creds, &domain, &opts);
+    let _ = check(scram, &input.reads);
 });
 
-/// Runs `cor` against the reads then EOF, returning how many bytes it was
-/// fed and how it completed.
-fn check<C>(mut cor: C, reads: &[Vec<u8>]) -> (usize, C::Return)
-where
-    C: SmtpCoroutine<Yield = SmtpYield>,
-{
+/// Runs `coroutine` against the reads then EOF, each read handed as far
+/// as the host's buffer has room, returning how many bytes it was fed and
+/// how it completed.
+fn check<F: Future>(coroutine: F, reads: &[Vec<u8>]) -> (usize, F::Output) {
+    let coroutine = pin!(coroutine);
+    let buffer = ReadBuffer::new(64, 2 * SMTP_MAX_REPLY_LEN);
+    let mut pump = Pump::<Smtp, _, _>::new(coroutine, buffer);
     let mut reads = reads.iter().filter(|r| !r.is_empty());
+    let mut pending: &[u8] = &[];
     let mut reads_after_eof = 0;
     let mut fed = 0;
-    let mut arg: Option<&[u8]> = None;
 
-    loop {
-        match cor.resume(arg.take()) {
-            SmtpCoroutineState::Yielded(SmtpYield::WantsWrite(_)) => {}
-            SmtpCoroutineState::Yielded(SmtpYield::WantsRead) => match reads.next() {
-                Some(read) => {
-                    fed += read.len();
-                    arg = Some(read);
+    while let Some((ask, answer)) = pump.resume() {
+        match ask {
+            SmtpYield::Write(_) => answer.reply(SmtpReply::Write(Ok(()))),
+            SmtpYield::Connect(_) => answer.reply(SmtpReply::Connect(Ok(HANDLE))),
+            SmtpYield::TlsUpgrade(_) => answer.reply(SmtpReply::TlsUpgrade(Ok(()))),
+            SmtpYield::Read((handle, _)) => {
+                if pending.is_empty() {
+                    pending = reads.next().map(Vec::as_slice).unwrap_or_default();
                 }
-                None => {
+
+                let mut answer = answer;
+                let spare = answer
+                    .spare(handle)
+                    .expect("read buffer full before the reply limit");
+                let n = pending.len().min(spare.len());
+
+                if n == 0 {
                     reads_after_eof += 1;
                     assert!(reads_after_eof <= MAX_READS_AFTER_EOF, "spins on EOF");
-                    arg = Some(b"");
                 }
-            },
-            SmtpCoroutineState::Complete(result) => return (fed, result),
+
+                spare[..n].copy_from_slice(&pending[..n]);
+                pending = &pending[n..];
+                fed += n;
+                answer.filled(handle, n);
+            }
         }
     }
+
+    (fed, pump.output())
 }

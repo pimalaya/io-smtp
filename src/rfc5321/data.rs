@@ -7,45 +7,56 @@
 //! use std::{
 //!     io::{Read, Write},
 //!     net::TcpStream,
+//!     pin::pin,
 //! };
 //!
 //! use io_smtp::{
-//!     coroutine::{SmtpCoroutine, SmtpCoroutineState, SmtpYield},
-//!     rfc5321::data::SmtpData,
+//!     coroutine::{Smtp, SmtpReply, SmtpYield},
+//!     rfc5321::data::smtp_data,
 //! };
+//! use pimalaya_coroutine::{buffer::ReadBuffer, io::Io, net::Handle, pump::Pump};
 //!
 //! // Ready stream needed (TCP-connected, TLS-negociated, MAIL/RCPT done)
 //! let mut stream = TcpStream::connect("localhost:25").unwrap();
 //!
-//! let mut buf = [0u8; 4096];
+//! let message = b"Subject: hi\r\n\r\nhello\r\n";
+//! let coroutine = pin!(smtp_data(Io::<Smtp>::new(), Handle(0), message));
+//! let buffer = ReadBuffer::new(4096, 128 * 1024);
+//! let mut pump = Pump::<Smtp, _, _>::new(coroutine, buffer);
 //!
-//! let message = b"Subject: hi\r\n\r\nhello\r\n".to_vec();
-//! let mut coroutine = SmtpData::new(message);
-//! let mut arg = None;
-//!
-//! loop {
-//!     match coroutine.resume(arg.take()) {
-//!         SmtpCoroutineState::Yielded(SmtpYield::WantsWrite(bytes)) => {
+//! while let Some((ask, mut answer)) = pump.resume() {
+//!     match ask {
+//!         SmtpYield::Write((_, bytes)) => {
 //!             stream.write_all(&bytes).unwrap();
+//!             answer.reply(SmtpReply::Write(Ok(())));
 //!         }
-//!         SmtpCoroutineState::Yielded(SmtpYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
+//!         SmtpYield::Read((handle, _)) => {
+//!             let spare = answer.spare(handle).unwrap();
+//!             let n = stream.read(spare).unwrap();
+//!             answer.filled(handle, n);
 //!         }
-//!         SmtpCoroutineState::Complete(Ok(())) => break,
-//!         SmtpCoroutineState::Complete(Err(err)) => panic!("{err}"),
+//!         _ => unreachable!("DATA only reads and writes"),
 //!     }
 //! }
+//!
+//! pump.output().unwrap();
 //! ```
-
-use core::fmt;
 
 use alloc::{string::String, vec::Vec};
 
-use log::{debug, trace};
+use log::debug;
 use thiserror::Error;
 
-use crate::{coroutine::*, rfc5321::SmtpReplyCode, scan::position, send::*, smtp_try};
+use crate::{
+    coroutine::SmtpIo,
+    rfc5321::SmtpReplyCode,
+    scan::position,
+    send::{SmtpCommandSendError, smtp_command_send},
+};
+use pimalaya_coroutine::{
+    io::{Io, WRITE_CHUNK},
+    net::Handle,
+};
 
 const CR: u8 = b'\r';
 const LF: u8 = b'\n';
@@ -94,41 +105,144 @@ pub enum SmtpDataError {
     Send(#[from] SmtpCommandSendError),
 }
 
-/// I/O-free SMTP DATA coroutine.
-pub struct SmtpData {
-    state: State,
-    body: Option<Vec<u8>>,
-}
+/// Sends `DATA`, then `message` (the complete email, headers plus body)
+/// and its terminator.
+///
+/// The message is written as slices of itself and of constants, batched
+/// on the coroutine's stack, never copied: see [`SmtpDataPieces`].
+pub async fn smtp_data<V: SmtpIo>(
+    io: Io<V>,
+    handle: Handle,
+    message: &[u8],
+) -> Result<(), SmtpDataError> {
+    let response = smtp_command_send(io, handle, &[b"DATA\r\n"]).await?;
 
-impl SmtpData {
-    /// `message` is the complete email (headers + body); line endings,
-    /// dot-stuffing and the terminator are taken care of internally.
-    pub fn new(message: Vec<u8>) -> Self {
-        Self {
-            state: State::SendCommand(SmtpCommandSend::new(SmtpDataCommand)),
-            body: Some(message),
+    if response.code != SmtpReplyCode::START_MAIL_INPUT {
+        let code = response.code.code();
+        let message = response.message();
+        return Err(SmtpDataError::CommandRejected { code, message });
+    }
+
+    debug!("data accepted, sending body");
+
+    let mut pieces = Vec::new();
+    let mut size = 0;
+
+    for piece in SmtpDataPieces::new(message) {
+        pieces.push(piece);
+        size += piece.len();
+
+        if size >= WRITE_CHUNK {
+            io.write(handle, &pieces)
+                .await
+                .map_err(SmtpCommandSendError::from)?;
+            pieces.clear();
+            size = 0;
         }
     }
 
-    /// Turns every bare CR and bare LF of `message` into CRLF, doubles the
-    /// dot starting a line, ends the last line, then appends the `.` line.
-    ///
-    /// `message` is reused as is when it needs none of the first two.
-    ///
-    /// Refs: <https://datatracker.ietf.org/doc/html/rfc5321#section-2.3.8>,
-    /// <https://datatracker.ietf.org/doc/html/rfc5321#section-4.5.2>
-    pub(crate) fn prepare_body(message: Vec<u8>) -> Vec<u8> {
-        let mut out = Vec::new();
-        // NOTE: message[..copied] is in out already, once out is used.
-        let mut copied = 0;
-        let mut at = 0;
+    let response = smtp_command_send(io, handle, &pieces).await?;
 
-        if message.first() == Some(&b'.') {
-            out.push(b'.');
+    if response.code == SmtpReplyCode::OK {
+        debug!("body accepted");
+        return Ok(());
+    }
+
+    let code = response.code.code();
+    let message = response.message();
+    Err(SmtpDataError::BodyRejected { code, message })
+}
+
+/// The DATA body as slices: every bare CR and bare LF becomes CRLF, a
+/// dot starting a line is doubled, the last line is ended, then the `.`
+/// line closes the body.
+///
+/// Refs: <https://datatracker.ietf.org/doc/html/rfc5321#section-2.3.8>,
+/// <https://datatracker.ietf.org/doc/html/rfc5321#section-4.5.2>
+pub struct SmtpDataPieces<'a> {
+    message: &'a [u8],
+    at: usize,
+    copied: usize,
+    queue: [&'a [u8]; 3],
+    head: usize,
+    queued: usize,
+    started: bool,
+    done: bool,
+}
+
+impl<'a> SmtpDataPieces<'a> {
+    /// Splits `message` into the pieces of its DATA body.
+    pub fn new(message: &'a [u8]) -> Self {
+        Self {
+            message,
+            at: 0,
+            copied: 0,
+            queue: [&[]; 3],
+            head: 0,
+            queued: 0,
+            started: false,
+            done: false,
         }
+    }
 
-        while let Some(i) = position(&message[at..], |b| (b == CR) | (b == LF)) {
-            let i = at + i;
+    fn push(&mut self, piece: &'a [u8]) {
+        self.queue[self.queued] = piece;
+        self.queued += 1;
+    }
+}
+
+impl<'a> Iterator for SmtpDataPieces<'a> {
+    type Item = &'a [u8];
+
+    fn next(&mut self) -> Option<&'a [u8]> {
+        loop {
+            if self.head < self.queued {
+                let piece = self.queue[self.head];
+                self.head += 1;
+
+                if piece.is_empty() {
+                    continue;
+                }
+
+                return Some(piece);
+            }
+
+            if self.done {
+                return None;
+            }
+
+            self.head = 0;
+            self.queued = 0;
+            let message = self.message;
+
+            if !self.started {
+                self.started = true;
+
+                if message.first() == Some(&b'.') {
+                    self.push(b".");
+                }
+
+                continue;
+            }
+
+            let Some(i) = position(&message[self.at..], |b| (b == CR) | (b == LF)) else {
+                self.push(&message[self.copied..]);
+
+                let ended = match self.copied < message.len() {
+                    true => message.ends_with(CRLF),
+                    false => !message.is_empty(),
+                };
+
+                if !ended {
+                    self.push(CRLF);
+                }
+
+                self.push(b".\r\n");
+                self.done = true;
+                continue;
+            };
+
+            let i = self.at + i;
 
             let (end, bare) = match message.get(i..i + 2) {
                 Some(CRLF) => (i + 2, false),
@@ -138,97 +252,17 @@ impl SmtpData {
             let dot = message.get(end) == Some(&b'.');
 
             if bare || dot {
-                if out.is_empty() {
-                    out.reserve(message.len() + message.len() / 32 + 8);
-                }
-
-                out.extend_from_slice(&message[copied..i]);
-                out.extend_from_slice(CRLF);
+                self.push(&message[self.copied..i]);
+                self.push(CRLF);
 
                 if dot {
-                    out.push(b'.');
+                    self.push(b".");
                 }
 
-                copied = end;
+                self.copied = end;
             }
 
-            at = end;
-        }
-
-        let mut body = match out.is_empty() {
-            true => message,
-            false => {
-                out.extend_from_slice(&message[copied..]);
-                out
-            }
-        };
-
-        if !body.ends_with(CRLF) {
-            body.extend_from_slice(CRLF);
-        }
-
-        body.extend_from_slice(b".\r\n");
-        body
-    }
-}
-
-impl SmtpCoroutine for SmtpData {
-    type Yield = SmtpYield;
-    type Return = Result<(), SmtpDataError>;
-
-    fn resume(&mut self, mut arg: Option<&[u8]>) -> SmtpCoroutineState<Self::Yield, Self::Return> {
-        loop {
-            match &mut self.state {
-                State::SendCommand(send) => {
-                    let out = smtp_try!(send, arg.take());
-
-                    if out.response.code != SmtpReplyCode::START_MAIL_INPUT {
-                        let code = out.response.code.code();
-                        let message = out.response.message();
-                        return SmtpCoroutineState::Complete(Err(SmtpDataError::CommandRejected {
-                            code,
-                            message,
-                        }));
-                    }
-
-                    let body = self.body.take().expect("body taken twice");
-                    let prepared = Self::prepare_body(body);
-
-                    let len = prepared.len();
-                    self.state = State::SendBody(SmtpCommandSend::new(SmtpDataBody(prepared)));
-                    debug!("data accepted, sending body");
-                    trace!("prepared body: {len} bytes");
-                }
-                State::SendBody(send) => {
-                    let out = smtp_try!(send, arg.take());
-
-                    if out.response.code == SmtpReplyCode::OK {
-                        debug!("body accepted");
-                        return SmtpCoroutineState::Complete(Ok(()));
-                    }
-
-                    let code = out.response.code.code();
-                    let message = out.response.message();
-                    return SmtpCoroutineState::Complete(Err(SmtpDataError::BodyRejected {
-                        code,
-                        message,
-                    }));
-                }
-            }
-        }
-    }
-}
-
-enum State {
-    SendCommand(SmtpCommandSend<SmtpDataCommand>),
-    SendBody(SmtpCommandSend<SmtpDataBody>),
-}
-
-impl fmt::Display for State {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::SendCommand(_) => f.write_str("send data"),
-            Self::SendBody(_) => f.write_str("send body"),
+            self.at = end;
         }
     }
 }
@@ -237,30 +271,37 @@ impl fmt::Display for State {
 mod tests {
     use alloc::vec::Vec;
 
-    use crate::{rfc5321::data::*, send::SmtpCommandSendError};
+    use crate::{
+        coroutine::{
+            Smtp,
+            script::{HANDLE, Step::*, script},
+        },
+        rfc5321::data::*,
+        send::SmtpCommandSendError,
+    };
+    use pimalaya_coroutine::{
+        io::{Io, WRITE_CHUNK},
+        net::NetError,
+    };
 
     #[test]
     fn success_returns_ok() {
-        let mut data = SmtpData::new(b"Subject: hi\r\n\r\nbody\r\n".to_vec());
+        let message = b"Subject: hi\r\n\r\nbody\r\n";
+        let steps = [
+            Write(b"DATA\r\n"),
+            Read(b"354 send body\r\n"),
+            Write(b"Subject: hi\r\n\r\nbody\r\n.\r\n"),
+            Read(b"250 message accepted\r\n"),
+        ];
 
-        let bytes = expect_wants_write(&mut data, None);
-        assert_eq!(bytes, b"DATA\r\n");
-
-        expect_wants_read(&mut data);
-        let body_bytes = expect_wants_write(&mut data, Some(b"354 send body\r\n"));
-        assert!(body_bytes.ends_with(b"\r\n.\r\n"));
-
-        expect_wants_read(&mut data);
-        expect_complete_ok(&mut data, b"250 message accepted\r\n");
+        script(smtp_data(Io::<Smtp>::new(), HANDLE, message), &steps).unwrap();
     }
 
     #[test]
     fn command_rejected_returns_command_error() {
-        let mut data = SmtpData::new(b"hi\r\n".to_vec());
-        let _ = expect_wants_write(&mut data, None);
-        expect_wants_read(&mut data);
+        let steps = [Write(b"DATA\r\n"), Read(b"503 bad sequence\r\n")];
 
-        let err = expect_complete_err(&mut data, b"503 bad sequence\r\n");
+        let err = script(smtp_data(Io::<Smtp>::new(), HANDLE, b"hi\r\n"), &steps).unwrap_err();
         let SmtpDataError::CommandRejected { code, message } = err else {
             panic!("expected SmtpDataError::CommandRejected, got {err:?}");
         };
@@ -270,13 +311,14 @@ mod tests {
 
     #[test]
     fn body_rejected_returns_body_error() {
-        let mut data = SmtpData::new(b"hi\r\n".to_vec());
-        let _ = expect_wants_write(&mut data, None);
-        expect_wants_read(&mut data);
-        let _ = expect_wants_write(&mut data, Some(b"354 send body\r\n"));
-        expect_wants_read(&mut data);
+        let steps = [
+            Write(b"DATA\r\n"),
+            Read(b"354 send body\r\n"),
+            Write(b"hi\r\n.\r\n"),
+            Read(b"552 too large\r\n"),
+        ];
 
-        let err = expect_complete_err(&mut data, b"552 too large\r\n");
+        let err = script(smtp_data(Io::<Smtp>::new(), HANDLE, b"hi\r\n"), &steps).unwrap_err();
         let SmtpDataError::BodyRejected { code, message } = err else {
             panic!("expected SmtpDataError::BodyRejected, got {err:?}");
         };
@@ -286,13 +328,13 @@ mod tests {
 
     #[test]
     fn dot_stuffs_leading_dot_lines() {
-        let body = SmtpData::prepare_body(b".hello\r\n.\r\nx\r\n".to_vec());
+        let body = prepare_body(b".hello\r\n.\r\nx\r\n");
         assert_eq!(body, b"..hello\r\n..\r\nx\r\n.\r\n");
     }
 
     #[test]
     fn turns_bare_line_endings_into_crlf() {
-        let body = SmtpData::prepare_body(b"a\nb\rc\r\nd".to_vec());
+        let body = prepare_body(b"a\nb\rc\r\nd");
         assert_eq!(body, b"a\r\nb\r\nc\r\nd\r\n.\r\n");
     }
 
@@ -300,13 +342,13 @@ mod tests {
     /// reading bare line endings.
     #[test]
     fn dot_stuffs_after_bare_line_endings() {
-        let body = SmtpData::prepare_body(b"a\r.\r\nb\n.\nc".to_vec());
+        let body = prepare_body(b"a\r.\r\nb\n.\nc");
         assert_eq!(body, b"a\r\n..\r\nb\r\n..\r\nc\r\n.\r\n");
     }
 
     #[test]
     fn ends_an_empty_message() {
-        assert_eq!(SmtpData::prepare_body(Vec::new()), b"\r\n.\r\n");
+        assert_eq!(prepare_body(b""), b"\r\n.\r\n");
     }
 
     #[test]
@@ -324,9 +366,14 @@ mod tests {
                 }
 
                 let expected = byte_by_byte(&message);
-                assert_eq!(SmtpData::prepare_body(message.clone()), expected);
+                assert_eq!(prepare_body(&message), expected);
             }
         }
+    }
+
+    /// The DATA body of `message`, its pieces joined.
+    fn prepare_body(message: &[u8]) -> Vec<u8> {
+        SmtpDataPieces::new(message).flatten().copied().collect()
     }
 
     /// The rewrite of RFC 5321 sections 2.3.8 and 4.5.2, one byte at a time.
@@ -363,42 +410,31 @@ mod tests {
 
     #[test]
     fn eof_returns_eof_error() {
-        let mut data = SmtpData::new(b"hi\r\n".to_vec());
-        let _ = expect_wants_write(&mut data, None);
-        expect_wants_read(&mut data);
+        let steps = [Write(b"DATA\r\n"), Read(b"")];
 
-        let err = expect_complete_err(&mut data, b"");
+        let err = script(smtp_data(Io::<Smtp>::new(), HANDLE, b"hi\r\n"), &steps).unwrap_err();
         assert!(matches!(
             err,
             SmtpDataError::Send(SmtpCommandSendError::Eof)
         ));
     }
 
-    fn expect_wants_write(cor: &mut SmtpData, arg: Option<&[u8]>) -> Vec<u8> {
-        match cor.resume(arg) {
-            SmtpCoroutineState::Yielded(SmtpYield::WantsWrite(bytes)) => bytes,
-            state => panic!("expected WantsWrite, got {state:?}"),
-        }
-    }
+    /// A message larger than a chunk fails at its first chunk: the rest is
+    /// never written.
+    #[test]
+    fn a_failed_chunk_returns_net_error() {
+        let message = alloc::vec![b'x'; WRITE_CHUNK + 1];
+        let steps = [
+            Write(b"DATA\r\n"),
+            Read(b"354 send body\r\n"),
+            Fail(NetError::Interrupted),
+        ];
 
-    fn expect_wants_read(cor: &mut SmtpData) {
-        match cor.resume(None) {
-            SmtpCoroutineState::Yielded(SmtpYield::WantsRead) => {}
-            state => panic!("expected WantsRead, got {state:?}"),
-        }
-    }
-
-    fn expect_complete_ok(cor: &mut SmtpData, reply: &[u8]) {
-        match cor.resume(Some(reply)) {
-            SmtpCoroutineState::Complete(Ok(())) => {}
-            state => panic!("expected Complete(Ok), got {state:?}"),
-        }
-    }
-
-    fn expect_complete_err(cor: &mut SmtpData, reply: &[u8]) -> SmtpDataError {
-        match cor.resume(Some(reply)) {
-            SmtpCoroutineState::Complete(Err(err)) => err,
-            state => panic!("expected Complete(Err), got {state:?}"),
-        }
+        let data = smtp_data(Io::<Smtp>::new(), HANDLE, &message);
+        let err = script(data, &steps).unwrap_err();
+        assert!(matches!(
+            err,
+            SmtpDataError::Send(SmtpCommandSendError::Net(NetError::Interrupted))
+        ));
     }
 }

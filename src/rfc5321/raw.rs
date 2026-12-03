@@ -15,47 +15,53 @@
 //! use std::{
 //!     io::{Read, Write},
 //!     net::TcpStream,
+//!     pin::pin,
 //! };
 //!
 //! use io_smtp::{
-//!     coroutine::{SmtpCoroutine, SmtpCoroutineState, SmtpYield},
-//!     rfc5321::raw::SmtpRaw,
+//!     coroutine::{Smtp, SmtpReply, SmtpYield},
+//!     rfc5321::raw::smtp_raw,
 //! };
+//! use pimalaya_coroutine::{buffer::ReadBuffer, io::Io, net::Handle, pump::Pump};
 //!
 //! // Ready stream needed (TCP-connected, TLS-negociated, SMTP-handshaked)
 //! let mut stream = TcpStream::connect("localhost:25").unwrap();
 //!
-//! let mut buf = [0u8; 4096];
+//! let coroutine = pin!(smtp_raw(Io::<Smtp>::new(), Handle(0), "VRFY postmaster"));
+//! let buffer = ReadBuffer::new(4096, 128 * 1024);
+//! let mut pump = Pump::<Smtp, _, _>::new(coroutine, buffer);
 //!
-//! let mut coroutine = SmtpRaw::new("VRFY postmaster");
-//! let mut arg = None;
-//!
-//! loop {
-//!     match coroutine.resume(arg.take()) {
-//!         SmtpCoroutineState::Yielded(SmtpYield::WantsWrite(bytes)) => {
+//! while let Some((ask, mut answer)) = pump.resume() {
+//!     match ask {
+//!         SmtpYield::Write((_, bytes)) => {
 //!             stream.write_all(&bytes).unwrap();
+//!             answer.reply(SmtpReply::Write(Ok(())));
 //!         }
-//!         SmtpCoroutineState::Yielded(SmtpYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
+//!         SmtpYield::Read((handle, _)) => {
+//!             let spare = answer.spare(handle).unwrap();
+//!             let n = stream.read(spare).unwrap();
+//!             answer.filled(handle, n);
 //!         }
-//!         SmtpCoroutineState::Complete(Ok(reply)) => {
-//!             print!("{reply}");
-//!             break;
-//!         }
-//!         SmtpCoroutineState::Complete(Err(err)) => panic!("{err}"),
+//!         _ => unreachable!("a raw command only reads and writes"),
 //!     }
 //! }
+//!
+//! let reply = pump.output().unwrap();
+//! print!("{reply}");
 //! ```
 
-use core::fmt::{self, Write};
+use core::fmt::Write;
 
 use alloc::{borrow::Cow, string::String, vec::Vec};
 
 use log::{debug, trace};
 use thiserror::Error;
 
-use crate::{coroutine::*, send::*, smtp_try};
+use crate::{
+    coroutine::SmtpIo,
+    send::{SmtpCommandSendError, smtp_command_send},
+};
+use pimalaya_coroutine::{io::Io, net::Handle};
 
 /// An arbitrary raw SMTP command line, without the trailing CRLF.
 pub struct SmtpRawCommand<'a> {
@@ -80,141 +86,81 @@ pub enum SmtpRawError {
     Send(#[from] SmtpCommandSendError),
 }
 
-/// I/O-free SMTP raw passthrough coroutine.
-pub struct SmtpRaw {
-    state: State,
-}
-
-impl SmtpRaw {
-    /// `command` is a single SMTP command line without the trailing
-    /// CRLF (e.g. `NOOP`, `VRFY foo@bar`, `HELP`), sent unchecked.
-    pub fn new(command: impl Into<Cow<'static, str>>) -> Self {
-        Self {
-            state: State::Send(SmtpCommandSend::new(SmtpRawCommand {
-                line: command.into(),
-            })),
-        }
+/// Sends an arbitrary command line, without its CRLF, and returns the
+/// reply verbatim, rebuilt line by line from the parsed response.
+///
+/// Any reply code is an answer, 4xx and 5xx included; only transport
+/// and parse failures are errors.
+pub async fn smtp_raw<V: SmtpIo>(
+    io: Io<V>,
+    handle: Handle,
+    line: &str,
+) -> Result<String, SmtpRawError> {
+    let command: Vec<u8> = SmtpRawCommand {
+        line: Cow::Borrowed(line),
     }
-}
+    .into();
 
-impl SmtpCoroutine for SmtpRaw {
-    type Yield = SmtpYield;
-    type Return = Result<String, SmtpRawError>;
+    let response = smtp_command_send(io, handle, &[&command]).await?;
+    let lines = response.lines.as_ref();
+    let last = lines.len() - 1;
 
-    fn resume(&mut self, arg: Option<&[u8]>) -> SmtpCoroutineState<Self::Yield, Self::Return> {
-        match &mut self.state {
-            State::Send(send) => {
-                let out = smtp_try!(send, arg);
+    let mut reply = String::new();
 
-                // NOTE: reconstruct the full reply text from the
-                // parsed response: every line carries the same
-                // 3-digit code, continuation lines use `-`, the final
-                // line a space. Any reply code is a valid answer
-                // here, including 4xx and 5xx; only transport/parse
-                // failures are errors.
-                let response = out.response;
-                let lines = response.lines.as_ref();
-                let last = lines.len() - 1;
-
-                let mut reply = String::new();
-                for (i, line) in lines.iter().enumerate() {
-                    let sep = if i == last { ' ' } else { '-' };
-                    let _ = write!(reply, "{}{sep}{line}\r\n", response.code);
-                }
-
-                debug!("raw reply received");
-                trace!("{reply:?}");
-                SmtpCoroutineState::Complete(Ok(reply))
-            }
-        }
+    for (i, line) in lines.iter().enumerate() {
+        let sep = if i == last { ' ' } else { '-' };
+        let _ = write!(reply, "{}{sep}{line}\r\n", response.code);
     }
-}
 
-enum State {
-    Send(SmtpCommandSend<SmtpRawCommand<'static>>),
-}
-
-impl fmt::Display for State {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Send(_) => f.write_str("send raw command"),
-        }
-    }
+    debug!("raw reply received");
+    trace!("{reply:?}");
+    Ok(reply)
 }
 
 #[cfg(test)]
 mod tests {
-    use alloc::{string::String, vec::Vec};
-
-    use crate::{rfc5321::raw::*, send::SmtpCommandSendError};
+    use crate::{
+        coroutine::{
+            Smtp,
+            script::{HANDLE, Step::*, script},
+        },
+        rfc5321::raw::*,
+        send::SmtpCommandSendError,
+    };
+    use pimalaya_coroutine::io::Io;
 
     #[test]
     fn success_returns_reply() {
-        let mut raw = SmtpRaw::new("NOOP");
+        let steps = [Write(b"NOOP\r\n"), Read(b"250 OK\r\n")];
 
-        let bytes = expect_wants_write(&mut raw, None);
-        assert_eq!(bytes, b"NOOP\r\n");
-
-        expect_wants_read(&mut raw);
-        let reply = expect_complete_ok(&mut raw, b"250 OK\r\n");
+        let reply = script(smtp_raw(Io::<Smtp>::new(), HANDLE, "NOOP"), &steps).unwrap();
         assert_eq!(reply, "250 OK\r\n");
     }
 
     #[test]
     fn multiline_reply_is_returned_verbatim() {
-        let mut raw = SmtpRaw::new("EHLO host");
-        let _ = expect_wants_write(&mut raw, None);
-        expect_wants_read(&mut raw);
+        let steps = [
+            Write(b"EHLO host\r\n"),
+            Read(b"250-host greets you\r\n250 HELP\r\n"),
+        ];
 
-        let reply = expect_complete_ok(&mut raw, b"250-host greets you\r\n250 HELP\r\n");
+        let reply = script(smtp_raw(Io::<Smtp>::new(), HANDLE, "EHLO host"), &steps).unwrap();
         assert_eq!(reply, "250-host greets you\r\n250 HELP\r\n");
     }
 
     #[test]
     fn error_reply_is_returned_not_failed() {
-        let mut raw = SmtpRaw::new("FOOBAR");
-        let _ = expect_wants_write(&mut raw, None);
-        expect_wants_read(&mut raw);
+        let steps = [Write(b"FOOBAR\r\n"), Read(b"500 command unrecognized\r\n")];
 
-        let reply = expect_complete_ok(&mut raw, b"500 command unrecognized\r\n");
+        let reply = script(smtp_raw(Io::<Smtp>::new(), HANDLE, "FOOBAR"), &steps).unwrap();
         assert_eq!(reply, "500 command unrecognized\r\n");
     }
 
     #[test]
     fn eof_returns_eof_error() {
-        let mut raw = SmtpRaw::new("NOOP");
-        let _ = expect_wants_write(&mut raw, None);
-        expect_wants_read(&mut raw);
+        let steps = [Write(b"NOOP\r\n"), Read(b"")];
 
-        let err = expect_complete_err(&mut raw, b"");
+        let err = script(smtp_raw(Io::<Smtp>::new(), HANDLE, "NOOP"), &steps).unwrap_err();
         assert!(matches!(err, SmtpRawError::Send(SmtpCommandSendError::Eof)));
-    }
-
-    fn expect_wants_write(cor: &mut SmtpRaw, arg: Option<&[u8]>) -> Vec<u8> {
-        match cor.resume(arg) {
-            SmtpCoroutineState::Yielded(SmtpYield::WantsWrite(bytes)) => bytes,
-            state => panic!("expected WantsWrite, got {state:?}"),
-        }
-    }
-
-    fn expect_wants_read(cor: &mut SmtpRaw) {
-        match cor.resume(None) {
-            SmtpCoroutineState::Yielded(SmtpYield::WantsRead) => {}
-            state => panic!("expected WantsRead, got {state:?}"),
-        }
-    }
-
-    fn expect_complete_ok(cor: &mut SmtpRaw, reply: &[u8]) -> String {
-        match cor.resume(Some(reply)) {
-            SmtpCoroutineState::Complete(Ok(out)) => out,
-            state => panic!("expected Complete(Ok), got {state:?}"),
-        }
-    }
-
-    fn expect_complete_err(cor: &mut SmtpRaw, reply: &[u8]) -> SmtpRawError {
-        match cor.resume(Some(reply)) {
-            SmtpCoroutineState::Complete(Err(err)) => err,
-            state => panic!("expected Complete(Err), got {state:?}"),
-        }
     }
 }

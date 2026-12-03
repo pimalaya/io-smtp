@@ -160,7 +160,7 @@ fn oauth_message_send() {
         .send(
             SmtpReversePath::SmtpMailbox(mailbox.clone()),
             vec![SmtpForwardPath(mailbox)],
-            message.into_bytes(),
+            message.as_bytes(),
             SmtpMessageSendOptions::default(),
         )
         .expect("send");

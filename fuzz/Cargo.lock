@@ -196,7 +196,7 @@ dependencies = [
 
 [[package]]
 name = "io-sasl"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64-codec",
  "hmac",
@@ -210,7 +210,7 @@ dependencies = [
 
 [[package]]
 name = "io-smtp"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "base64-codec",
  "bounded-static",
@@ -218,6 +218,7 @@ dependencies = [
  "chumsky",
  "io-sasl",
  "log",
+ "pimalaya-coroutine",
  "secrecy",
  "thiserror",
 ]
@@ -230,6 +231,7 @@ dependencies = [
  "io-sasl",
  "io-smtp",
  "libfuzzer-sys",
+ "pimalaya-coroutine",
  "secrecy",
 ]
 
@@ -273,6 +275,13 @@ checksum = "112d82ceb8c5bf524d9af484d4e4970c9fd5a0cc15ba14ad93dccd28873b0629"
 dependencies = [
  "digest",
  "hmac",
+]
+
+[[package]]
+name = "pimalaya-coroutine"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
 ]
 
 [[package]]

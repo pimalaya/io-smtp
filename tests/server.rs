@@ -594,18 +594,20 @@ fn auth_can_be_disabled() {
 
 #[cfg(feature = "client")]
 mod client {
+    use std::pin::pin;
+
     use io_sasl::rfc4616::plain::SaslPlainCreds;
     use io_smtp::{
-        coroutine::{SmtpCoroutine, SmtpCoroutineState, SmtpYield},
-        message::{SmtpMessageSend, SmtpMessageSendOptions},
+        coroutine::*,
+        message::{SmtpMessageSendOptions, smtp_message_send},
         rfc5321::{SmtpEhloDomain, SmtpForwardPath, SmtpMailbox, SmtpReversePath},
-        session::{
-            SmtpSessionOpen, SmtpSessionOpenOptions, SmtpSessionOpenYield, SmtpSessionTransport,
-        },
+        server::session::*,
+        session::{SmtpSessionOpenOptions, SmtpSessionTransport, smtp_session_open},
     };
+    use pimalaya_coroutine::{buffer::*, io::*, net::*, pump::*};
     use secrecy::ExposeSecret;
 
-    use super::*;
+    use crate::{Harness, config, reply};
 
     /// Feeds the client bytes to the server, returning nothing: the
     /// server output piles up in the harness for the client to read.
@@ -620,6 +622,53 @@ mod client {
             "the client waits for a reply the server never wrote"
         );
         bytes
+    }
+
+    /// The client end of the in-memory wire: its read buffer, and the
+    /// server bytes it did not take yet, both kept from one coroutine
+    /// to the next.
+    struct Wire {
+        buffer: ReadBuffer,
+        pending: Vec<u8>,
+    }
+
+    impl Wire {
+        fn new() -> Self {
+            Self {
+                buffer: ReadBuffer::new(4096, 64 * 1024),
+                pending: Vec::new(),
+            }
+        }
+
+        /// Pumps a client coroutine against `server` until it completes.
+        fn drive<F: Future>(&mut self, server: &mut Harness, coroutine: F) -> F::Output {
+            let coroutine = pin!(coroutine);
+            let mut pump = Pump::<Smtp, _, _>::new(coroutine, &mut self.buffer);
+
+            while let Some((ask, mut answer)) = pump.resume() {
+                match ask {
+                    SmtpYield::Connect(_) => answer.reply(SmtpReply::Connect(Ok(Handle(0)))),
+                    SmtpYield::Write((_, pieces)) => {
+                        to_server(server, &pieces);
+                        answer.reply(SmtpReply::Write(Ok(())));
+                    }
+                    SmtpYield::Read((handle, _)) => {
+                        if self.pending.is_empty() {
+                            self.pending = to_client(server);
+                        }
+
+                        let spare = answer.spare(handle).unwrap();
+                        let n = spare.len().min(self.pending.len());
+                        spare[..n].copy_from_slice(&self.pending[..n]);
+                        self.pending.drain(..n);
+                        answer.filled(handle, n);
+                    }
+                    SmtpYield::TlsUpgrade(_) => panic!("unexpected TLS upgrade"),
+                }
+            }
+
+            pump.output()
+        }
     }
 
     #[test]
@@ -650,28 +699,12 @@ mod client {
             port: 25,
         };
         let domain = SmtpEhloDomain::try_from("bar.com").unwrap();
-        let mut open = SmtpSessionOpen::new(
-            transport,
-            domain,
-            Some(creds),
-            SmtpSessionOpenOptions::default(),
-        );
+        let opts = SmtpSessionOpenOptions::default();
+        let io = Io::<Smtp>::new();
+        let mut wire = Wire::new();
 
-        let mut arg: Option<&[u8]> = None;
-
-        let session = loop {
-            match open.resume(arg.take()) {
-                SmtpCoroutineState::Yielded(SmtpSessionOpenYield::WantsTcpConnect { .. }) => (),
-                SmtpCoroutineState::Yielded(SmtpSessionOpenYield::WantsWrite(bytes)) => {
-                    to_server(&mut server, &bytes);
-                }
-                SmtpCoroutineState::Yielded(SmtpSessionOpenYield::WantsRead) => {
-                    arg = Some(leak(to_client(&mut server)));
-                }
-                SmtpCoroutineState::Yielded(y) => panic!("unexpected {y:?}"),
-                SmtpCoroutineState::Complete(result) => break result.unwrap(),
-            }
-        };
+        let open = smtp_session_open(io, &transport, &domain, Some(creds), &opts);
+        let (handle, session) = wire.drive(&mut server, open).unwrap();
 
         assert!(session.capabilities.iter().any(|c| c == "PIPELINING"));
         assert_eq!(server.session.identity().unwrap().authcid, "alice");
@@ -682,22 +715,10 @@ mod client {
             SmtpForwardPath::from(SmtpMailbox::try_from("bob@foo.com").unwrap()),
             SmtpForwardPath::from(SmtpMailbox::try_from("carol@foo.com").unwrap()),
         ];
-        let mut send =
-            SmtpMessageSend::new(from, to, message.clone(), SmtpMessageSendOptions::default());
+        let options = SmtpMessageSendOptions::default();
 
-        let mut arg: Option<&[u8]> = None;
-
-        let refusals = loop {
-            match send.resume(arg.take()) {
-                SmtpCoroutineState::Yielded(SmtpYield::WantsWrite(bytes)) => {
-                    to_server(&mut server, &bytes)
-                }
-                SmtpCoroutineState::Yielded(SmtpYield::WantsRead) => {
-                    arg = Some(leak(to_client(&mut server)));
-                }
-                SmtpCoroutineState::Complete(result) => break result.unwrap(),
-            }
-        };
+        let send = smtp_message_send(io, handle, &from, &to, &message, &options);
+        let refusals = wire.drive(&mut server, send).unwrap();
 
         assert!(refusals.is_empty());
         let (envelope, data) = &server.seen.messages[0];
@@ -705,10 +726,5 @@ mod client {
         assert_eq!(envelope.reverse_path.to_string(), "<alice@bar.com>");
         assert_eq!(envelope.recipients.len(), 2);
         assert_eq!(data, &message);
-    }
-
-    /// Leaks a read buffer so it outlives the loop-carried argument.
-    fn leak(bytes: Vec<u8>) -> &'static [u8] {
-        Box::leak(bytes.into_boxed_slice())
     }
 }

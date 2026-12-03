@@ -1,0 +1,21 @@
+[package]
+name = "send-backends"
+description = "An application sending through backends chosen by cargo features"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[features]
+default = ["smtp", "sendmail"]
+smtp = ["io-smtp/rustls-ring", "dep:io-sasl", "dep:secrecy", "dep:url"]
+sendmail = []
+
+[dependencies]
+io-sasl = { version = "0.3", default-features = false, optional = true }
+io-smtp = { path = "../..", default-features = false, features = ["client"] }
+pimalaya-coroutine = { version = "0.1", default-features = false }
+secrecy = { version = "0.10", default-features = false, optional = true }
+url = { version = "2", optional = true }
+
+[patch.crates-io]
+pimalaya-coroutine = { path = "../../../coroutine" }

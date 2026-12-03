@@ -1,45 +1,54 @@
 //! Shared helpers for provider integration tests.
 //!
-//! Each test pumps the raw coroutine loop against a live SMTP
-//! server using blocking std I/O.
+//! Each test pumps the raw coroutines against a live SMTP server using
+//! blocking std I/O, or goes through [`SmtpClientStd`].
+//!
+//! The helpers open sockets through pimalaya-stream, which only exists
+//! once a TLS provider feature is on.
 
 #![allow(dead_code)]
-// NOTE: the helpers open sockets through pimalaya-stream, which only
-// exists once a TLS provider feature is on.
 #![cfg(any(
     feature = "rustls-aws",
     feature = "rustls-ring",
     feature = "native-tls"
 ))]
 
-use std::io::{Read, Write};
+use std::{
+    io::{Read, Write},
+    pin::pin,
+};
 
 use bounded_static::IntoBoundedStatic;
 use io_sasl::mechanism::Sasl;
 use io_smtp::{
     client::{SmtpClient, SmtpClientStd, SmtpClientStdConnectOptions},
     coroutine::*,
-    message::{SmtpMessageSend, SmtpMessageSendOptions},
+    message::{SmtpMessageSendOptions, smtp_message_send},
     rfc1870::size::SmtpSizeCapability,
     rfc3461::parameter::{SmtpDsnNotify, SmtpDsnRet},
     rfc4954::capability::SmtpAuthCapability,
     rfc5321::{
         SmtpDomain, SmtpEhloDomain, SmtpForwardPath, SmtpMailbox, SmtpParameter, SmtpReversePath,
-        ehlo::SmtpEhlo, greeting::SmtpGreetingGet, helo::SmtpHelo, mail::SmtpMail, noop::SmtpNoop,
-        quit::SmtpQuit, rcpt::SmtpRcpt, rset::SmtpRset,
+        ehlo::smtp_ehlo, greeting::smtp_greeting_get, helo::smtp_helo, mail::smtp_mail,
+        noop::smtp_noop, quit::smtp_quit, rcpt::smtp_rcpt, rset::smtp_rset,
     },
     sasl::{
-        auth_login::{SmtpAuthLogin, SmtpAuthLoginOptions},
-        auth_plain::{SmtpAuthPlain, SmtpAuthPlainOptions},
+        auth_login::{SmtpAuthLoginOptions, smtp_auth_login},
+        auth_plain::{SmtpAuthPlainOptions, smtp_auth_plain},
     },
+    send::SMTP_MAX_REPLY_LEN,
     session::SmtpSessionOpenOptions,
 };
+use pimalaya_coroutine::{buffer::*, io::*, net::*, pump::*};
 use pimalaya_stream::{
     stream::{Stream, TcpConnectOptions, TlsConnectOptions},
     tls::Tls,
 };
 use secrecy::SecretString;
 use url::Url;
+
+/// The stream every raw coroutine runs on.
+const HANDLE: Handle = Handle(0);
 
 /// Auth mechanism to use for a test run.
 pub enum Auth {
@@ -87,216 +96,93 @@ pub fn run_smtps(host: &str, port: u16, auth: Auth, email: &str) {
     run(stream, auth, email)
 }
 
-fn read_chunk<S: Read>(stream: &mut S, buf: &mut [u8]) -> Vec<u8> {
-    let n = stream.read(buf).expect("read");
-    buf[..n].to_vec()
+/// Pumps one coroutine to completion against `stream`, its reads going
+/// to `buffer`, which outlives it so that no byte read is lost between
+/// two commands.
+fn drive<S: Read + Write, F: Future>(
+    stream: &mut S,
+    buffer: &mut ReadBuffer,
+    coroutine: F,
+) -> F::Output {
+    let coroutine = pin!(coroutine);
+    let mut pump = Pump::<Smtp, _, _>::new(coroutine, buffer);
+
+    while let Some((ask, mut answer)) = pump.resume() {
+        match ask {
+            SmtpYield::Read((handle, _)) => {
+                let spare = answer.spare(handle).expect("read buffer");
+                let n = stream.read(spare).expect("read");
+                answer.filled(handle, n);
+            }
+            SmtpYield::Write((_, pieces)) => {
+                stream.write_all(&pieces).expect("write");
+
+                answer.reply(SmtpReply::Write(Ok(())));
+            }
+            _ => panic!("unexpected transport request"),
+        }
+    }
+
+    pump.output()
 }
 
 fn run(mut stream: impl Read + Write, auth: Auth, email: &str) {
     let domain = SmtpDomain::parse(b"pimalaya.org").unwrap();
     let ehlo_domain: SmtpEhloDomain<'static> = domain.clone().into();
 
-    let mut buf = [0u8; 4096];
+    let io = Io::<Smtp>::new();
+    let mut buf = ReadBuffer::new(4096, 2 * SMTP_MAX_REPLY_LEN);
 
-    // NOTE: GREETING step.
+    drive(&mut stream, &mut buf, smtp_greeting_get(io, HANDLE))
+        .unwrap_or_else(|err| panic!("GREETING: {err}"));
 
-    let mut coroutine = SmtpGreetingGet::new();
-    let mut chunk: Vec<u8>;
-    let mut arg: Option<&[u8]> = None;
+    drive(&mut stream, &mut buf, smtp_helo(io, HANDLE, &domain))
+        .unwrap_or_else(|err| panic!("HELO: {err}"));
 
-    loop {
-        match coroutine.resume(arg.take()) {
-            SmtpCoroutineState::Complete(Ok(_)) => break,
-            SmtpCoroutineState::Complete(Err(err)) => panic!("GREETING: {err}"),
-            SmtpCoroutineState::Yielded(SmtpYield::WantsRead) => {
-                chunk = read_chunk(&mut stream, &mut buf);
-                arg = Some(&chunk);
-            }
-            SmtpCoroutineState::Yielded(SmtpYield::WantsWrite(_)) => arg = None,
-        }
-    }
-
-    // NOTE: HELO step.
-
-    let mut coroutine = SmtpHelo::new(domain);
-    let mut chunk: Vec<u8>;
-    let mut arg: Option<&[u8]> = None;
-
-    loop {
-        match coroutine.resume(arg.take()) {
-            SmtpCoroutineState::Complete(Ok(())) => break,
-            SmtpCoroutineState::Complete(Err(err)) => panic!("HELO: {err}"),
-            SmtpCoroutineState::Yielded(SmtpYield::WantsWrite(bytes)) => {
-                stream.write_all(&bytes).expect("write")
-            }
-            SmtpCoroutineState::Yielded(SmtpYield::WantsRead) => {
-                chunk = read_chunk(&mut stream, &mut buf);
-                arg = Some(&chunk);
-            }
-        }
-    }
-
-    // NOTE: EHLO step.
-
-    let mut coroutine = SmtpEhlo::new(ehlo_domain.clone());
-    let mut chunk: Vec<u8>;
-    let mut arg: Option<&[u8]> = None;
-
-    loop {
-        match coroutine.resume(arg.take()) {
-            SmtpCoroutineState::Complete(Ok(_)) => break,
-            SmtpCoroutineState::Complete(Err(err)) => panic!("EHLO: {err}"),
-            SmtpCoroutineState::Yielded(SmtpYield::WantsWrite(bytes)) => {
-                stream.write_all(&bytes).expect("write")
-            }
-            SmtpCoroutineState::Yielded(SmtpYield::WantsRead) => {
-                chunk = read_chunk(&mut stream, &mut buf);
-                arg = Some(&chunk);
-            }
-        }
-    }
-
-    // NOTE: AUTH step.
+    drive(&mut stream, &mut buf, smtp_ehlo(io, HANDLE, &ehlo_domain))
+        .unwrap_or_else(|err| panic!("EHLO: {err}"));
 
     match auth {
         Auth::None => {}
         Auth::Plain { username, password } => {
             let password = SecretString::from(password);
-            let mut coroutine = SmtpAuthPlain::new(
-                None::<&str>,
-                &username,
-                &password,
-                ehlo_domain.clone(),
-                SmtpAuthPlainOptions::default(),
-            );
-            let mut chunk: Vec<u8>;
-            let mut arg: Option<&[u8]> = None;
-
-            loop {
-                match coroutine.resume(arg.take()) {
-                    SmtpCoroutineState::Complete(Ok(())) => break,
-                    SmtpCoroutineState::Complete(Err(err)) => panic!("AUTH PLAIN: {err}"),
-                    SmtpCoroutineState::Yielded(SmtpYield::WantsWrite(bytes)) => {
-                        stream.write_all(&bytes).expect("write")
-                    }
-                    SmtpCoroutineState::Yielded(SmtpYield::WantsRead) => {
-                        chunk = read_chunk(&mut stream, &mut buf);
-                        arg = Some(&chunk);
-                    }
-                }
-            }
+            let opts = SmtpAuthPlainOptions::default();
+            let coroutine =
+                smtp_auth_plain(io, HANDLE, None, &username, &password, &ehlo_domain, &opts);
+            drive(&mut stream, &mut buf, coroutine)
+                .unwrap_or_else(|err| panic!("AUTH PLAIN: {err}"));
         }
         Auth::Login { username, password } => {
             let password = SecretString::from(password);
-            let mut coroutine = SmtpAuthLogin::new(
-                &username,
-                &password,
-                ehlo_domain.clone(),
-                SmtpAuthLoginOptions::default(),
-            );
-            let mut chunk: Vec<u8>;
-            let mut arg: Option<&[u8]> = None;
-
-            loop {
-                match coroutine.resume(arg.take()) {
-                    SmtpCoroutineState::Complete(Ok(())) => break,
-                    SmtpCoroutineState::Complete(Err(err)) => panic!("AUTH LOGIN: {err}"),
-                    SmtpCoroutineState::Yielded(SmtpYield::WantsWrite(bytes)) => {
-                        stream.write_all(&bytes).expect("write")
-                    }
-                    SmtpCoroutineState::Yielded(SmtpYield::WantsRead) => {
-                        chunk = read_chunk(&mut stream, &mut buf);
-                        arg = Some(&chunk);
-                    }
-                }
-            }
+            let opts = SmtpAuthLoginOptions::default();
+            let coroutine = smtp_auth_login(io, HANDLE, &username, &password, &ehlo_domain, &opts);
+            drive(&mut stream, &mut buf, coroutine)
+                .unwrap_or_else(|err| panic!("AUTH LOGIN: {err}"));
         }
     }
 
-    // NOTE: NOOP step.
-
-    let mut coroutine = SmtpNoop::new();
-    let mut chunk: Vec<u8>;
-    let mut arg: Option<&[u8]> = None;
-
-    loop {
-        match coroutine.resume(arg.take()) {
-            SmtpCoroutineState::Complete(Ok(())) => break,
-            SmtpCoroutineState::Complete(Err(err)) => panic!("NOOP: {err}"),
-            SmtpCoroutineState::Yielded(SmtpYield::WantsWrite(bytes)) => {
-                stream.write_all(&bytes).expect("write")
-            }
-            SmtpCoroutineState::Yielded(SmtpYield::WantsRead) => {
-                chunk = read_chunk(&mut stream, &mut buf);
-                arg = Some(&chunk);
-            }
-        }
-    }
-
-    // NOTE: Build paths (shared across the aborted and real transactions) step.
+    drive(&mut stream, &mut buf, smtp_noop(io, HANDLE)).unwrap_or_else(|err| panic!("NOOP: {err}"));
 
     let mailbox = SmtpMailbox::try_from(email).unwrap();
 
     let reverse_path = SmtpReversePath::SmtpMailbox(mailbox.clone());
     let forward_path = SmtpForwardPath(mailbox);
 
-    // NOTE: MAIL FROM -> RCPT TO -> RSET (aborted transaction) step.
+    drive(
+        &mut stream,
+        &mut buf,
+        smtp_mail(io, HANDLE, &reverse_path, &[]),
+    )
+    .unwrap_or_else(|err| panic!("MAIL FROM (aborted): {err}"));
 
-    let mut coroutine = SmtpMail::new(reverse_path.clone(), Vec::new());
-    let mut chunk: Vec<u8>;
-    let mut arg: Option<&[u8]> = None;
+    drive(
+        &mut stream,
+        &mut buf,
+        smtp_rcpt(io, HANDLE, &forward_path, &[]),
+    )
+    .unwrap_or_else(|err| panic!("RCPT TO (aborted): {err}"));
 
-    loop {
-        match coroutine.resume(arg.take()) {
-            SmtpCoroutineState::Complete(Ok(())) => break,
-            SmtpCoroutineState::Complete(Err(err)) => panic!("MAIL FROM (aborted): {err}"),
-            SmtpCoroutineState::Yielded(SmtpYield::WantsWrite(bytes)) => {
-                stream.write_all(&bytes).expect("write")
-            }
-            SmtpCoroutineState::Yielded(SmtpYield::WantsRead) => {
-                chunk = read_chunk(&mut stream, &mut buf);
-                arg = Some(&chunk);
-            }
-        }
-    }
-
-    let mut coroutine = SmtpRcpt::new(forward_path.clone(), Vec::new());
-    let mut chunk: Vec<u8>;
-    let mut arg: Option<&[u8]> = None;
-
-    loop {
-        match coroutine.resume(arg.take()) {
-            SmtpCoroutineState::Complete(Ok(())) => break,
-            SmtpCoroutineState::Complete(Err(err)) => panic!("RCPT TO (aborted): {err}"),
-            SmtpCoroutineState::Yielded(SmtpYield::WantsWrite(bytes)) => {
-                stream.write_all(&bytes).expect("write")
-            }
-            SmtpCoroutineState::Yielded(SmtpYield::WantsRead) => {
-                chunk = read_chunk(&mut stream, &mut buf);
-                arg = Some(&chunk);
-            }
-        }
-    }
-
-    let mut coroutine = SmtpRset::new();
-    let mut chunk: Vec<u8>;
-    let mut arg: Option<&[u8]> = None;
-
-    loop {
-        match coroutine.resume(arg.take()) {
-            SmtpCoroutineState::Complete(Ok(())) => break,
-            SmtpCoroutineState::Complete(Err(err)) => panic!("RSET: {err}"),
-            SmtpCoroutineState::Yielded(SmtpYield::WantsWrite(bytes)) => {
-                stream.write_all(&bytes).expect("write")
-            }
-            SmtpCoroutineState::Yielded(SmtpYield::WantsRead) => {
-                chunk = read_chunk(&mut stream, &mut buf);
-                arg = Some(&chunk);
-            }
-        }
-    }
-
-    // NOTE: MAIL FROM -> RCPT TO -> DATA (actual send) step.
+    drive(&mut stream, &mut buf, smtp_rset(io, HANDLE)).unwrap_or_else(|err| panic!("RSET: {err}"));
 
     let eml = [
         &format!("From: io-smtp test <{email}>"),
@@ -310,51 +196,21 @@ fn run(mut stream: impl Read + Write, auth: Auth, email: &str) {
     ]
     .join("\r\n");
 
-    let mut coroutine = SmtpMessageSend::new(
-        reverse_path,
-        [forward_path],
-        eml.into_bytes(),
-        SmtpMessageSendOptions::default(),
+    let forward_paths = [forward_path];
+    let options = SmtpMessageSendOptions::default();
+    let send = smtp_message_send(
+        io,
+        HANDLE,
+        &reverse_path,
+        &forward_paths,
+        eml.as_bytes(),
+        &options,
     );
-    let mut chunk: Vec<u8>;
-    let mut arg: Option<&[u8]> = None;
+    let refused =
+        drive(&mut stream, &mut buf, send).unwrap_or_else(|err| panic!("send message: {err}"));
+    assert_eq!(refused, [], "refused recipients");
 
-    loop {
-        match coroutine.resume(arg.take()) {
-            SmtpCoroutineState::Complete(Ok(refused)) => {
-                assert_eq!(refused, [], "refused recipients");
-                break;
-            }
-            SmtpCoroutineState::Complete(Err(err)) => panic!("send message: {err}"),
-            SmtpCoroutineState::Yielded(SmtpYield::WantsWrite(bytes)) => {
-                stream.write_all(&bytes).expect("write")
-            }
-            SmtpCoroutineState::Yielded(SmtpYield::WantsRead) => {
-                chunk = read_chunk(&mut stream, &mut buf);
-                arg = Some(&chunk);
-            }
-        }
-    }
-
-    // NOTE: QUIT step.
-
-    let mut coroutine = SmtpQuit::new();
-    let mut chunk: Vec<u8>;
-    let mut arg: Option<&[u8]> = None;
-
-    loop {
-        match coroutine.resume(arg.take()) {
-            SmtpCoroutineState::Complete(Ok(())) => break,
-            SmtpCoroutineState::Complete(Err(err)) => panic!("QUIT: {err}"),
-            SmtpCoroutineState::Yielded(SmtpYield::WantsWrite(bytes)) => {
-                stream.write_all(&bytes).expect("write")
-            }
-            SmtpCoroutineState::Yielded(SmtpYield::WantsRead) => {
-                chunk = read_chunk(&mut stream, &mut buf);
-                arg = Some(&chunk);
-            }
-        }
-    }
+    drive(&mut stream, &mut buf, smtp_quit(io, HANDLE)).unwrap_or_else(|err| panic!("QUIT: {err}"));
 }
 
 /// A shared end-to-end flow over [`SmtpClientStd`], the client layer
@@ -395,8 +251,6 @@ pub fn run_client(url: &str, sasl: Option<Sasl>, email: &str, starttls: bool) {
     let reverse_path = SmtpReversePath::SmtpMailbox(mailbox.clone());
     let forward_path = SmtpForwardPath(mailbox);
 
-    // NOTE: MAIL FROM -> RCPT TO -> RSET (aborted transaction) step.
-
     client
         .mail(reverse_path.clone(), Vec::new())
         .expect("MAIL FROM (aborted)");
@@ -404,8 +258,6 @@ pub fn run_client(url: &str, sasl: Option<Sasl>, email: &str, starttls: bool) {
         .rcpt(forward_path.clone(), Vec::new())
         .expect("RCPT TO (aborted)");
     client.rset().expect("RSET");
-
-    // NOTE: MAIL FROM -> RCPT TO -> DATA (actual send) step.
 
     let eml = [
         &format!("From: io-smtp test <{email}>"),
@@ -419,8 +271,6 @@ pub fn run_client(url: &str, sasl: Option<Sasl>, email: &str, starttls: bool) {
     ]
     .join("\r\n");
 
-    // NOTE: the ESMTP parameters go out only where the server
-    // advertises their extension: SIZE (RFC 1870) and DSN (RFC 3461).
     let advertised = |keyword: &str| {
         capabilities.iter().find(|line| {
             line.split_ascii_whitespace()
@@ -457,7 +307,7 @@ pub fn run_client(url: &str, sasl: Option<Sasl>, email: &str, starttls: bool) {
         .mail(reverse_path, mail_parameters)
         .expect("MAIL FROM");
     client.rcpt(forward_path, rcpt_parameters).expect("RCPT TO");
-    client.data(eml.into_bytes()).expect("DATA");
+    client.data(eml.as_bytes()).expect("DATA");
 
     client.quit().expect("QUIT");
 }
