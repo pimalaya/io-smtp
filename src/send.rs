@@ -76,13 +76,20 @@ pub async fn smtp_command_send<V: SmtpIo>(
 /// and parsed, [`SMTP_MAX_REPLY_LEN`] bounding that reply alone. The
 /// bytes past it stay unread in the host's buffer for the next reader,
 /// so a reply ends the same whatever reads the server's bytes came in.
+///
+/// Each byte reaches the trace log once, however many reads the reply
+/// takes: the closure sees the whole unread view after every read.
 pub(crate) async fn response_read<V: SmtpIo>(
     io: Io<V>,
     handle: Handle,
 ) -> Result<SmtpResponse<'static>, SmtpCommandSendError> {
+    let mut traced = 0;
+
     let read = io.read_until(handle, |mut view| {
         let data = view.data();
-        trace!("unread bytes: {}", escape_byte_string(data));
+        let fresh = data.get(traced..).unwrap_or_default();
+        trace!("read bytes: {}", escape_byte_string(fresh));
+        traced = data.len();
 
         let window = &data[..data.len().min(SMTP_MAX_REPLY_LEN)];
 
