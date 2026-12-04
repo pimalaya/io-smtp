@@ -54,6 +54,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Fixed `SmtpClientStd` and `SmtpClientStd::connect` answering a write before flushing it: a stream buffering its writes, such as a TLS session, kept the command from the server while the client waited for the reply, or reported a transport error only on the next read.
 
+- Fixed the reply readers searching the whole unread reply again for its end at each read: they resume where the last search stopped, so a reply arriving in k reads costs its length to search, not up to k times it.
+
 - Fixed the server message buffer growing past the size cap: it doubled as `Vec` does, so a peer choosing its read lengths could end a message just under the cap in a buffer of almost twice the cap (50 MiB under the default 25 MiB). It now grows up to the cap at most.
 
 - Fixed `server::session::SmtpServerSession` keeping a plaintext AUTH identity across the STARTTLS upgrade (RFC 3207 4.2): a man in the middle authenticating as himself before forwarding STARTTLS had the client's messages over TLS carry his identity.

@@ -119,13 +119,15 @@ async fn reply_read<V: SmtpIo>(
 /// bytes past it stay unread in the host's buffer for the next reader,
 /// so a reply ends the same whatever reads the server's bytes came in.
 ///
-/// Each byte reaches the trace log once, however many reads the reply
-/// takes: the closure sees the whole unread view after every read.
+/// Each byte reaches the trace log once and is searched once, however
+/// many reads the reply takes: the closure sees the whole unread view
+/// after every read, and resumes where its last search stopped.
 pub(crate) async fn response_read<V: SmtpIo>(
     io: Io<V>,
     handle: Handle,
 ) -> Result<SmtpResponse<'static>, SmtpCommandSendError> {
     let mut traced = 0;
+    let mut reply_end = ReplyEnd::default();
 
     let read = io.read_until(handle, |mut view| {
         let data = view.data();
@@ -135,7 +137,7 @@ pub(crate) async fn response_read<V: SmtpIo>(
 
         let window = &data[..data.len().min(SMTP_MAX_REPLY_LEN)];
 
-        let Some(end) = reply_end(window) else {
+        let Some(end) = reply_end.find(window) else {
             if data.len() > SMTP_MAX_REPLY_LEN {
                 let err = SmtpCommandSendError::TooLarge(SMTP_MAX_REPLY_LEN);
                 return Some(Err(err));
@@ -159,28 +161,44 @@ pub(crate) async fn response_read<V: SmtpIo>(
     read.await.map_err(SmtpCommandSendError::read)?
 }
 
-/// Finds where the first complete reply ends in `buf`.
+/// The search for the end of the first reply, resumed across reads.
 ///
 /// A reply ends at the first line whose fourth byte is a space, or that is
-/// the code alone (RFC 5321 §4.2.1); a hyphen continues it. Returns the
-/// index just past that line's CRLF, or [`None`] while the reply is still
-/// incomplete. Anything past that index arrived early: the server does not
-/// know the next command yet.
-fn reply_end(buf: &[u8]) -> Option<usize> {
-    let mut start = 0;
+/// the code alone (RFC 5321 §4.2.1); a hyphen continues it. Anything past
+/// that line arrived early: the server does not know the next command yet.
+///
+/// The search keeps where it stopped, so a reply arriving in k reads of a
+/// buffer growing from the same start costs its length, not k times it.
+#[derive(Debug, Default)]
+struct ReplyEnd {
+    /// Where the line being searched starts.
+    line: usize,
+    /// How far the search for that line's LF went.
+    searched: usize,
+}
 
-    while let Some(rel) = buf[start..].iter().position(|&b| b == b'\n') {
-        let end = start + rel + 1;
-        let line = &buf[start..end];
+impl ReplyEnd {
+    /// Returns the index just past the CRLF ending the first reply in
+    /// `buf`, or [`None`] while the reply is still incomplete.
+    ///
+    /// `buf` holds every byte of the previous call's, and maybe more after
+    /// them.
+    fn find(&mut self, buf: &[u8]) -> Option<usize> {
+        while let Some(rel) = buf[self.searched..].iter().position(|&b| b == b'\n') {
+            let end = self.searched + rel + 1;
+            let line = &buf[self.line..end];
 
-        if matches!(line.get(3..), Some([b' ', ..] | [b'\r', b'\n'])) {
-            return Some(end);
+            if matches!(line.get(3..), Some([b' ', ..] | [b'\r', b'\n'])) {
+                return Some(end);
+            }
+
+            self.line = end;
+            self.searched = end;
         }
 
-        start = end;
+        self.searched = buf.len();
+        None
     }
-
-    None
 }
 
 #[cfg(test)]
@@ -288,5 +306,87 @@ mod tests {
             err,
             SmtpCommandSendError::Net(NetError::Interrupted)
         ));
+    }
+
+    /// The end of the first reply, searched from the start of `buf`.
+    fn fresh_reply_end(buf: &[u8]) -> Option<usize> {
+        let mut start = 0;
+
+        while let Some(rel) = buf[start..].iter().position(|&b| b == b'\n') {
+            let end = start + rel + 1;
+            let line = &buf[start..end];
+
+            if matches!(line.get(3..), Some([b' ', ..] | [b'\r', b'\n'])) {
+                return Some(end);
+            }
+
+            start = end;
+        }
+
+        None
+    }
+
+    /// A seeded stream of reply-like bytes, each cut into seeded reads: at
+    /// every read, the resumed search finds what a fresh one finds.
+    #[test]
+    fn a_resumed_search_matches_a_fresh_one_over_any_reads() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut bytes = Vec::new();
+        let mut found = 0;
+
+        for _ in 0..20_000 {
+            bytes.clear();
+
+            for _ in 0..next() % 40 {
+                let piece: &[u8] = match next() % 12 {
+                    0..=3 => b"250-continued\r\n",
+                    4 => b"250 last\r\n",
+                    5 => b"250\r\n",
+                    6 => b"25\r\n",
+                    7 => b"\n",
+                    8 => b"\r\n",
+                    9 => b"-",
+                    10 => b" ",
+                    _ => b"x",
+                };
+                bytes.extend_from_slice(piece);
+            }
+
+            let mut search = ReplyEnd::default();
+            let mut len = 0;
+
+            loop {
+                let rest = bytes.len() - len;
+                len += if rest == 0 {
+                    0
+                } else {
+                    1 + (next() as usize) % rest.min(24)
+                };
+
+                let resumed = search.find(&bytes[..len]);
+                assert_eq!(
+                    resumed,
+                    fresh_reply_end(&bytes[..len]),
+                    "{bytes:?} at {len}"
+                );
+
+                if resumed.is_some() {
+                    found += 1;
+                    break;
+                }
+
+                if len == bytes.len() {
+                    break;
+                }
+            }
+        }
+
+        assert!(found > 10_000, "only {found} streams held a reply");
     }
 }
