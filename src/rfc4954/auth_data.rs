@@ -1,31 +1,50 @@
 //! SMTP AUTH continuation smtp_data (RFC 4954 §4).
 
+use core::{error::Error, fmt};
+
 use alloc::{boxed::Box, vec::Vec};
 
 use base64_codec::codec::Base64Codec;
 use secrecy::{ExposeSecret, SecretBox};
-use thiserror::Error;
 
 /// Errors that can occur while parsing auth data.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum SmtpAuthDataError {
     /// The input carries no terminating CRLF yet.
-    #[error("Parse SMTP auth data error: incomplete input")]
     Incomplete,
     /// The payload holds a byte outside the base64 alphabet, or data after
     /// its padding.
-    #[error("Parse SMTP auth data error: invalid base64")]
     Base64,
 }
 
+impl fmt::Display for SmtpAuthDataError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Incomplete => f.write_str("Parse SMTP auth data error: incomplete input"),
+            Self::Base64 => f.write_str("Parse SMTP auth data error: invalid base64"),
+        }
+    }
+}
+
+impl Error for SmtpAuthDataError {}
+
 /// Errors that can occur while decoding a server challenge.
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum SmtpAuthChallengeError {
     /// The payload holds a byte outside the base64 alphabet, or data after
     /// its padding.
-    #[error("Parse SMTP auth challenge error: invalid base64")]
     Base64,
 }
+
+impl fmt::Display for SmtpAuthChallengeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Base64 => f.write_str("Parse SMTP auth challenge error: invalid base64"),
+        }
+    }
+}
+
+impl Error for SmtpAuthChallengeError {}
 
 /// Decodes the payload a server challenge carries.
 ///

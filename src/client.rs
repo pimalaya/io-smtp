@@ -27,7 +27,7 @@
 //! [`greeting`]: SmtpClient::greeting
 //! [`ehlo`]: SmtpClient::ehlo
 
-use core::{any::Any, fmt, future::Future, pin::pin};
+use core::{any::Any, error::Error, fmt, future::Future, pin::pin};
 
 use alloc::{borrow::Cow, boxed::Box, string::String, vec::Vec};
 
@@ -36,7 +36,6 @@ use std::io::{self, Read, Write};
 #[cfg(feature = "scram")]
 use io_sasl::rfc5802::{SaslScramCreds, SaslScramOptions};
 use secrecy::SecretString;
-use thiserror::Error;
 
 #[cfg(feature = "scram")]
 use crate::rfc7677::auth_scram_sha_256::*;
@@ -87,71 +86,51 @@ mod net;
 pub use net::NetHost;
 
 /// Errors returned by the client surfaces.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum SmtpClientError {
     /// The greeting coroutine failed.
-    #[error(transparent)]
-    SmtpGreeting(#[from] SmtpGreetingGetError),
+    SmtpGreeting(SmtpGreetingGetError),
     /// The EHLO coroutine failed.
-    #[error(transparent)]
-    Ehlo(#[from] SmtpEhloError),
+    Ehlo(SmtpEhloError),
     /// The HELO coroutine failed.
-    #[error(transparent)]
-    Helo(#[from] SmtpHeloError),
+    Helo(SmtpHeloError),
     /// The STARTTLS coroutine failed.
-    #[error(transparent)]
-    StartTls(#[from] SmtpStartTlsError),
+    StartTls(SmtpStartTlsError),
     /// The AUTH ANONYMOUS coroutine failed.
-    #[error(transparent)]
-    AuthAnonymous(#[from] SmtpAuthAnonymousError),
+    AuthAnonymous(SmtpAuthAnonymousError),
     /// The AUTH LOGIN coroutine failed.
-    #[error(transparent)]
-    AuthLogin(#[from] SmtpAuthLoginError),
+    AuthLogin(SmtpAuthLoginError),
     /// The AUTH PLAIN coroutine failed.
-    #[error(transparent)]
-    AuthPlain(#[from] SmtpAuthPlainError),
+    AuthPlain(SmtpAuthPlainError),
     /// The AUTH OAUTHBEARER coroutine failed.
-    #[error(transparent)]
-    AuthOAuthBearer(#[from] SmtpAuthOauthbearerError),
+    AuthOAuthBearer(SmtpAuthOauthbearerError),
     /// The AUTH XOAUTH2 coroutine failed.
-    #[error(transparent)]
-    AuthXOAuth2(#[from] SmtpAuthXoauth2Error),
+    AuthXOAuth2(SmtpAuthXoauth2Error),
     /// The AUTH SCRAM-SHA-256 coroutine failed.
     #[cfg(feature = "scram")]
-    #[error(transparent)]
-    AuthScramSha256(#[from] SmtpAuthScramSha256Error),
+    AuthScramSha256(SmtpAuthScramSha256Error),
     /// The session-opening coroutine failed.
-    #[error(transparent)]
-    SessionOpen(#[from] SmtpSessionOpenError),
+    SessionOpen(SmtpSessionOpenError),
     /// The MAIL FROM coroutine failed.
-    #[error(transparent)]
-    Mail(#[from] SmtpMailError),
+    Mail(SmtpMailError),
     /// The RCPT TO coroutine failed.
-    #[error(transparent)]
-    Rcpt(#[from] SmtpRcptError),
+    Rcpt(SmtpRcptError),
     /// The DATA coroutine failed.
-    #[error(transparent)]
-    Data(#[from] SmtpDataError),
+    Data(SmtpDataError),
     /// The NOOP coroutine failed.
-    #[error(transparent)]
-    Noop(#[from] SmtpNoopError),
+    Noop(SmtpNoopError),
     /// The raw passthrough coroutine failed.
-    #[error(transparent)]
-    Raw(#[from] SmtpRawError),
+    Raw(SmtpRawError),
     /// The RSET coroutine failed.
-    #[error(transparent)]
-    Rset(#[from] SmtpRsetError),
+    Rset(SmtpRsetError),
     /// The QUIT coroutine failed.
-    #[error(transparent)]
-    Quit(#[from] SmtpQuitError),
+    Quit(SmtpQuitError),
     /// The composite message send coroutine failed.
-    #[error(transparent)]
-    MessageSend(#[from] SmtpMessageSendError),
+    MessageSend(SmtpMessageSendError),
     /// The ALPN protocols were set both in the TLS options and in the
     /// session options of `SmtpClientStd::connect`, and differ: which
     /// to offer is ambiguous, so the connect fails before opening a
     /// socket.
-    #[error("ALPN set in the TLS options as {tls:?} and in the session options as {session:?}")]
     AlpnConflict {
         /// The protocols of `tls.rustls.alpn`.
         tls: Vec<String>,
@@ -164,8 +143,183 @@ pub enum SmtpClientError {
     /// come back in its error; this variant is for failures outside any
     /// coroutine, such as a JNI upcall, a runtime-specific socket error or
     /// a session completing without a stream.
-    #[error(transparent)]
-    Transport(Box<dyn core::error::Error + Send + Sync>),
+    Transport(Box<dyn Error + Send + Sync>),
+}
+
+impl fmt::Display for SmtpClientError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SmtpGreeting(err) => fmt::Display::fmt(err, f),
+            Self::Ehlo(err) => fmt::Display::fmt(err, f),
+            Self::Helo(err) => fmt::Display::fmt(err, f),
+            Self::StartTls(err) => fmt::Display::fmt(err, f),
+            Self::AuthAnonymous(err) => fmt::Display::fmt(err, f),
+            Self::AuthLogin(err) => fmt::Display::fmt(err, f),
+            Self::AuthPlain(err) => fmt::Display::fmt(err, f),
+            Self::AuthOAuthBearer(err) => fmt::Display::fmt(err, f),
+            Self::AuthXOAuth2(err) => fmt::Display::fmt(err, f),
+            #[cfg(feature = "scram")]
+            Self::AuthScramSha256(err) => fmt::Display::fmt(err, f),
+            Self::SessionOpen(err) => fmt::Display::fmt(err, f),
+            Self::Mail(err) => fmt::Display::fmt(err, f),
+            Self::Rcpt(err) => fmt::Display::fmt(err, f),
+            Self::Data(err) => fmt::Display::fmt(err, f),
+            Self::Noop(err) => fmt::Display::fmt(err, f),
+            Self::Raw(err) => fmt::Display::fmt(err, f),
+            Self::Rset(err) => fmt::Display::fmt(err, f),
+            Self::Quit(err) => fmt::Display::fmt(err, f),
+            Self::MessageSend(err) => fmt::Display::fmt(err, f),
+            Self::AlpnConflict { tls, session } => write!(
+                f,
+                "ALPN set in the TLS options as {tls:?} and in the session options as {session:?}"
+            ),
+            Self::Transport(err) => fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+impl Error for SmtpClientError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::SmtpGreeting(err) => err.source(),
+            Self::Ehlo(err) => err.source(),
+            Self::Helo(err) => err.source(),
+            Self::StartTls(err) => err.source(),
+            Self::AuthAnonymous(err) => err.source(),
+            Self::AuthLogin(err) => err.source(),
+            Self::AuthPlain(err) => err.source(),
+            Self::AuthOAuthBearer(err) => err.source(),
+            Self::AuthXOAuth2(err) => err.source(),
+            #[cfg(feature = "scram")]
+            Self::AuthScramSha256(err) => err.source(),
+            Self::SessionOpen(err) => err.source(),
+            Self::Mail(err) => err.source(),
+            Self::Rcpt(err) => err.source(),
+            Self::Data(err) => err.source(),
+            Self::Noop(err) => err.source(),
+            Self::Raw(err) => err.source(),
+            Self::Rset(err) => err.source(),
+            Self::Quit(err) => err.source(),
+            Self::MessageSend(err) => err.source(),
+            Self::AlpnConflict { .. } => None,
+            Self::Transport(err) => err.source(),
+        }
+    }
+}
+
+impl From<SmtpGreetingGetError> for SmtpClientError {
+    fn from(err: SmtpGreetingGetError) -> Self {
+        Self::SmtpGreeting(err)
+    }
+}
+
+impl From<SmtpEhloError> for SmtpClientError {
+    fn from(err: SmtpEhloError) -> Self {
+        Self::Ehlo(err)
+    }
+}
+
+impl From<SmtpHeloError> for SmtpClientError {
+    fn from(err: SmtpHeloError) -> Self {
+        Self::Helo(err)
+    }
+}
+
+impl From<SmtpStartTlsError> for SmtpClientError {
+    fn from(err: SmtpStartTlsError) -> Self {
+        Self::StartTls(err)
+    }
+}
+
+impl From<SmtpAuthAnonymousError> for SmtpClientError {
+    fn from(err: SmtpAuthAnonymousError) -> Self {
+        Self::AuthAnonymous(err)
+    }
+}
+
+impl From<SmtpAuthLoginError> for SmtpClientError {
+    fn from(err: SmtpAuthLoginError) -> Self {
+        Self::AuthLogin(err)
+    }
+}
+
+impl From<SmtpAuthPlainError> for SmtpClientError {
+    fn from(err: SmtpAuthPlainError) -> Self {
+        Self::AuthPlain(err)
+    }
+}
+
+impl From<SmtpAuthOauthbearerError> for SmtpClientError {
+    fn from(err: SmtpAuthOauthbearerError) -> Self {
+        Self::AuthOAuthBearer(err)
+    }
+}
+
+impl From<SmtpAuthXoauth2Error> for SmtpClientError {
+    fn from(err: SmtpAuthXoauth2Error) -> Self {
+        Self::AuthXOAuth2(err)
+    }
+}
+
+#[cfg(feature = "scram")]
+impl From<SmtpAuthScramSha256Error> for SmtpClientError {
+    fn from(err: SmtpAuthScramSha256Error) -> Self {
+        Self::AuthScramSha256(err)
+    }
+}
+
+impl From<SmtpSessionOpenError> for SmtpClientError {
+    fn from(err: SmtpSessionOpenError) -> Self {
+        Self::SessionOpen(err)
+    }
+}
+
+impl From<SmtpMailError> for SmtpClientError {
+    fn from(err: SmtpMailError) -> Self {
+        Self::Mail(err)
+    }
+}
+
+impl From<SmtpRcptError> for SmtpClientError {
+    fn from(err: SmtpRcptError) -> Self {
+        Self::Rcpt(err)
+    }
+}
+
+impl From<SmtpDataError> for SmtpClientError {
+    fn from(err: SmtpDataError) -> Self {
+        Self::Data(err)
+    }
+}
+
+impl From<SmtpNoopError> for SmtpClientError {
+    fn from(err: SmtpNoopError) -> Self {
+        Self::Noop(err)
+    }
+}
+
+impl From<SmtpRawError> for SmtpClientError {
+    fn from(err: SmtpRawError) -> Self {
+        Self::Raw(err)
+    }
+}
+
+impl From<SmtpRsetError> for SmtpClientError {
+    fn from(err: SmtpRsetError) -> Self {
+        Self::Rset(err)
+    }
+}
+
+impl From<SmtpQuitError> for SmtpClientError {
+    fn from(err: SmtpQuitError) -> Self {
+        Self::Quit(err)
+    }
+}
+
+impl From<SmtpMessageSendError> for SmtpClientError {
+    fn from(err: SmtpMessageSendError) -> Self {
+        Self::MessageSend(err)
+    }
 }
 
 /// Emits the [`SmtpClient`] and [`SmtpClientAsync`] command surfaces

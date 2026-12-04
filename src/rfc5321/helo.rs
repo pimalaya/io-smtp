@@ -43,10 +43,11 @@
 //! pump.output().unwrap();
 //! ```
 
+use core::{error::Error, fmt};
+
 use alloc::{string::String, vec::Vec};
 
 use log::debug;
-use thiserror::Error;
 
 use crate::{
     coroutine::SmtpIo,
@@ -71,10 +72,9 @@ impl<'a> From<SmtpHeloCommand<'a>> for Vec<u8> {
 }
 
 /// Failure causes during the SMTP HELO exchange.
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum SmtpHeloError {
     /// The server rejected the HELO command.
-    #[error("SMTP HELO failed: rejected {code} {message}")]
     Rejected {
         /// The reply code.
         code: u16,
@@ -82,8 +82,33 @@ pub enum SmtpHeloError {
         message: String,
     },
     /// The underlying command exchange failed.
-    #[error("SMTP HELO failed: {0}")]
-    Send(#[from] SmtpCommandSendError),
+    Send(SmtpCommandSendError),
+}
+
+impl fmt::Display for SmtpHeloError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Rejected { code, message } => {
+                write!(f, "SMTP HELO failed: rejected {code} {message}")
+            }
+            Self::Send(_) => f.write_str("SMTP HELO failed"),
+        }
+    }
+}
+
+impl Error for SmtpHeloError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Send(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<SmtpCommandSendError> for SmtpHeloError {
+    fn from(err: SmtpCommandSendError) -> Self {
+        Self::Send(err)
+    }
 }
 
 /// Sends `HELO <domain>`.

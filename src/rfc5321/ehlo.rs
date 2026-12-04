@@ -43,6 +43,8 @@
 //! println!("{capabilities:?}");
 //! ```
 
+use core::{error::Error, fmt};
+
 use alloc::{
     borrow::Cow,
     string::{String, ToString},
@@ -51,7 +53,6 @@ use alloc::{
 
 use bounded_static::IntoBoundedStatic;
 use log::{debug, trace};
-use thiserror::Error;
 
 use crate::{
     coroutine::SmtpIo,
@@ -79,16 +80,13 @@ impl<'a> From<SmtpEhloCommand<'a>> for Vec<u8> {
 }
 
 /// Failure causes during the SMTP EHLO exchange.
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum SmtpEhloError {
     /// The stream reached EOF before a complete reply arrived.
-    #[error("SMTP EHLO failed: reached unexpected EOF on stream")]
     Eof,
     /// The reply grew past the given limit before it completed.
-    #[error("SMTP EHLO failed: reply exceeds {0} bytes")]
     TooLarge(usize),
     /// The server answered with another code than 250.
-    #[error("SMTP EHLO failed: rejected {code} {message}")]
     Rejected {
         /// The reply code.
         code: u16,
@@ -96,11 +94,38 @@ pub enum SmtpEhloError {
         message: String,
     },
     /// The reply could not be parsed as an SMTP reply.
-    #[error("SMTP EHLO failed: parse error: {0}")]
     ParseResponse(String),
     /// The host failed a network request.
-    #[error("SMTP EHLO failed: {0}")]
-    Net(#[from] NetError),
+    Net(NetError),
+}
+
+impl fmt::Display for SmtpEhloError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Eof => f.write_str("SMTP EHLO failed: reached unexpected EOF on stream"),
+            Self::TooLarge(n) => write!(f, "SMTP EHLO failed: reply exceeds {n} bytes"),
+            Self::Rejected { code, message } => {
+                write!(f, "SMTP EHLO failed: rejected {code} {message}")
+            }
+            Self::ParseResponse(err) => write!(f, "SMTP EHLO failed: parse error: {err}"),
+            Self::Net(_) => f.write_str("SMTP EHLO failed"),
+        }
+    }
+}
+
+impl Error for SmtpEhloError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Net(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<NetError> for SmtpEhloError {
+    fn from(err: NetError) -> Self {
+        Self::Net(err)
+    }
 }
 
 /// Sends `EHLO <domain>` and returns the capability lines.

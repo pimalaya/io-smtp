@@ -2,11 +2,12 @@
 //! to: writes a command, reads the reply in the host's buffer up to its
 //! last line, and feeds it through [`SmtpResponse::parse`].
 
+use core::{error::Error, fmt};
+
 use alloc::{string::String, vec::Vec};
 
 use bounded_static::IntoBoundedStatic;
 use log::{debug, trace};
-use thiserror::Error;
 
 use crate::{
     coroutine::SmtpIo,
@@ -28,20 +29,42 @@ use pimalaya_coroutine::{
 pub const SMTP_MAX_REPLY_LEN: usize = 64 * 1024;
 
 /// Failure causes raised by [`smtp_command_send`].
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum SmtpCommandSendError {
     /// The stream reached EOF before a complete reply arrived.
-    #[error("Reached unexpected EOF on SMTP stream")]
     Eof,
     /// The reply grew past the given limit before it completed.
-    #[error("SMTP reply exceeds {0} bytes")]
     TooLarge(usize),
     /// The reply could not be parsed as an SMTP response.
-    #[error("Parse SMTP response error: {0}")]
     ParseResponse(String),
     /// The host failed a network request.
-    #[error("SMTP command failed: {0}")]
-    Net(#[from] NetError),
+    Net(NetError),
+}
+
+impl fmt::Display for SmtpCommandSendError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Eof => f.write_str("Reached unexpected EOF on SMTP stream"),
+            Self::TooLarge(n) => write!(f, "SMTP reply exceeds {n} bytes"),
+            Self::ParseResponse(err) => write!(f, "Parse SMTP response error: {err}"),
+            Self::Net(_) => f.write_str("SMTP command failed"),
+        }
+    }
+}
+
+impl Error for SmtpCommandSendError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Net(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<NetError> for SmtpCommandSendError {
+    fn from(err: NetError) -> Self {
+        Self::Net(err)
+    }
 }
 
 impl SmtpCommandSendError {

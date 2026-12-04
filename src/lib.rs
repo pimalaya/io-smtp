@@ -91,9 +91,10 @@
 //!
 //! The crate is unconditionally no_std; alloc is always required,
 //! std only under the std feature. Public items carry the bare
-//! Smtp domain prefix (SMTP is not versioned). Coroutine errors
-//! normalise to the shape "SMTP operation failed: cause", and RFC
-//! wire tokens (mechanism names, capability keywords) keep their
+//! Smtp domain prefix (SMTP is not versioned). Errors are written by
+//! hand and read "SMTP operation failed: detail"; one wrapping another
+//! error prints its own level only and returns that error as its source.
+//! RFC wire tokens (mechanism names, capability keywords) keep their
 //! exact spelling.
 
 extern crate alloc;

@@ -61,6 +61,8 @@
 //! pump.output().unwrap();
 //! ```
 
+use core::{error::Error, fmt};
+
 use alloc::{
     borrow::Cow,
     string::{String, ToString},
@@ -73,7 +75,6 @@ use io_sasl::{
 };
 use log::debug;
 use secrecy::SecretString;
-use thiserror::Error;
 
 use crate::{
     coroutine::SmtpIo,
@@ -102,10 +103,9 @@ pub struct SmtpAuthLoginOptions {
 }
 
 /// Failure causes during the SMTP AUTH LOGIN exchange.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum SmtpAuthLoginError {
     /// The server rejected the authentication.
-    #[error("SMTP AUTH LOGIN failed: rejected {code} {message}")]
     Rejected {
         /// The reply code.
         code: u16,
@@ -113,24 +113,72 @@ pub enum SmtpAuthLoginError {
         message: String,
     },
     /// The server accepted before the expected challenge.
-    #[error("SMTP AUTH LOGIN failed: server did not send the expected continuation request")]
     ExpectedContinuationRequest,
     /// The challenge carried a payload that is not valid base64.
-    #[error("SMTP AUTH LOGIN failed: {0}")]
-    Challenge(#[from] SmtpAuthChallengeError),
+    Challenge(SmtpAuthChallengeError),
     /// The mechanism refused the exchange.
     ///
     /// A prompt arriving once LOGIN has nothing left to say lands here
     /// rather than in a framing error of this crate's, only the
     /// mechanism knowing how many prompts it answers.
-    #[error("SMTP AUTH LOGIN failed: {0}")]
-    Mechanism(#[from] SaslLoginError),
+    Mechanism(SaslLoginError),
     /// The underlying command exchange failed.
-    #[error("SMTP AUTH LOGIN failed: {0}")]
-    Send(#[from] SmtpCommandSendError),
+    Send(SmtpCommandSendError),
     /// The post-authentication capability refresh failed.
-    #[error(transparent)]
-    Ehlo(#[from] SmtpEhloError),
+    Ehlo(SmtpEhloError),
+}
+
+impl fmt::Display for SmtpAuthLoginError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Rejected { code, message } => {
+                write!(f, "SMTP AUTH LOGIN failed: rejected {code} {message}")
+            }
+            Self::ExpectedContinuationRequest => f.write_str(
+                "SMTP AUTH LOGIN failed: server did not send the expected continuation request",
+            ),
+            Self::Challenge(_) | Self::Mechanism(_) | Self::Send(_) => {
+                f.write_str("SMTP AUTH LOGIN failed")
+            }
+            Self::Ehlo(err) => fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+impl Error for SmtpAuthLoginError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Challenge(err) => Some(err),
+            Self::Mechanism(err) => Some(err),
+            Self::Send(err) => Some(err),
+            Self::Ehlo(err) => err.source(),
+            _ => None,
+        }
+    }
+}
+
+impl From<SmtpAuthChallengeError> for SmtpAuthLoginError {
+    fn from(err: SmtpAuthChallengeError) -> Self {
+        Self::Challenge(err)
+    }
+}
+
+impl From<SaslLoginError> for SmtpAuthLoginError {
+    fn from(err: SaslLoginError) -> Self {
+        Self::Mechanism(err)
+    }
+}
+
+impl From<SmtpCommandSendError> for SmtpAuthLoginError {
+    fn from(err: SmtpCommandSendError) -> Self {
+        Self::Send(err)
+    }
+}
+
+impl From<SmtpEhloError> for SmtpAuthLoginError {
+    fn from(err: SmtpEhloError) -> Self {
+        Self::Ehlo(err)
+    }
 }
 
 /// Authenticates with `AUTH LOGIN`, the legacy mechanism: the server

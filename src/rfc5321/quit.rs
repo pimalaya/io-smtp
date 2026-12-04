@@ -40,10 +40,11 @@
 //! pump.output().unwrap();
 //! ```
 
+use core::{error::Error, fmt};
+
 use alloc::string::String;
 
 use log::debug;
-use thiserror::Error;
 
 use crate::{
     coroutine::SmtpIo,
@@ -53,10 +54,9 @@ use crate::{
 use pimalaya_coroutine::{io::Io, net::Handle};
 
 /// Failure causes during the SMTP QUIT exchange.
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum SmtpQuitError {
     /// The server rejected the QUIT command.
-    #[error("SMTP QUIT failed: rejected {code} {message}")]
     Rejected {
         /// The reply code.
         code: u16,
@@ -64,8 +64,33 @@ pub enum SmtpQuitError {
         message: String,
     },
     /// The underlying command exchange failed.
-    #[error("SMTP QUIT failed: {0}")]
-    Send(#[from] SmtpCommandSendError),
+    Send(SmtpCommandSendError),
+}
+
+impl fmt::Display for SmtpQuitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Rejected { code, message } => {
+                write!(f, "SMTP QUIT failed: rejected {code} {message}")
+            }
+            Self::Send(_) => f.write_str("SMTP QUIT failed"),
+        }
+    }
+}
+
+impl Error for SmtpQuitError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Send(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<SmtpCommandSendError> for SmtpQuitError {
+    fn from(err: SmtpCommandSendError) -> Self {
+        Self::Send(err)
+    }
 }
 
 /// Sends `QUIT`.

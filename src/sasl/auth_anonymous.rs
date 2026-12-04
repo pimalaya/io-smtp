@@ -55,10 +55,11 @@
 //! pump.output().unwrap();
 //! ```
 
+use core::{error::Error, fmt};
+
 use alloc::string::{String, ToString};
 
 use io_sasl::rfc4505::anonymous::{SaslAnonymous, SaslAnonymousCreds, SaslAnonymousError};
-use thiserror::Error;
 
 use crate::{
     coroutine::SmtpIo,
@@ -95,10 +96,9 @@ impl Default for SmtpAuthAnonymousOptions {
 }
 
 /// Failure causes during the SMTP AUTH ANONYMOUS exchange.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum SmtpAuthAnonymousError {
     /// The server rejected the authentication.
-    #[error("SMTP AUTH ANONYMOUS failed: rejected {code} {message}")]
     Rejected {
         /// The reply code.
         code: u16,
@@ -106,24 +106,72 @@ pub enum SmtpAuthAnonymousError {
         message: String,
     },
     /// The server accepted before the expected challenge.
-    #[error("SMTP AUTH ANONYMOUS failed: server did not send the expected continuation request")]
     ExpectedContinuationRequest,
     /// The challenge carried a payload that is not valid base64.
-    #[error("SMTP AUTH ANONYMOUS failed: {0}")]
-    Challenge(#[from] SmtpAuthChallengeError),
+    Challenge(SmtpAuthChallengeError),
     /// The mechanism refused the exchange.
     ///
     /// A challenge arriving once ANONYMOUS has sent its trace lands
     /// here rather than in a framing error of this crate's, only the
     /// mechanism knowing how many messages it exchanges.
-    #[error("SMTP AUTH ANONYMOUS failed: {0}")]
-    Mechanism(#[from] SaslAnonymousError),
+    Mechanism(SaslAnonymousError),
     /// The underlying command exchange failed.
-    #[error("SMTP AUTH ANONYMOUS failed: {0}")]
-    Send(#[from] SmtpCommandSendError),
+    Send(SmtpCommandSendError),
     /// The post-authentication capability refresh failed.
-    #[error(transparent)]
-    Ehlo(#[from] SmtpEhloError),
+    Ehlo(SmtpEhloError),
+}
+
+impl fmt::Display for SmtpAuthAnonymousError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Rejected { code, message } => {
+                write!(f, "SMTP AUTH ANONYMOUS failed: rejected {code} {message}")
+            }
+            Self::ExpectedContinuationRequest => f.write_str(
+                "SMTP AUTH ANONYMOUS failed: server did not send the expected continuation request",
+            ),
+            Self::Challenge(_) | Self::Mechanism(_) | Self::Send(_) => {
+                f.write_str("SMTP AUTH ANONYMOUS failed")
+            }
+            Self::Ehlo(err) => fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+impl Error for SmtpAuthAnonymousError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Challenge(err) => Some(err),
+            Self::Mechanism(err) => Some(err),
+            Self::Send(err) => Some(err),
+            Self::Ehlo(err) => err.source(),
+            _ => None,
+        }
+    }
+}
+
+impl From<SmtpAuthChallengeError> for SmtpAuthAnonymousError {
+    fn from(err: SmtpAuthChallengeError) -> Self {
+        Self::Challenge(err)
+    }
+}
+
+impl From<SaslAnonymousError> for SmtpAuthAnonymousError {
+    fn from(err: SaslAnonymousError) -> Self {
+        Self::Mechanism(err)
+    }
+}
+
+impl From<SmtpCommandSendError> for SmtpAuthAnonymousError {
+    fn from(err: SmtpCommandSendError) -> Self {
+        Self::Send(err)
+    }
+}
+
+impl From<SmtpEhloError> for SmtpAuthAnonymousError {
+    fn from(err: SmtpEhloError) -> Self {
+        Self::Ehlo(err)
+    }
 }
 
 /// Authenticates with `AUTH ANONYMOUS` (RFC 4505).

@@ -1,13 +1,11 @@
 //! SIZE EHLO capability (RFC 1870).
 
-use core::num::ParseIntError;
+use core::{error::Error, fmt, num::ParseIntError};
 
 use alloc::{
     borrow::{Cow, ToOwned},
     string::String,
 };
-
-use thiserror::Error;
 
 /// EHLO capability keyword for message size declaration.
 pub const SIZE: &str = "SIZE";
@@ -30,14 +28,30 @@ pub const SIZE: &str = "SIZE";
 pub struct SmtpSizeCapability(pub u64);
 
 /// Error returned when parsing a SIZE capability string fails.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum SmtpSizeCapabilityError {
     /// The capability line does not start with the SIZE keyword.
-    #[error("Invalid capability: expected SIZE, got {0}")]
     InvalidKey(Cow<'static, str>),
     /// The SIZE value is not a valid integer.
-    #[error("Invalid capability SIZE value `{1}`")]
-    InvalidValue(#[source] ParseIntError, String),
+    InvalidValue(ParseIntError, String),
+}
+
+impl fmt::Display for SmtpSizeCapabilityError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidKey(key) => write!(f, "Invalid capability: expected SIZE, got {key}"),
+            Self::InvalidValue(_, value) => write!(f, "Invalid capability SIZE value `{value}`"),
+        }
+    }
+}
+
+impl Error for SmtpSizeCapabilityError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::InvalidValue(err, _) => Some(err),
+            _ => None,
+        }
+    }
 }
 
 impl SmtpSizeCapability {

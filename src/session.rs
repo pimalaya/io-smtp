@@ -83,6 +83,8 @@
 //! println!("{:?}", session.capabilities);
 //! ```
 
+use core::{error::Error, fmt};
+
 #[cfg(feature = "url")]
 use alloc::string::ToString;
 use alloc::{borrow::Cow, string::String, vec, vec::Vec};
@@ -98,7 +100,6 @@ use io_sasl::{
     xoauth2::SaslXoauth2Creds,
 };
 use log::debug;
-use thiserror::Error;
 #[cfg(feature = "url")]
 use url::{Host, Url};
 
@@ -117,14 +118,12 @@ use pimalaya_coroutine::{
 };
 
 /// Failure causes while opening an SMTP session.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum SmtpSessionOpenError {
     /// STARTTLS was requested on a transport that is already TLS.
-    #[error("STARTTLS requested on an already-encrypted transport: TLS is active")]
     StartTlsOverTls,
     /// STARTTLS was requested on a local socket, which has no host name
     /// for the server's certificate to carry.
-    #[error("STARTTLS requested on a unix socket: no host name to verify the certificate against")]
     StartTlsOverUnix,
     /// The server sent bytes past the STARTTLS 220 reply.
     ///
@@ -132,7 +131,6 @@ pub enum SmtpSessionOpenError {
     /// injected plaintext commands the server will replay inside the TLS
     /// session. The upgrade is refused rather than performed: this is
     /// [`SmtpStartTlsError::Injection`] lifted to the session.
-    #[error("SMTP STARTTLS reply carried trailing bytes: refusing the TLS upgrade")]
     StartTlsInjection,
     /// Credentials were given for a mechanism this crate does not
     /// frame.
@@ -140,47 +138,153 @@ pub enum SmtpSessionOpenError {
     /// io-sasl computes more mechanisms than SMTP wires up here; the
     /// ones left out are named rather than silently skipped, so a
     /// caller learns which of its credentials this crate cannot use.
-    #[error("{} SASL mechanism is not supported by this crate", .0.as_str())]
     UnsupportedMechanism(SaslMechanism),
     /// The host failed to connect or to upgrade the stream to TLS.
-    #[error("SMTP session failed: {0}")]
-    Net(#[from] NetError),
+    Net(NetError),
     /// The URL carries no host to connect to.
     #[cfg(feature = "url")]
-    #[error("SMTP URL `{0}` has no host")]
     UrlMissingHost(String),
     /// The URL scheme is none of smtp, smtps and unix.
     #[cfg(feature = "url")]
-    #[error("SMTP URL `{0}` has unsupported scheme `{1}` (expected `smtp`, `smtps` or `unix`)")]
     UrlUnsupportedScheme(String, String),
     /// The greeting coroutine failed.
-    #[error(transparent)]
-    Greeting(#[from] SmtpGreetingGetError),
+    Greeting(SmtpGreetingGetError),
     /// The EHLO coroutine failed.
-    #[error(transparent)]
-    Ehlo(#[from] SmtpEhloError),
+    Ehlo(SmtpEhloError),
     /// The STARTTLS coroutine failed.
-    #[error(transparent)]
-    StartTls(#[from] SmtpStartTlsError),
+    StartTls(SmtpStartTlsError),
     /// The AUTH ANONYMOUS coroutine failed.
-    #[error(transparent)]
-    AuthAnonymous(#[from] SmtpAuthAnonymousError),
+    AuthAnonymous(SmtpAuthAnonymousError),
     /// The AUTH LOGIN coroutine failed.
-    #[error(transparent)]
-    AuthLogin(#[from] SmtpAuthLoginError),
+    AuthLogin(SmtpAuthLoginError),
     /// The AUTH PLAIN coroutine failed.
-    #[error(transparent)]
-    AuthPlain(#[from] SmtpAuthPlainError),
+    AuthPlain(SmtpAuthPlainError),
     /// The AUTH OAUTHBEARER coroutine failed.
-    #[error(transparent)]
-    AuthOauthbearer(#[from] SmtpAuthOauthbearerError),
+    AuthOauthbearer(SmtpAuthOauthbearerError),
     /// The AUTH XOAUTH2 coroutine failed.
-    #[error(transparent)]
-    AuthXoauth2(#[from] SmtpAuthXoauth2Error),
+    AuthXoauth2(SmtpAuthXoauth2Error),
     /// The AUTH SCRAM-SHA-256 coroutine failed.
     #[cfg(feature = "scram")]
-    #[error(transparent)]
-    AuthScramSha256(#[from] SmtpAuthScramSha256Error),
+    AuthScramSha256(SmtpAuthScramSha256Error),
+}
+
+impl fmt::Display for SmtpSessionOpenError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::StartTlsOverTls => f.write_str(
+                "STARTTLS requested on an already-encrypted transport: TLS is active",
+            ),
+            Self::StartTlsOverUnix => f.write_str(
+                "STARTTLS requested on a unix socket: no host name to verify the certificate against",
+            ),
+            Self::StartTlsInjection => f.write_str(
+                "SMTP STARTTLS reply carried trailing bytes: refusing the TLS upgrade",
+            ),
+            Self::UnsupportedMechanism(mechanism) => write!(
+                f,
+                "{} SASL mechanism is not supported by this crate",
+                mechanism.as_str()
+            ),
+            Self::Net(_) => f.write_str("SMTP session failed"),
+            #[cfg(feature = "url")]
+            Self::UrlMissingHost(url) => write!(f, "SMTP URL `{url}` has no host"),
+            #[cfg(feature = "url")]
+            Self::UrlUnsupportedScheme(url, scheme) => write!(
+                f,
+                "SMTP URL `{url}` has unsupported scheme `{scheme}` (expected `smtp`, `smtps` or `unix`)"
+            ),
+            Self::Greeting(err) => fmt::Display::fmt(err, f),
+            Self::Ehlo(err) => fmt::Display::fmt(err, f),
+            Self::StartTls(err) => fmt::Display::fmt(err, f),
+            Self::AuthAnonymous(err) => fmt::Display::fmt(err, f),
+            Self::AuthLogin(err) => fmt::Display::fmt(err, f),
+            Self::AuthPlain(err) => fmt::Display::fmt(err, f),
+            Self::AuthOauthbearer(err) => fmt::Display::fmt(err, f),
+            Self::AuthXoauth2(err) => fmt::Display::fmt(err, f),
+            #[cfg(feature = "scram")]
+            Self::AuthScramSha256(err) => fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+impl Error for SmtpSessionOpenError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Net(err) => Some(err),
+            Self::Greeting(err) => err.source(),
+            Self::Ehlo(err) => err.source(),
+            Self::StartTls(err) => err.source(),
+            Self::AuthAnonymous(err) => err.source(),
+            Self::AuthLogin(err) => err.source(),
+            Self::AuthPlain(err) => err.source(),
+            Self::AuthOauthbearer(err) => err.source(),
+            Self::AuthXoauth2(err) => err.source(),
+            #[cfg(feature = "scram")]
+            Self::AuthScramSha256(err) => err.source(),
+            _ => None,
+        }
+    }
+}
+
+impl From<NetError> for SmtpSessionOpenError {
+    fn from(err: NetError) -> Self {
+        Self::Net(err)
+    }
+}
+
+impl From<SmtpGreetingGetError> for SmtpSessionOpenError {
+    fn from(err: SmtpGreetingGetError) -> Self {
+        Self::Greeting(err)
+    }
+}
+
+impl From<SmtpEhloError> for SmtpSessionOpenError {
+    fn from(err: SmtpEhloError) -> Self {
+        Self::Ehlo(err)
+    }
+}
+
+impl From<SmtpStartTlsError> for SmtpSessionOpenError {
+    fn from(err: SmtpStartTlsError) -> Self {
+        Self::StartTls(err)
+    }
+}
+
+impl From<SmtpAuthAnonymousError> for SmtpSessionOpenError {
+    fn from(err: SmtpAuthAnonymousError) -> Self {
+        Self::AuthAnonymous(err)
+    }
+}
+
+impl From<SmtpAuthLoginError> for SmtpSessionOpenError {
+    fn from(err: SmtpAuthLoginError) -> Self {
+        Self::AuthLogin(err)
+    }
+}
+
+impl From<SmtpAuthPlainError> for SmtpSessionOpenError {
+    fn from(err: SmtpAuthPlainError) -> Self {
+        Self::AuthPlain(err)
+    }
+}
+
+impl From<SmtpAuthOauthbearerError> for SmtpSessionOpenError {
+    fn from(err: SmtpAuthOauthbearerError) -> Self {
+        Self::AuthOauthbearer(err)
+    }
+}
+
+impl From<SmtpAuthXoauth2Error> for SmtpSessionOpenError {
+    fn from(err: SmtpAuthXoauth2Error) -> Self {
+        Self::AuthXoauth2(err)
+    }
+}
+
+#[cfg(feature = "scram")]
+impl From<SmtpAuthScramSha256Error> for SmtpSessionOpenError {
+    fn from(err: SmtpAuthScramSha256Error) -> Self {
+        Self::AuthScramSha256(err)
+    }
 }
 
 /// Where and how the connection is opened.

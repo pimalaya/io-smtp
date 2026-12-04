@@ -7,10 +7,9 @@
 //! may hold UTF-8 (RFC 6531).
 
 use alloc::string::{String, ToString};
-use core::str;
+use core::{error::Error, fmt, str};
 
 use bounded_static::IntoBoundedStatic;
-use thiserror::Error;
 
 use crate::{
     rfc3461::parameter::{SmtpDsnNotify, SmtpDsnRet, xtext_decode},
@@ -112,27 +111,36 @@ pub struct SmtpServerRcptParams {
 }
 
 /// Failure causes of [`SmtpServerCommand::parse`].
-#[derive(Clone, Debug, Eq, Error, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SmtpServerCommandError {
     /// The verb is unknown (500).
-    #[error("Unknown SMTP command")]
     Unknown,
     /// The verb is known but not implemented (502).
-    #[error("SMTP command not implemented")]
     NotImplemented,
     /// The arguments do not follow the grammar (501).
-    #[error("Invalid SMTP command syntax")]
     Syntax,
     /// The path is not a valid address (501).
-    #[error("Invalid SMTP address")]
     Address,
     /// A parameter keyword is unknown (555).
-    #[error("Unknown SMTP parameter {0}")]
     UnknownParam(String),
     /// A parameter value is invalid, or the parameter repeated (501).
-    #[error("Invalid SMTP parameter {0}")]
     InvalidParam(String),
 }
+
+impl fmt::Display for SmtpServerCommandError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unknown => f.write_str("Unknown SMTP command"),
+            Self::NotImplemented => f.write_str("SMTP command not implemented"),
+            Self::Syntax => f.write_str("Invalid SMTP command syntax"),
+            Self::Address => f.write_str("Invalid SMTP address"),
+            Self::UnknownParam(param) => write!(f, "Unknown SMTP parameter {param}"),
+            Self::InvalidParam(param) => write!(f, "Invalid SMTP parameter {param}"),
+        }
+    }
+}
+
+impl Error for SmtpServerCommandError {}
 
 impl SmtpServerCommand {
     /// Parses one command line, CRLF excluded.

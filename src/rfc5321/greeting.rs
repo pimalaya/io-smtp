@@ -34,11 +34,12 @@
 //! println!("{greeting:?}");
 //! ```
 
+use core::{error::Error, fmt};
+
 use alloc::string::String;
 
 use bounded_static::IntoBoundedStatic;
 use log::{debug, trace};
-use thiserror::Error;
 
 use crate::{
     coroutine::SmtpIo,
@@ -51,16 +52,13 @@ use pimalaya_coroutine::{
 };
 
 /// Failure causes while reading the SMTP greeting.
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum SmtpGreetingGetError {
     /// The stream reached EOF before a complete greeting arrived.
-    #[error("SMTP greeting failed: reached unexpected EOF on stream")]
     Eof,
     /// The greeting grew past the given limit before it completed.
-    #[error("SMTP greeting failed: greeting exceeds {0} bytes")]
     TooLarge(usize),
     /// The server answered with another code than 220.
-    #[error("SMTP greeting failed: rejected {code} {message}")]
     Rejected {
         /// The reply code.
         code: u16,
@@ -68,11 +66,36 @@ pub enum SmtpGreetingGetError {
         message: String,
     },
     /// The banner could not be parsed as an SMTP reply.
-    #[error("SMTP greeting failed: parse error: {0}")]
     ParseResponse(String),
     /// The host failed a network request.
-    #[error("SMTP greeting failed: {0}")]
-    Net(#[from] NetError),
+    Net(NetError),
+}
+
+impl fmt::Display for SmtpGreetingGetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Eof => f.write_str("SMTP greeting failed: reached unexpected EOF on stream"),
+            Self::TooLarge(n) => {
+                write!(f, "SMTP greeting failed: greeting exceeds {n} bytes")
+            }
+            Self::Rejected { code, message } => {
+                write!(f, "SMTP greeting failed: rejected {code} {message}")
+            }
+            Self::ParseResponse(err) => {
+                write!(f, "SMTP greeting failed: parse error: {err}")
+            }
+            Self::Net(_) => f.write_str("SMTP greeting failed"),
+        }
+    }
+}
+
+impl Error for SmtpGreetingGetError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Net(err) => Some(err),
+            _ => None,
+        }
+    }
 }
 
 /// Reads the server greeting, the first reply of a connection.

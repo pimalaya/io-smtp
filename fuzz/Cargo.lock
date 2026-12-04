@@ -222,7 +222,6 @@ dependencies = [
  "log",
  "pimalaya-coroutine",
  "secrecy",
- "thiserror",
 ]
 
 [[package]]
@@ -282,9 +281,6 @@ dependencies = [
 [[package]]
 name = "pimalaya-coroutine"
 version = "0.1.0"
-dependencies = [
- "thiserror",
-]
 
 [[package]]
 name = "proc-macro2"

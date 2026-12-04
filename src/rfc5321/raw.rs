@@ -50,12 +50,11 @@
 //! print!("{reply}");
 //! ```
 
-use core::fmt::Write;
+use core::{error::Error, fmt, fmt::Write};
 
 use alloc::{borrow::Cow, string::String, vec::Vec};
 
 use log::{debug, trace};
-use thiserror::Error;
 
 use crate::{
     coroutine::SmtpIo,
@@ -79,11 +78,32 @@ impl<'a> From<SmtpRawCommand<'a>> for Vec<u8> {
 }
 
 /// Failure causes during the SMTP raw exchange.
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum SmtpRawError {
     /// The underlying command exchange failed.
-    #[error("SMTP raw command failed: {0}")]
-    Send(#[from] SmtpCommandSendError),
+    Send(SmtpCommandSendError),
+}
+
+impl fmt::Display for SmtpRawError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Send(_) => f.write_str("SMTP raw command failed"),
+        }
+    }
+}
+
+impl Error for SmtpRawError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Send(err) => Some(err),
+        }
+    }
+}
+
+impl From<SmtpCommandSendError> for SmtpRawError {
+    fn from(err: SmtpCommandSendError) -> Self {
+        Self::Send(err)
+    }
 }
 
 /// Sends an arbitrary command line, without its CRLF, and returns the

@@ -41,13 +41,14 @@
 //! pump.output().unwrap();
 //! ```
 
+use core::{error::Error, fmt};
+
 use alloc::{
     string::{String, ToString},
     vec::Vec,
 };
 
 use log::debug;
-use thiserror::Error;
 
 use crate::{
     coroutine::SmtpIo,
@@ -78,10 +79,9 @@ impl<'a> From<SmtpMailCommand<'a>> for Vec<u8> {
 }
 
 /// Failure causes during the SMTP MAIL FROM exchange.
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum SmtpMailError {
     /// The server rejected the MAIL FROM command.
-    #[error("SMTP MAIL FROM failed: rejected {code} {message}")]
     Rejected {
         /// The reply code.
         code: u16,
@@ -89,8 +89,33 @@ pub enum SmtpMailError {
         message: String,
     },
     /// The underlying command exchange failed.
-    #[error("SMTP MAIL FROM failed: {0}")]
-    Send(#[from] SmtpCommandSendError),
+    Send(SmtpCommandSendError),
+}
+
+impl fmt::Display for SmtpMailError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Rejected { code, message } => {
+                write!(f, "SMTP MAIL FROM failed: rejected {code} {message}")
+            }
+            Self::Send(_) => f.write_str("SMTP MAIL FROM failed"),
+        }
+    }
+}
+
+impl Error for SmtpMailError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Send(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<SmtpCommandSendError> for SmtpMailError {
+    fn from(err: SmtpCommandSendError) -> Self {
+        Self::Send(err)
+    }
 }
 
 /// Sends `MAIL FROM:<reverse-path>`, with its ESMTP parameters when

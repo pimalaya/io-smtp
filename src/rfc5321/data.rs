@@ -43,10 +43,9 @@
 //! ```
 
 use alloc::{string::String, vec::Vec};
-use core::mem;
+use core::{error::Error, fmt, mem};
 
 use log::{debug, trace};
-use thiserror::Error;
 
 use crate::{
     coroutine::SmtpIo,
@@ -64,10 +63,9 @@ const LF: u8 = b'\n';
 const CRLF: &[u8] = b"\r\n";
 
 /// Failure causes during the SMTP DATA exchange.
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum SmtpDataError {
     /// The server rejected the DATA command itself.
-    #[error("SMTP DATA command failed: rejected {code} {message}")]
     CommandRejected {
         /// The reply code.
         code: u16,
@@ -75,7 +73,6 @@ pub enum SmtpDataError {
         message: String,
     },
     /// The server rejected the message body.
-    #[error("SMTP DATA body failed: rejected {code} {message}")]
     BodyRejected {
         /// The reply code.
         code: u16,
@@ -83,12 +80,40 @@ pub enum SmtpDataError {
         message: String,
     },
     /// The underlying command exchange failed, the terminator not sent.
-    #[error("SMTP DATA failed: {0}")]
-    Send(#[from] SmtpCommandSendError),
+    Send(SmtpCommandSendError),
     /// The terminator went out but its reply failed: the server may have
     /// taken the message, so sending it again may deliver it twice.
-    #[error("SMTP DATA body sent, reply failed: {0}")]
-    Unconfirmed(#[source] SmtpCommandSendError),
+    Unconfirmed(SmtpCommandSendError),
+}
+
+impl fmt::Display for SmtpDataError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::CommandRejected { code, message } => {
+                write!(f, "SMTP DATA command failed: rejected {code} {message}")
+            }
+            Self::BodyRejected { code, message } => {
+                write!(f, "SMTP DATA body failed: rejected {code} {message}")
+            }
+            Self::Send(_) => f.write_str("SMTP DATA failed"),
+            Self::Unconfirmed(_) => f.write_str("SMTP DATA body sent, reply failed"),
+        }
+    }
+}
+
+impl Error for SmtpDataError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Send(err) | Self::Unconfirmed(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<SmtpCommandSendError> for SmtpDataError {
+    fn from(err: SmtpCommandSendError) -> Self {
+        Self::Send(err)
+    }
 }
 
 /// Sends `DATA`, then `message` (the complete email, headers plus body)

@@ -45,10 +45,11 @@
 //! // Now upgrade `stream` to TLS before sending further SMTP commands.
 //! ```
 
+use core::{error::Error, fmt};
+
 use alloc::string::String;
 
 use log::debug;
-use thiserror::Error;
 
 use crate::{
     coroutine::SmtpIo,
@@ -58,10 +59,9 @@ use crate::{
 use pimalaya_coroutine::{io::Io, net::Handle};
 
 /// Failure causes during the SMTP STARTTLS handshake.
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum SmtpStartTlsError {
     /// The server rejected the STARTTLS command.
-    #[error("SMTP STARTTLS failed: rejected {code} {message}")]
     Rejected {
         /// The reply code.
         code: u16,
@@ -74,11 +74,38 @@ pub enum SmtpStartTlsError {
     /// injected plaintext the stream would read as if sent over TLS. The
     /// bytes stay unread in the host's buffer: the stream must not be
     /// upgraded, nor that buffer read once it is.
-    #[error("SMTP STARTTLS failed: bytes past the 220 reply, refusing the TLS upgrade")]
     Injection,
     /// The underlying command exchange failed.
-    #[error("SMTP STARTTLS failed: {0}")]
-    Send(#[from] SmtpCommandSendError),
+    Send(SmtpCommandSendError),
+}
+
+impl fmt::Display for SmtpStartTlsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Rejected { code, message } => {
+                write!(f, "SMTP STARTTLS failed: rejected {code} {message}")
+            }
+            Self::Injection => f.write_str(
+                "SMTP STARTTLS failed: bytes past the 220 reply, refusing the TLS upgrade",
+            ),
+            Self::Send(_) => f.write_str("SMTP STARTTLS failed"),
+        }
+    }
+}
+
+impl Error for SmtpStartTlsError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Send(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<SmtpCommandSendError> for SmtpStartTlsError {
+    fn from(err: SmtpCommandSendError) -> Self {
+        Self::Send(err)
+    }
 }
 
 /// Sends `STARTTLS` and reads its 220 reply, failing with

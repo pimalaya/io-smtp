@@ -62,6 +62,8 @@
 //! pump.output().unwrap();
 //! ```
 
+use core::{error::Error, fmt};
+
 use alloc::string::{String, ToString};
 
 use io_sasl::{
@@ -69,7 +71,6 @@ use io_sasl::{
     xoauth2::{SaslXoauth2, SaslXoauth2Creds, SaslXoauth2Error},
 };
 use secrecy::SecretString;
-use thiserror::Error;
 
 use crate::{
     coroutine::SmtpIo,
@@ -106,10 +107,9 @@ impl Default for SmtpAuthXoauth2Options {
 }
 
 /// Failure causes during the SMTP AUTH XOAUTH2 exchange.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum SmtpAuthXoauth2Error {
     /// The server rejected the authentication.
-    #[error("SMTP AUTH XOAUTH2 failed: rejected {code} {message}")]
     Rejected {
         /// The reply code.
         code: u16,
@@ -118,7 +118,6 @@ pub enum SmtpAuthXoauth2Error {
     },
     /// The server rejected the authentication after describing why in
     /// a challenge.
-    #[error("SMTP AUTH XOAUTH2 failed: rejected {code} {message} ({err})")]
     RejectedWithError {
         /// The reply code.
         code: u16,
@@ -128,24 +127,78 @@ pub enum SmtpAuthXoauth2Error {
         err: String,
     },
     /// The server accepted before the expected challenge.
-    #[error("SMTP AUTH XOAUTH2 failed: server did not send the expected continuation request")]
     ExpectedContinuationRequest,
     /// The challenge carried a payload that is not valid base64.
-    #[error("SMTP AUTH XOAUTH2 failed: {0}")]
-    Challenge(#[from] SmtpAuthChallengeError),
+    Challenge(SmtpAuthChallengeError),
     /// The mechanism refused the exchange.
     ///
     /// A rejected token whose exchange the server ended with a success
     /// reply lands here, carrying the JSON it sent, as does a challenge
     /// arriving out of order.
-    #[error("SMTP AUTH XOAUTH2 failed: {0}")]
-    Mechanism(#[from] SaslXoauth2Error),
+    Mechanism(SaslXoauth2Error),
     /// The underlying command exchange failed.
-    #[error("SMTP AUTH XOAUTH2 failed: {0}")]
-    Send(#[from] SmtpCommandSendError),
+    Send(SmtpCommandSendError),
     /// The post-authentication capability refresh failed.
-    #[error(transparent)]
-    Ehlo(#[from] SmtpEhloError),
+    Ehlo(SmtpEhloError),
+}
+
+impl fmt::Display for SmtpAuthXoauth2Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Rejected { code, message } => {
+                write!(f, "SMTP AUTH XOAUTH2 failed: rejected {code} {message}")
+            }
+            Self::RejectedWithError { code, message, err } => {
+                write!(
+                    f,
+                    "SMTP AUTH XOAUTH2 failed: rejected {code} {message} ({err})"
+                )
+            }
+            Self::ExpectedContinuationRequest => f.write_str(
+                "SMTP AUTH XOAUTH2 failed: server did not send the expected continuation request",
+            ),
+            Self::Challenge(_) | Self::Mechanism(_) | Self::Send(_) => {
+                f.write_str("SMTP AUTH XOAUTH2 failed")
+            }
+            Self::Ehlo(err) => fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+impl Error for SmtpAuthXoauth2Error {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Challenge(err) => Some(err),
+            Self::Mechanism(err) => Some(err),
+            Self::Send(err) => Some(err),
+            Self::Ehlo(err) => err.source(),
+            _ => None,
+        }
+    }
+}
+
+impl From<SmtpAuthChallengeError> for SmtpAuthXoauth2Error {
+    fn from(err: SmtpAuthChallengeError) -> Self {
+        Self::Challenge(err)
+    }
+}
+
+impl From<SaslXoauth2Error> for SmtpAuthXoauth2Error {
+    fn from(err: SaslXoauth2Error) -> Self {
+        Self::Mechanism(err)
+    }
+}
+
+impl From<SmtpCommandSendError> for SmtpAuthXoauth2Error {
+    fn from(err: SmtpCommandSendError) -> Self {
+        Self::Send(err)
+    }
+}
+
+impl From<SmtpEhloError> for SmtpAuthXoauth2Error {
+    fn from(err: SmtpEhloError) -> Self {
+        Self::Ehlo(err)
+    }
 }
 
 /// Authenticates with `AUTH XOAUTH2`, Google's pre-standard OAuth 2.0

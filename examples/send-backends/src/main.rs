@@ -166,7 +166,7 @@ fn exec(command: ProcessCommand) -> ProcessOutput {
     };
 
     let Some((program, args)) = command.argv.split_first() else {
-        return failed(std::io::Error::other("empty command"));
+        return failed(std::io::Error::other("Empty command"));
     };
 
     let child = Command::new(program)

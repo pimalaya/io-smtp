@@ -73,6 +73,8 @@
 //! pump.output().unwrap();
 //! ```
 
+use core::{error::Error, fmt};
+
 use alloc::{borrow::Cow, string::String, vec::Vec};
 
 use base64_codec::codec::Base64Codec;
@@ -83,7 +85,6 @@ use io_sasl::{
 };
 use log::debug;
 use secrecy::SecretBox;
-use thiserror::Error;
 
 use crate::{
     coroutine::SmtpIo,
@@ -125,10 +126,9 @@ impl Default for SmtpAuthScramSha256Options {
 }
 
 /// Failure causes during the SMTP AUTH SCRAM-SHA-256 exchange.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum SmtpAuthScramSha256Error {
     /// The server rejected the authentication.
-    #[error("SMTP AUTH SCRAM-SHA-256 failed: rejected {code} {message}")]
     Rejected {
         /// The reply code.
         code: u16,
@@ -136,22 +136,71 @@ pub enum SmtpAuthScramSha256Error {
         message: String,
     },
     /// The challenge carried a payload that is not valid base64.
-    #[error("SMTP AUTH SCRAM-SHA-256 failed: {0}")]
-    Challenge(#[from] SmtpAuthChallengeError),
+    Challenge(SmtpAuthChallengeError),
     /// The mechanism refused the exchange.
     ///
     /// Everything RFC 5802 defines lands here: a server message that
     /// does not parse, a nonce that does not extend the client one, a
     /// signature that does not verify, and an exchange the server ended
     /// before proving itself.
-    #[error("SMTP AUTH SCRAM-SHA-256 failed: {0}")]
-    Mechanism(#[from] SaslScramError),
+    Mechanism(SaslScramError),
     /// The underlying command exchange failed.
-    #[error("SMTP AUTH SCRAM-SHA-256 failed: {0}")]
-    Send(#[from] SmtpCommandSendError),
+    Send(SmtpCommandSendError),
     /// The post-authentication capability refresh failed.
-    #[error(transparent)]
-    Ehlo(#[from] SmtpEhloError),
+    Ehlo(SmtpEhloError),
+}
+
+impl fmt::Display for SmtpAuthScramSha256Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Rejected { code, message } => {
+                write!(
+                    f,
+                    "SMTP AUTH SCRAM-SHA-256 failed: rejected {code} {message}"
+                )
+            }
+            Self::Challenge(_) | Self::Mechanism(_) | Self::Send(_) => {
+                f.write_str("SMTP AUTH SCRAM-SHA-256 failed")
+            }
+            Self::Ehlo(err) => fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+impl Error for SmtpAuthScramSha256Error {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Challenge(err) => Some(err),
+            Self::Mechanism(err) => Some(err),
+            Self::Send(err) => Some(err),
+            Self::Ehlo(err) => err.source(),
+            _ => None,
+        }
+    }
+}
+
+impl From<SmtpAuthChallengeError> for SmtpAuthScramSha256Error {
+    fn from(err: SmtpAuthChallengeError) -> Self {
+        Self::Challenge(err)
+    }
+}
+
+impl From<SaslScramError> for SmtpAuthScramSha256Error {
+    fn from(err: SaslScramError) -> Self {
+        Self::Mechanism(err)
+    }
+}
+
+impl From<SmtpCommandSendError> for SmtpAuthScramSha256Error {
+    fn from(err: SmtpCommandSendError) -> Self {
+        Self::Send(err)
+    }
+}
+
+impl From<SmtpEhloError> for SmtpAuthScramSha256Error {
+    fn from(err: SmtpEhloError) -> Self {
+        Self::Ehlo(err)
+    }
 }
 
 /// Authenticates with `AUTH SCRAM-SHA-256` (RFC 7677).

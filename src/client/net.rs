@@ -141,7 +141,7 @@ impl NetHost {
 
     fn index(&self, handle: Handle) -> Result<usize, NetError> {
         let i = self.streams.iter().position(|(h, _, _)| *h == handle);
-        let unknown = || io::Error::new(io::ErrorKind::NotFound, "unknown stream");
+        let unknown = || io::Error::new(io::ErrorKind::NotFound, "Unknown stream");
         i.ok_or_else(|| NetError::failed(unknown()))
     }
 }

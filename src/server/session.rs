@@ -19,7 +19,7 @@ use alloc::{
     vec,
     vec::Vec,
 };
-use core::{fmt, mem};
+use core::{error::Error, fmt, mem};
 
 use base64_codec::codec::Base64Codec;
 use bounded_static::IntoBoundedStatic;
@@ -28,7 +28,6 @@ use io_sasl::server::{
     SaslServerState,
 };
 use log::debug;
-use thiserror::Error;
 
 use crate::{
     coroutine::SmtpCoroutineState,
@@ -223,18 +222,29 @@ pub enum SmtpServerYield {
 }
 
 /// Why a session ended other than by QUIT.
-#[derive(Clone, Debug, Eq, Error, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SmtpServerError {
     /// The client closed the stream without QUIT.
-    #[error("SMTP client closed the connection")]
     Eof,
     /// The client failed too many commands; 421 was written.
-    #[error("SMTP client failed too many commands")]
     TooManyErrors,
     /// The session was resumed with an argument it does not expect.
-    #[error("SMTP server session resumed with an unexpected argument")]
     UnexpectedArg,
 }
+
+impl fmt::Display for SmtpServerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Eof => f.write_str("SMTP client closed the connection"),
+            Self::TooManyErrors => f.write_str("SMTP client failed too many commands"),
+            Self::UnexpectedArg => {
+                f.write_str("SMTP server session resumed with an unexpected argument")
+            }
+        }
+    }
+}
+
+impl Error for SmtpServerError {}
 
 /// The state a session resume returns: a yield, or the end of the
 /// session, `Ok` after QUIT.

@@ -20,6 +20,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **BREAKING**: Changed every error to print its own level only: an error wrapping another no longer repeats its message, such as `SMTP NOOP failed` instead of `SMTP NOOP failed: SMTP command failed: network request failed`, the wrapped error being its source.
+
+  A printed chain (anyhow's `Caused by:` list, a JSON `sources` array) named each cause up to three times; an application printing the outermost message alone walks `Error::source` to print the whole chain. A former transparent variant (`SmtpClientError`, `SmtpSessionOpenError`, the `Ehlo` variants of the SASL errors) shows and sources as its inner error. `SmtpMessageSendError::RcptTo` prints `Recipient <path>` and returns its step's error as its source, which it did not return before. Every error message starts with a capital (`Invalid AUTH capability string`, the core's `Network request failed`).
+
+- **BREAKING**: Errors are written by hand: the crate no longer depends on thiserror, and `From<NetError> for SmtpGreetingGetError` is gone.
+
 - **BREAKING**: The STARTTLS upgrade names the transport host as the certificate's, and the hosts offer the ALPN protocols the session asks.
 
   `NetHost` no longer reads the ALPN list of its `Tls`, being shared by the sessions of several protocols: each session asks its own through `SmtpSessionOpenOptions::alpn`. `SmtpClientStd::connect` offers `session.alpn`, or `tls.rustls.alpn` when the session's list is empty, so a list configured on the TLS options keeps being offered; a caller setting `tls.rustls.alpn` (such as himalaya, through `into_tls(config.alpn)`) should move it to `SmtpSessionOpenOptions::alpn`. Both hosts refuse an upgrade naming another host than the one the stream connected to.

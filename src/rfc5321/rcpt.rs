@@ -42,13 +42,14 @@
 //! pump.output().unwrap();
 //! ```
 
+use core::{error::Error, fmt};
+
 use alloc::{
     string::{String, ToString},
     vec::Vec,
 };
 
 use log::debug;
-use thiserror::Error;
 
 use crate::{
     coroutine::SmtpIo,
@@ -79,10 +80,9 @@ impl<'a> From<SmtpRcptCommand<'a>> for Vec<u8> {
 }
 
 /// Failure causes during the SMTP RCPT TO exchange.
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum SmtpRcptError {
     /// The server rejected the RCPT TO command.
-    #[error("SMTP RCPT TO failed: rejected {code} {message}")]
     Rejected {
         /// The reply code.
         code: u16,
@@ -90,8 +90,33 @@ pub enum SmtpRcptError {
         message: String,
     },
     /// The underlying command exchange failed.
-    #[error("SMTP RCPT TO failed: {0}")]
-    Send(#[from] SmtpCommandSendError),
+    Send(SmtpCommandSendError),
+}
+
+impl fmt::Display for SmtpRcptError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Rejected { code, message } => {
+                write!(f, "SMTP RCPT TO failed: rejected {code} {message}")
+            }
+            Self::Send(_) => f.write_str("SMTP RCPT TO failed"),
+        }
+    }
+}
+
+impl Error for SmtpRcptError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Send(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<SmtpCommandSendError> for SmtpRcptError {
+    fn from(err: SmtpCommandSendError) -> Self {
+        Self::Send(err)
+    }
 }
 
 /// Sends `RCPT TO:<forward-path>`, with its ESMTP parameters when

@@ -57,11 +57,12 @@
 //! let _refused = pump.output().unwrap();
 //! ```
 
+use core::{error::Error, fmt};
+
 use alloc::{borrow::Cow, string::String, vec::Vec};
 
 use bounded_static::IntoBoundedStatic;
 use log::debug;
-use thiserror::Error;
 
 use crate::{
     coroutine::SmtpIo,
@@ -90,13 +91,11 @@ const CLOSING: u16 = 421;
 /// refused a recipient or the DATA command, RSET was sent first, so the
 /// connection is ready for another transaction; after any other failure,
 /// drop it.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum SmtpMessageSendError {
     /// The MAIL FROM step failed.
-    #[error(transparent)]
-    MailFrom(#[from] SmtpMailError),
+    MailFrom(SmtpMailError),
     /// A RCPT TO step failed.
-    #[error("Recipient {forward_path}: {error}")]
     RcptTo {
         /// The forward path of the recipient.
         forward_path: SmtpForwardPath<'static>,
@@ -104,11 +103,43 @@ pub enum SmtpMessageSendError {
         error: SmtpRcptError,
     },
     /// The server refused every recipient, leaving none to send to.
-    #[error("SMTP server refused every recipient")]
     NoRecipient(Vec<SmtpMessageSendRefusal>),
     /// The DATA step failed.
-    #[error(transparent)]
-    Data(#[from] SmtpDataError),
+    Data(SmtpDataError),
+}
+
+impl fmt::Display for SmtpMessageSendError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MailFrom(err) => fmt::Display::fmt(err, f),
+            Self::RcptTo { forward_path, .. } => write!(f, "Recipient {forward_path}"),
+            Self::NoRecipient(_) => f.write_str("SMTP server refused every recipient"),
+            Self::Data(err) => fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+impl Error for SmtpMessageSendError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::MailFrom(err) => err.source(),
+            Self::RcptTo { error, .. } => Some(error),
+            Self::NoRecipient(_) => None,
+            Self::Data(err) => err.source(),
+        }
+    }
+}
+
+impl From<SmtpMailError> for SmtpMessageSendError {
+    fn from(err: SmtpMailError) -> Self {
+        Self::MailFrom(err)
+    }
+}
+
+impl From<SmtpDataError> for SmtpMessageSendError {
+    fn from(err: SmtpDataError) -> Self {
+        Self::Data(err)
+    }
 }
 
 /// A recipient the server refused, with its reply.

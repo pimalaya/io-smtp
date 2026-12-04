@@ -1,9 +1,10 @@
 //! AUTH EHLO capability (RFC 4954 §4).
 
+use core::{error::Error, fmt};
+
 use alloc::vec::Vec;
 
 use io_sasl::mechanism::SaslMechanism;
-use thiserror::Error;
 
 /// EHLO capability keyword for SMTP authentication.
 pub const AUTH: &str = "AUTH";
@@ -73,9 +74,16 @@ impl<'a> SmtpAuthCapability<'a> {
 }
 
 /// Error returned when parsing an AUTH capability string fails.
-#[derive(Debug, Error)]
-#[error("invalid AUTH capability string")]
+#[derive(Debug)]
 pub struct SmtpAuthCapabilityError;
+
+impl fmt::Display for SmtpAuthCapabilityError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Invalid AUTH capability string")
+    }
+}
+
+impl Error for SmtpAuthCapabilityError {}
 
 #[cfg(test)]
 mod tests {

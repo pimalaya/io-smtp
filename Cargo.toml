@@ -86,7 +86,6 @@ pimalaya-coroutine = { version = "0.1", default-features = false }
 pimalaya-stream = { version = "0.4", default-features = false, optional = true }
 rand = { version = "0.10", default-features = false, features = ["thread_rng"], optional = true }
 secrecy = { version = "0.10", default-features = false }
-thiserror = { version = "2", default-features = false }
 url = { version = "2", default-features = false, optional = true }
 
 [patch.crates-io]

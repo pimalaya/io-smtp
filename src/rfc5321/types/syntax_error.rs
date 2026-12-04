@@ -3,33 +3,42 @@
 //! What the validating constructors of the command arguments return
 //! when a string is not the production it should be.
 
-use thiserror::Error;
+use core::{error::Error, fmt};
 
 /// Failure causes when validating a command argument.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Error)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SmtpSyntaxError {
     /// The string is neither a Dot-string nor a Quoted-string.
-    #[error("Invalid SMTP local part")]
     LocalPart,
     /// The string is not a dotted sequence of sub-domains.
-    #[error("Invalid SMTP domain")]
     Domain,
     /// The string is not a bracketed IPv4, IPv6 or general address.
-    #[error("Invalid SMTP address literal")]
     AddressLiteral,
     /// No at sign follows the local part.
-    #[error("Invalid SMTP mailbox: missing at sign")]
     Mailbox,
     /// The string is not an esmtp-keyword.
-    #[error("Invalid ESMTP parameter keyword")]
     ParameterKeyword,
     /// The string is not an esmtp-value.
-    #[error("Invalid ESMTP parameter value")]
     ParameterValue,
     /// The string is neither an Atom nor a Quoted-string.
-    #[error("Invalid SMTP string")]
     String,
     /// The string is not a sasl-mech (RFC 4422 §3.1).
-    #[error("Invalid SASL mechanism name")]
     AuthMechanism,
 }
+
+impl fmt::Display for SmtpSyntaxError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::LocalPart => "Invalid SMTP local part",
+            Self::Domain => "Invalid SMTP domain",
+            Self::AddressLiteral => "Invalid SMTP address literal",
+            Self::Mailbox => "Invalid SMTP mailbox: missing at sign",
+            Self::ParameterKeyword => "Invalid ESMTP parameter keyword",
+            Self::ParameterValue => "Invalid ESMTP parameter value",
+            Self::String => "Invalid SMTP string",
+            Self::AuthMechanism => "Invalid SASL mechanism name",
+        })
+    }
+}
+
+impl Error for SmtpSyntaxError {}
