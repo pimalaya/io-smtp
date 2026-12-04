@@ -29,6 +29,10 @@ cargo build --release                                       # full client (defau
 cargo build --all-features                                  # everything
 ```
 
+## Layers
+
+tests/nesting.rs drives whole sessions through relays and ciphers stacked up to three deep, against a server that sends each reply once and answers any further read as a stall, as a socket blocks, and that fails a TLS upgrade over plaintext still in the socket. Its seeded sweep is the STARTTLS-injection guard: whatever the read sizes, the layers and their buffers, a session never takes plaintext sent past the `220` for bytes sent over TLS. A change to the session, STARTTLS or the readers keeps it green.
+
 ## Provider tests
 
 The tests folder ships ignored end-to-end tests against real servers: fastmail and gmail read credentials from environment variables (documented in each file's header), stalwart expects a local instance started with tests/stalwart.sh. Run one with cargo test --test followed by its name and -- --ignored.

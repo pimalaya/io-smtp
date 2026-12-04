@@ -310,11 +310,13 @@ impl Rng {
     }
 }
 
-/// Whatever the length of the `220`, the read sizes, the relay's buffer
-/// and how much of a forged EHLO reply follows it, the session never
-/// takes plaintext for TLS: with bytes past the `220` it fails, without
-/// it reports the capabilities the server sends over TLS alone (or fails
-/// on a relay buffer too small for a reply).
+/// Whatever the length of the `220`, the read sizes, the stack of layers
+/// (none, a relay, a cipher, a relay over a cipher, a relay between two
+/// ciphers), the relay's buffer and how much of a forged EHLO reply
+/// follows the `220`, the session never takes plaintext for TLS: with
+/// bytes past the `220` it fails, without it reports the capabilities the
+/// server sends over TLS alone (or fails on a relay buffer too small for
+/// a reply).
 #[test]
 fn no_split_reads_plaintext_as_tls() {
     const INJECTED: &[u8] = b"250-injected\r\n250-AUTH PLAIN\r\n";
@@ -331,24 +333,34 @@ fn no_split_reads_plaintext_as_tls() {
         };
         let capacity = 1 + rng.below(128);
         let limit = capacity * (1 + rng.below(4));
-        let layered = rng.below(2) == 0;
+        let stack = rng.below(5);
+        let layered = stack == 1 || stack > 2;
 
         let mut starttls = b"220 ".to_vec();
         starttls.resize(ready_len - 2, b'x');
         starttls.extend_from_slice(b"\r\n");
         starttls.extend_from_slice(injected);
 
-        let (out, _) = if layered {
-            let inner = pin!(open(IO));
-            let layer = relay(inner, ReadBuffer::new(capacity, limit));
-            serve(layer, 0, chunk, SHORT_EHLO, &starttls)
-        } else {
-            serve(open(IO), 0, chunk, SHORT_EHLO, &starttls)
+        let buffer = ReadBuffer::new(capacity, limit);
+        let inner = pin!(open(IO));
+        let (out, _) = match stack {
+            0 => serve(inner, 0, chunk, SHORT_EHLO, &starttls),
+            1 => serve(relay(inner, buffer), 0, chunk, SHORT_EHLO, &starttls),
+            2 => serve(xor(inner, 9), 9, chunk, SHORT_EHLO, &starttls),
+            3 => {
+                let cipher = pin!(xor(inner, 9));
+                serve(relay(cipher, buffer), 9, chunk, SHORT_EHLO, &starttls)
+            }
+            _ => {
+                let cipher = pin!(xor(inner, 3));
+                let relayed = pin!(relay(cipher, buffer));
+                serve(xor(relayed, 10), 9, chunk, SHORT_EHLO, &starttls)
+            }
         };
 
         let case = format!(
             "ready_len {ready_len}, chunk {chunk}, capacity {capacity}, limit {limit}, \
-             layered {layered}, injected {:?}",
+             stack {stack}, injected {:?}",
             String::from_utf8_lossy(injected),
         );
 
