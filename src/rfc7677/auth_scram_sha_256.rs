@@ -93,7 +93,7 @@ use crate::{
         exchange::{auth_cancel, auth_continue, auth_done, sasl_answer, sasl_resume},
     },
     rfc5321::{SmtpEhloDomain, SmtpReplyCode, ehlo::SmtpEhloError},
-    send::{SmtpCommandSendError, smtp_command_send},
+    send::{SmtpCommandSendError, smtp_command_send_owned},
 };
 use pimalaya_coroutine::{io::Io, net::Handle};
 
@@ -180,7 +180,7 @@ pub async fn smtp_auth_scram_sha256<V: SmtpIo>(
     .into();
 
     debug!("send client-first");
-    let mut response = smtp_command_send(io, handle, &[&command]).await?;
+    let mut response = smtp_command_send_owned(io, handle, command).await?;
 
     if response.code != SmtpReplyCode::AUTH_CONTINUE {
         if response.code == SmtpReplyCode::AUTH_SUCCESSFUL {

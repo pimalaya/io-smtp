@@ -114,7 +114,7 @@ pub async fn smtp_ehlo<V: SmtpIo>(
     }
     .into();
 
-    io.write(handle, &[&command]).await?;
+    io.write_owned(handle, command).await?;
     debug!("ehlo sent, awaiting response");
 
     let response = match response_read(io, handle).await {

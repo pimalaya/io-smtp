@@ -43,6 +43,7 @@
 //! ```
 
 use alloc::{string::String, vec::Vec};
+use core::mem;
 
 use log::debug;
 use thiserror::Error;
@@ -51,7 +52,7 @@ use crate::{
     coroutine::SmtpIo,
     rfc5321::SmtpReplyCode,
     scan::position,
-    send::{SmtpCommandSendError, smtp_command_send},
+    send::{SmtpCommandSendError, smtp_command_send, smtp_command_send_owned},
 };
 use pimalaya_coroutine::{
     io::{Io, WRITE_CHUNK},
@@ -108,8 +109,10 @@ pub enum SmtpDataError {
 /// Sends `DATA`, then `message` (the complete email, headers plus body)
 /// and its terminator.
 ///
-/// The message is written as slices of itself and of constants, batched
-/// on the coroutine's stack, never copied: see [`SmtpDataPieces`].
+/// The pieces of the body ([`SmtpDataPieces`]) are copied once, into
+/// write requests of [`WRITE_CHUNK`] bytes handed to the host one at a
+/// time: the heap holds one chunk of the message, whatever its size or
+/// its line endings.
 pub async fn smtp_data<V: SmtpIo>(
     io: Io<V>,
     handle: Handle,
@@ -125,23 +128,28 @@ pub async fn smtp_data<V: SmtpIo>(
 
     debug!("data accepted, sending body");
 
-    let mut pieces = Vec::new();
-    let mut size = 0;
+    let mut chunk = Vec::with_capacity(message.len().saturating_add(5).min(WRITE_CHUNK));
 
-    for piece in SmtpDataPieces::new(message) {
-        pieces.push(piece);
-        size += piece.len();
+    for mut piece in SmtpDataPieces::new(message) {
+        while !piece.is_empty() {
+            if chunk.capacity() == 0 {
+                chunk.reserve_exact(WRITE_CHUNK);
+            }
 
-        if size >= WRITE_CHUNK {
-            io.write(handle, &pieces)
-                .await
-                .map_err(SmtpCommandSendError::from)?;
-            pieces.clear();
-            size = 0;
+            let room = WRITE_CHUNK - chunk.len();
+            let (now, rest) = piece.split_at(room.min(piece.len()));
+            chunk.extend_from_slice(now);
+            piece = rest;
+
+            if chunk.len() == WRITE_CHUNK {
+                io.write_owned(handle, mem::take(&mut chunk))
+                    .await
+                    .map_err(SmtpCommandSendError::from)?;
+            }
         }
     }
 
-    let response = smtp_command_send(io, handle, &pieces).await?;
+    let response = smtp_command_send_owned(io, handle, chunk).await?;
 
     if response.code == SmtpReplyCode::OK {
         debug!("body accepted");
@@ -274,19 +282,23 @@ fn rewrite_find(message: &[u8], mut at: usize) -> Option<(usize, usize, bool)> {
 
 #[cfg(test)]
 mod tests {
+    use core::pin::pin;
+
     use alloc::vec::Vec;
 
     use crate::{
         coroutine::{
-            Smtp,
+            Smtp, SmtpReply, SmtpYield,
             script::{HANDLE, Step::*, script},
         },
         rfc5321::data::*,
         send::SmtpCommandSendError,
     };
     use pimalaya_coroutine::{
+        buffer::ReadBuffer,
         io::{Io, WRITE_CHUNK},
         net::NetError,
+        pump::Pump,
     };
 
     #[test]
@@ -456,6 +468,43 @@ mod tests {
             err,
             SmtpDataError::Send(SmtpCommandSendError::Eof)
         ));
+    }
+
+    /// A body over two chunks reaches the host in full chunks, each handed
+    /// over whole and the next one started afresh, then the rest with the
+    /// terminator, its reply read last.
+    #[test]
+    fn a_long_body_is_written_in_full_chunks() {
+        let message = alloc::vec![b'x'; 2 * WRITE_CHUNK + 10];
+        let body = prepare_body(&message);
+        let coroutine = pin!(smtp_data(Io::<Smtp>::new(), HANDLE, &message));
+        let mut pump = Pump::<Smtp, _, _>::new(coroutine, ReadBuffer::new(64, 1024));
+        let mut reads = [&b"354 send body\r\n"[..], b"250 queued\r\n"].into_iter();
+        let mut writes = Vec::new();
+
+        while let Some((ask, mut answer)) = pump.resume() {
+            match ask {
+                SmtpYield::Write((_, bytes)) => {
+                    writes.push(bytes);
+                    answer.reply(SmtpReply::Write(Ok(())));
+                }
+                SmtpYield::Read((handle, _)) => {
+                    let bytes = reads.next().expect("unexpected read");
+                    let spare = answer.spare(handle).expect("read buffer full");
+                    spare[..bytes.len()].copy_from_slice(bytes);
+                    answer.filled(handle, bytes.len());
+                }
+                _ => panic!("DATA only reads and writes"),
+            }
+        }
+
+        pump.output().unwrap();
+        assert!(reads.next().is_none(), "reads never asked");
+
+        let lens: Vec<usize> = writes.iter().map(Vec::len).collect();
+        let rest = body.len() - 2 * WRITE_CHUNK;
+        assert_eq!(lens, [6, WRITE_CHUNK, WRITE_CHUNK, rest]);
+        assert_eq!(writes[1..].concat(), body);
     }
 
     /// A message larger than a chunk fails at its first chunk: the rest is

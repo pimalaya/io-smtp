@@ -52,7 +52,7 @@ use thiserror::Error;
 use crate::{
     coroutine::SmtpIo,
     rfc5321::{SmtpParameter, SmtpReplyCode, SmtpReversePath},
-    send::{SmtpCommandSendError, smtp_command_send},
+    send::{SmtpCommandSendError, smtp_command_send_owned},
 };
 use pimalaya_coroutine::{io::Io, net::Handle};
 
@@ -107,7 +107,7 @@ pub async fn smtp_mail<V: SmtpIo>(
     }
     .into();
 
-    let response = smtp_command_send(io, handle, &[&command]).await?;
+    let response = smtp_command_send_owned(io, handle, command).await?;
 
     if response.code == SmtpReplyCode::OK {
         debug!("mail from accepted");

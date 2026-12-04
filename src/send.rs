@@ -2,7 +2,7 @@
 //! to: writes a command, reads the reply in the host's buffer up to its
 //! last line, and feeds it through [`SmtpResponse::parse`].
 
-use alloc::string::String;
+use alloc::{string::String, vec::Vec};
 
 use bounded_static::IntoBoundedStatic;
 use log::{debug, trace};
@@ -61,6 +61,25 @@ pub async fn smtp_command_send<V: SmtpIo>(
     command: &[&[u8]],
 ) -> Result<SmtpResponse<'static>, SmtpCommandSendError> {
     io.write(handle, command).await?;
+    reply_read(io, handle).await
+}
+
+/// Writes one SMTP command built in a buffer of its own, handed to the
+/// host without a copy, and parses its reply.
+pub(crate) async fn smtp_command_send_owned<V: SmtpIo>(
+    io: Io<V>,
+    handle: Handle,
+    command: Vec<u8>,
+) -> Result<SmtpResponse<'static>, SmtpCommandSendError> {
+    io.write_owned(handle, command).await?;
+    reply_read(io, handle).await
+}
+
+/// Reads and parses the reply of the command just sent.
+async fn reply_read<V: SmtpIo>(
+    io: Io<V>,
+    handle: Handle,
+) -> Result<SmtpResponse<'static>, SmtpCommandSendError> {
     debug!("command sent, awaiting response");
 
     let response = response_read(io, handle).await?;
