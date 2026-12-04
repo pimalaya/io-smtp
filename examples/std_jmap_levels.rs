@@ -24,7 +24,7 @@ use std::{
 };
 
 use io_free::{buffer::*, io::*, net::*, pump::*, vocab, vocab::*};
-use io_smtp::client::NetHost;
+use pimalaya_stream::{net::NetHost, proxy::Proxy, tls::Tls};
 use serde_json::{Value, json};
 use url::{Position, Url};
 
@@ -243,20 +243,56 @@ fn run_exchanges<F: Future>(coroutine: F) -> F::Output {
 }
 
 /// The host of an application moving bytes only: every network request
-/// goes to the shared [`NetHost`], counted on the way.
+/// goes to pimalaya-stream's [`NetHost`] method answering it, counted on
+/// the way.
 fn run_bytes<F: Future>(coroutine: F) -> F::Output {
     let coroutine = pin!(coroutine);
     let mut pump =
         Pump::<Bytes, _, _>::new(coroutine, ReadBuffers::new(16 * 1024, 16 * 1024 * 1024));
-    let mut net = NetHost::default();
+    let mut net = NetHost::new(Tls::default(), Proxy::System);
     let mut counts = [0; 5];
 
-    while let Some((ask, answer)) = pump.resume() {
+    while let Some((ask, mut answer)) = pump.resume() {
         match ask {
-            BytesYield::Net(ask) => {
-                let (kind, ask) = net_kind(ask);
-                counts[kind] += 1;
-                net.answer(ask, answer);
+            BytesYield::Net(NetYield::Connect(endpoint)) => {
+                counts[0] += 1;
+
+                match net.connect(endpoint) {
+                    Ok(handle) => answer.reply(<Bytes as Yields<NetConnect>>::reply(Ok(handle))),
+                    Err(err) => answer.fail::<NetConnect>(err),
+                }
+            }
+            BytesYield::Net(NetYield::Read((handle, timeout))) => {
+                counts[1] += 1;
+
+                let read = match answer.spare(handle) {
+                    Ok(spare) => net.read(handle, spare, timeout),
+                    Err(err) => Err(err.into()),
+                };
+
+                match read {
+                    Ok(n) => answer.filled(handle, n),
+                    Err(err) => answer.fail::<NetRead>(err),
+                }
+            }
+            BytesYield::Net(NetYield::Write((handle, bytes))) => {
+                counts[2] += 1;
+                let written = net.write(handle, &bytes);
+                answer.reply(<Bytes as Yields<NetWrite>>::reply(written));
+            }
+            BytesYield::Net(NetYield::TlsUpgrade((handle, host, alpn))) => {
+                counts[3] += 1;
+
+                match net.tls_upgrade(handle, &host, alpn) {
+                    Ok(()) => answer.reply(<Bytes as Yields<NetTlsUpgrade>>::reply(Ok(()))),
+                    Err(err) => answer.fail::<NetTlsUpgrade>(err),
+                }
+            }
+            BytesYield::Net(NetYield::Close(handle)) => {
+                counts[4] += 1;
+                let closed = net.close(handle);
+                answer.buffers().remove(handle);
+                answer.reply(<Bytes as Yields<NetClose>>::reply(closed));
             }
         }
     }
@@ -266,18 +302,6 @@ fn run_bytes<F: Future>(coroutine: F) -> F::Output {
         "bytes host answered {connects} connects, {reads} reads, {writes} writes, {closes} closes"
     );
     pump.output()
-}
-
-/// Tells the kind of a request, matched by value: the vocabulary's
-/// hidden uninhabited variant only drops out of a match by value.
-fn net_kind(ask: NetYield) -> (usize, NetYield) {
-    match ask {
-        ask @ NetYield::Connect(_) => (0, ask),
-        ask @ NetYield::Read(_) => (1, ask),
-        ask @ NetYield::Write(_) => (2, ask),
-        ask @ NetYield::TlsUpgrade(_) => (3, ask),
-        ask @ NetYield::Close(_) => (4, ask),
-    }
 }
 
 /// One exchange through the `curl` program.

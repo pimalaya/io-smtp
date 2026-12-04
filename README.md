@@ -29,10 +29,10 @@ This library is composed of 3 feature-gated layers:
 - **Delivery status notifications**: ask the server to report successful, failed or delayed delivery, per recipient.
 - **Server limits and diagnostics**: declared maximum message size and enhanced status codes.
 - **Light client**: a standard, blocking client wrapping a stream you opened and secured yourself.
-- **Full client** with **TLS** support:
-  - [Rustls](https://crates.io/crates/rustls) with ring crypto (requires `rustls-ring` feature, enabled by default)
-  - [Rustls](https://crates.io/crates/rustls) with aws crypto (requires `rustls-aws` feature)
-  - [Native TLS](https://crates.io/crates/native-tls) (requires `native-tls` feature)
+- **Full client** (requires `std` feature, enabled by default): TCP, unix sockets, implicit TLS and STARTTLS, answered by [pimalaya-stream](https://crates.io/crates/pimalaya-stream). The application picks the TLS provider on its own pimalaya-stream dependency:
+  - [Rustls](https://crates.io/crates/rustls) with ring crypto (`pimalaya-stream/rustls-ring`)
+  - [Rustls](https://crates.io/crates/rustls) with aws crypto (`pimalaya-stream/rustls-aws`)
+  - [Native TLS](https://crates.io/crates/native-tls) (`pimalaya-stream/native-tls`)
 
 > [!TIP]
 > I/O SMTP is written in [Rust](https://www.rust-lang.org/) and uses [cargo features](https://doc.rust-lang.org/cargo/reference/features.html) to gate backend support. The default feature set is declared in [Cargo.toml](./Cargo.toml) or on [docs.rs](https://docs.rs/crate/io-smtp/latest/features).

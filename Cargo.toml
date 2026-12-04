@@ -17,16 +17,12 @@ all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
-default = ["client", "scram", "rustls-ring"]
+default = ["client", "scram", "std"]
 client = ["io-sasl/client"]
 server = ["io-sasl/server"]
-std = ["client"]
+std = ["client", "url", "dep:pimalaya-stream", "pimalaya-stream/net", "dep:rand"]
 scram = ["io-sasl/scram"]
 url = ["dep:url"]
-rustls-ring = ["std", "url", "pimalaya-stream/rustls-ring", "dep:anyhow", "dep:rand"]
-rustls-aws  = ["std", "url", "pimalaya-stream/rustls-aws", "dep:anyhow", "dep:rand"]
-native-tls  = ["std", "url", "pimalaya-stream/native-tls", "dep:anyhow", "dep:rand"]
-vendored = ["pimalaya-stream/vendored"]
 
 [[example]]
 name = "std_coroutine"
@@ -46,7 +42,7 @@ required-features = ["std", "url"]
 [[example]]
 name = "std_jmap_levels"
 path = "examples/std_jmap_levels.rs"
-required-features = ["rustls-ring"]
+required-features = ["std"]
 
 [[example]]
 name = "std_client_light"
@@ -56,7 +52,7 @@ required-features = ["std"]
 [[example]]
 name = "std_client_full"
 path = "examples/std_client_full.rs"
-required-features = ["rustls-ring"]
+required-features = ["std"]
 
 [dev-dependencies]
 bounded-static = { version = "0.8", default-features = false, features = ["alloc"] }
@@ -65,6 +61,7 @@ hmac = "0.13"
 io-oauth = { version = "0.7", default-features = false, features = ["jwt-bearer", "rustls-ring"] }
 io-sasl = { version = "0.3", default-features = false }
 pbkdf2 = { version = "0.13", features = ["hmac"] }
+pimalaya-stream = { version = "0.4", default-features = false, features = ["net", "rustls-ring"] }
 rustls = { version = "0.23", features = ["ring"] }
 rustls-platform-verifier = "0.7"
 serde = { version = "1", features = ["derive"] }
@@ -75,7 +72,6 @@ tokio-rustls = "0.26"
 url = "2"
 
 [dependencies]
-anyhow = { version = "1", optional = true }
 base64-codec = { version = "0.1", default-features = false, features = ["alloc"] }
 bounded-static = { version = "0.8", default-features = false, features = ["alloc"] }
 bounded-static-derive = { version = "0.8", default-features = false }
@@ -89,4 +85,5 @@ secrecy = { version = "0.10", default-features = false }
 url = { version = "2", default-features = false, optional = true }
 
 [patch.crates-io]
-io-free = { path = "../io-free" }
+io-free.git = "https://github.com/pimalaya/io-free"
+pimalaya-stream.git = "https://github.com/pimalaya/stream"

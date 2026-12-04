@@ -3,15 +3,11 @@
 //! Each test pumps the raw coroutines against a live SMTP server using
 //! blocking std I/O, or goes through [`SmtpClientStd`].
 //!
-//! The helpers open sockets through pimalaya-stream, which only exists
-//! once a TLS provider feature is on.
+//! The helpers open sockets through pimalaya-stream, which the std
+//! feature pulls; its TLS provider comes from the dev-dependency.
 
 #![allow(dead_code)]
-#![cfg(any(
-    feature = "rustls-aws",
-    feature = "rustls-ring",
-    feature = "native-tls"
-))]
+#![cfg(feature = "std")]
 
 use std::{
     io::{Read, Write},

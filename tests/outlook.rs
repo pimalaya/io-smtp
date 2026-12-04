@@ -27,13 +27,7 @@
 //! does not depend on. Sweep `io-smtp integration test` from time to
 //! time, by hand or with an Outlook rule.
 
-// NOTE: the shared helpers open sockets through pimalaya-stream, which
-// only exists once a TLS provider feature is on.
-#![cfg(any(
-    feature = "rustls-aws",
-    feature = "rustls-ring",
-    feature = "native-tls"
-))]
+#![cfg(feature = "std")]
 
 mod common;
 

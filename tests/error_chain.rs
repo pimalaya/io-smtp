@@ -239,11 +239,6 @@ fn a_refused_mechanism_names_each_cause_once() {
 }
 
 /// The session opening fails to connect, through the client's own host.
-#[cfg(any(
-    feature = "rustls-aws",
-    feature = "rustls-ring",
-    feature = "native-tls"
-))]
 #[test]
 fn a_refused_connection_names_each_cause_once() {
     use io_smtp::client::SmtpClientStdConnectOptions;

@@ -3,8 +3,9 @@
 //! [`message_send`] matches the configured backend itself; each backend
 //! is a feature, gated on its variant and its match arm. The vocabulary
 //! gates its entries the same way, so a build without `smtp` declares no
-//! network request and pulls no stream: the shared [`NetHost`] answering
-//! them is compiled only with it. Every combination of features builds,
+//! network request and pulls no stream: pimalaya-stream's [`NetHost`]
+//! answering them, and the TLS provider the application picks on it, are
+//! compiled only with it. Every combination of features builds,
 //! none included.
 //!
 //! Run with any backend configured:
@@ -22,13 +23,16 @@ use io_sasl::rfc4616::plain::SaslPlainCreds;
 use io_smtp::rfc5321::{SmtpForwardPath, SmtpMailbox, SmtpReversePath};
 #[cfg(feature = "smtp")]
 use io_smtp::{
-    client::NetHost,
     coroutine::SmtpSessionIo,
     message::{SmtpMessageSendOptions, smtp_message_send},
     rfc5321::{SmtpEhloDomain, quit::smtp_quit},
     session::{SmtpSessionOpenOptions, SmtpSessionTransport, smtp_session_open},
 };
 use io_free::{buffer::*, capability, io::*, process::*, pump::*, vocab, vocab::*};
+#[cfg(feature = "smtp")]
+use io_free::net::{NetClose, NetConnect, NetRead, NetTlsUpgrade, NetWrite, NetYield};
+#[cfg(feature = "smtp")]
+use pimalaya_stream::{net::NetHost, proxy::Proxy, tls::Tls};
 #[cfg(feature = "smtp")]
 use secrecy::SecretString;
 #[cfg(feature = "smtp")]
@@ -143,18 +147,53 @@ fn run<F: Future>(coroutine: F) -> F::Output {
     let coroutine = pin!(coroutine);
     let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffers::new(16 * 1024, 128 * 1024));
     #[cfg(feature = "smtp")]
-    let mut net = NetHost::default();
+    let mut net = NetHost::new(Tls::default(), Proxy::System);
 
     while let Some((ask, answer)) = pump.resume() {
         match ask {
             #[cfg(feature = "smtp")]
-            AppYield::Net(ask) => net.answer(ask, answer),
+            AppYield::Net(ask) => answer_net(&mut net, ask, answer),
             #[cfg(any(feature = "smtp", feature = "sendmail"))]
             AppYield::Exec(command) => answer.reply(AppReply::Exec(exec(command))),
         }
     }
 
     pump.output()
+}
+
+/// Answers one network request with the [`NetHost`] method matching it.
+#[cfg(feature = "smtp")]
+fn answer_net<B: HostBuffers>(net: &mut NetHost, ask: NetYield, mut answer: Answer<'_, App, B>) {
+    match ask {
+        NetYield::Connect(endpoint) => match net.connect(endpoint) {
+            Ok(handle) => answer.reply(<App as Yields<NetConnect>>::reply(Ok(handle))),
+            Err(err) => answer.fail::<NetConnect>(err),
+        },
+        NetYield::TlsUpgrade((handle, host, alpn)) => match net.tls_upgrade(handle, &host, alpn) {
+            Ok(()) => answer.reply(<App as Yields<NetTlsUpgrade>>::reply(Ok(()))),
+            Err(err) => answer.fail::<NetTlsUpgrade>(err),
+        },
+        NetYield::Read((handle, timeout)) => {
+            let read = match answer.spare(handle) {
+                Ok(spare) => net.read(handle, spare, timeout),
+                Err(err) => Err(err.into()),
+            };
+
+            match read {
+                Ok(n) => answer.filled(handle, n),
+                Err(err) => answer.fail::<NetRead>(err),
+            }
+        }
+        NetYield::Write((handle, bytes)) => {
+            let written = net.write(handle, &bytes);
+            answer.reply(<App as Yields<NetWrite>>::reply(written));
+        }
+        NetYield::Close(handle) => {
+            let closed = net.close(handle);
+            answer.buffers().remove(handle);
+            answer.reply(<App as Yields<NetClose>>::reply(closed));
+        }
+    }
 }
 
 /// Runs a program, its standard input written whole.

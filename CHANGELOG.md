@@ -12,7 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added `SmtpSessionOpenOptions::alpn`, the ALPN protocols the session asks on its TLS connect and its STARTTLS upgrade, empty by default (`default_alpn()` is `["smtp"]`).
 - Added `SmtpSessionOpenError::StartTlsOverUnix`: STARTTLS on a unix socket fails before connecting, having no host name to verify.
 - Added `SmtpClientError::AlpnConflict`: `SmtpClientStd::connect` fails before connecting when `tls.rustls.alpn` and `session.alpn` are both set and differ.
-- Added `SmtpClientStd::stream_mut`, lending the wrapped stream as `&mut dyn SmtpStream` (for the `as_any_mut` downcast).
+- Added `SmtpClient::handle` and `SmtpClientAsync::handle`, the handle the commands run on, `HANDLE` by default.
 
 - **BREAKING**: Added the `SmtpDataError::Unconfirmed` variant.
 
@@ -28,15 +28,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **BREAKING**: The STARTTLS upgrade names the transport host as the certificate's, and the hosts offer the ALPN protocols the session asks.
 
-  `NetHost` no longer reads the ALPN list of its `Tls`, being shared by the sessions of several protocols: each session asks its own through `SmtpSessionOpenOptions::alpn`. `SmtpClientStd::connect` offers `session.alpn`, or `tls.rustls.alpn` when the session's list is empty, so a list configured on the TLS options keeps being offered; a caller setting `tls.rustls.alpn` (such as himalaya, through `into_tls(config.alpn)`) should move it to `SmtpSessionOpenOptions::alpn`. Both hosts refuse an upgrade naming another host than the one the stream connected to.
+  pimalaya-stream's `NetHost`, which the std client runs on, never reads the ALPN list of its `Tls`, being shared by the sessions of several protocols: each session asks its own through `SmtpSessionOpenOptions::alpn`. `SmtpClientStd::connect` offers `session.alpn`, or `tls.rustls.alpn` when the session's list is empty, so a list configured on the TLS options keeps being offered; a caller setting `tls.rustls.alpn` (such as himalaya, through `into_tls(config.alpn)`) should move it to `SmtpSessionOpenOptions::alpn`. The host refuses an upgrade naming another host than the one the stream connected to.
 
 - **BREAKING**: Changed `smtp_start_tls`, `SmtpClient::starttls` and `SmtpClientAsync::starttls` to refuse bytes past the 220 reply themselves.
 
   They return `()` and fail with the new `SmtpStartTlsError::Injection` when the server sent anything past its 220 reply, so no caller can upgrade past a STARTTLS injection by ignoring what came back. A rejection code is still reported first, as `Rejected`. `smtp_session_open` still fails with `SmtpSessionOpenError::StartTlsInjection`.
 
-- **BREAKING**: Made the `SmtpClientStd::stream` field private.
+- **BREAKING**: Changed `SmtpClientStd` to run on pimalaya-stream's `NetHost` (its `net` feature): the client holds the host, the handle of the stream its commands run on and its read buffer, and answers each request of the `Smtp` vocabulary with the matching host method (connect, TLS upgrade, read with the asked timeout, write). The public `stream` field of 0.10.0 is gone.
 
-  The client buffers the bytes it reads from the stream, so the two are swapped together: replace the stream with `set_stream`, which drops the bytes read from the old one, and reach it with `stream_mut`. `client.stream.as_any_mut()` becomes `client.stream_mut().as_any_mut()`.
+  `SmtpClientStd::new` keeps its signature and has the host adopt the stream, which stays plain: an upgrade of it is refused, and the read timeouts the coroutines ask are not enforced on it. `SmtpClientStd::connect` keeps its signature and options, builds the host from `tls` and `proxy`, and runs `smtp_session_open` through the client's own pump; the TLS handshake now runs inside the connect (implicit TLS) or the upgrade (STARTTLS), so a failed handshake fails the session with `SmtpSessionOpenError::Net` instead of failing the first exchange over TLS. The client's buffer outlives every command, so plaintext a server injected past its STARTTLS reply blocks any upgrade after it (io-free's `TlsUpgradeUnread`).
+
+- **BREAKING**: Changed the `SmtpClient` and `SmtpClientAsync` commands to run on the handle their `handle` method returns instead of the `HANDLE` constant. The default stays `HANDLE`, so an implementation that does not track its session's handle (the Android bridge) is unchanged; `SmtpClientStd` returns the handle its session opened.
+
+- **BREAKING**: The application picks the TLS provider: io-smtp declares no TLS feature, and a provider enabled on the application's own pimalaya-stream dependency (`rustls-ring`, `rustls-aws`, `native-tls`, `vendored`) reaches the client through feature unification. The `std` feature now pulls `url`, pimalaya-stream with `net` and `rand`, and joins the defaults (`client`, `scram`, `std`). A build depending on `io-smtp/rustls-ring` depends on `io-smtp/std` and `pimalaya-stream/rustls-ring` instead. Without a provider, a TLS connect or upgrade fails.
 
 - Changed the server DATA reader to append runs of lines at once, only a line ending followed by a dot or by the end of the read stopping a run: about 39% fewer instructions for a 10 MiB message read in 16 KiB pieces.
 
@@ -49,6 +53,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Removed
 
 - **BREAKING**: Removed `rfc3207::starttls::SmtpStartTlsCommand`, `rfc5321::data::SmtpDataCommand`, `rfc5321::data::SmtpDataBody`, `rfc5321::quit::SmtpQuitCommand` and `rfc5321::rset::SmtpRsetCommand`: since the coroutines moved to the flat core they write their command bytes as literals, and these types no longer said what goes on the wire.
+- **BREAKING**: Removed the `rustls-ring`, `rustls-aws`, `native-tls` and `vendored` cargo features, and the `anyhow` dependency: the application enables the provider on pimalaya-stream.
+- **BREAKING**: Removed `SmtpClientStd::stream_mut`, `SmtpClientStd::set_stream` and the `SmtpStream` trait with its `as_any_mut` downcast: the client holds no stream of its own, its host does.
+- **BREAKING**: Removed `client::NetHost`, replaced by `pimalaya_stream::net::NetHost`, which an application binds to its vocabulary one method per request.
 
 ### Fixed
 

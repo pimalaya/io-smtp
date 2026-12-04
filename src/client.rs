@@ -4,37 +4,46 @@
 //! [`SmtpClientAsync`] carry the command surface: implement one `run`
 //! method that pumps a coroutine against your transport, and inherit
 //! every command. [`SmtpClientStd`] is the opinionated blocking
-//! implementation, holding a single stream (any blocking `Read + Write`
-//! impl).
+//! implementation, answering every request with pimalaya-stream's
+//! [`NetHost`] on the stream its session opened.
 //!
 //! SMTP has no long-lived session context like IMAP: capabilities are
 //! returned by [`greeting`] / [`ehlo`] and consumed by the caller, and
 //! each coroutine is otherwise stateless.
 //!
-//! The bare [`new`] constructor takes a pre-connected stream; callers
-//! handle TCP and TLS themselves. With one of the TLS feature flags
-//! enabled (`rustls-ring`, `rustls-aws`, `native-tls`), [`connect`] is
-//! also available and produces a ready-to-use authenticated client
-//! end-to-end. It owns no protocol logic of its own: the ordering, the
-//! scheme table and the SASL dispatch all live in [`smtp_session_open`],
-//! and [`connect`] only answers its transport, read and write requests
-//! with a [`Stream`].
+//! The bare [`new`] constructor takes a pre-connected stream, which the
+//! host adopts; callers handle TCP and TLS themselves. [`connect`]
+//! produces a ready-to-use authenticated client end-to-end. It owns no
+//! protocol logic of its own: the ordering, the scheme table and the SASL
+//! dispatch all live in [`smtp_session_open`], and the client only answers
+//! its transport, read and write requests with the host.
+//!
+//! The crate picks no TLS provider: the application enables one on
+//! pimalaya-stream (`rustls-ring`, `rustls-aws` or `native-tls`), and
+//! feature unification hands it to the host. Without one, a TLS connect
+//! or upgrade fails.
 //!
 //! [`smtp_session_open`]: crate::session::smtp_session_open
-//! [`Stream`]: pimalaya_stream::stream::Stream
+//! [`NetHost`]: pimalaya_stream::net::NetHost
 //! [`new`]: SmtpClientStd::new
 //! [`connect`]: SmtpClientStd::connect
 //! [`greeting`]: SmtpClient::greeting
 //! [`ehlo`]: SmtpClient::ehlo
 
-use core::{any::Any, error::Error, fmt, future::Future, pin::pin};
+use core::{
+    error::Error,
+    fmt,
+    future::Future,
+    pin::{Pin, pin},
+};
 
 use alloc::{borrow::Cow, boxed::Box, string::String, vec::Vec};
 
-use std::io::{self, Read, Write};
+use std::io::{Read, Write};
 
 #[cfg(feature = "scram")]
 use io_sasl::rfc5802::{SaslScramCreds, SaslScramOptions};
+use pimalaya_stream::net::NetHost;
 use secrecy::SecretString;
 
 #[cfg(feature = "scram")]
@@ -53,37 +62,12 @@ use crate::{
     send::SMTP_MAX_REPLY_LEN,
     session::*,
 };
-use io_free::{buffer::*, io::*, net::*, pump::*, vocab::Yields};
+use io_free::{buffer::*, io::*, net::*, pump::*};
 
-#[cfg(any(
-    feature = "rustls-aws",
-    feature = "rustls-ring",
-    feature = "native-tls"
-))]
 mod connect;
 
-#[cfg(any(
-    feature = "rustls-aws",
-    feature = "rustls-ring",
-    feature = "native-tls"
-))]
 #[doc(inline)]
 pub use connect::SmtpClientStdConnectOptions;
-
-#[cfg(any(
-    feature = "rustls-aws",
-    feature = "rustls-ring",
-    feature = "native-tls"
-))]
-mod net;
-
-#[cfg(any(
-    feature = "rustls-aws",
-    feature = "rustls-ring",
-    feature = "native-tls"
-))]
-#[doc(inline)]
-pub use net::NetHost;
 
 /// Errors returned by the client surfaces.
 #[derive(Debug)]
@@ -141,8 +125,7 @@ pub enum SmtpClientError {
     ///
     /// [`SmtpClientStd`] answers its I/O failures to the coroutine, so they
     /// come back in its error; this variant is for failures outside any
-    /// coroutine, such as a JNI upcall, a runtime-specific socket error or
-    /// a session completing without a stream.
+    /// coroutine, such as a JNI upcall or a runtime-specific socket error.
     Transport(Box<dyn Error + Send + Sync>),
 }
 
@@ -329,8 +312,14 @@ impl From<SmtpMessageSendError> for SmtpClientError {
 /// whether they hand back a value or a future. Writing them twice is how
 /// two implementations of one thing drift apart, so the list is written
 /// once and expanded twice.
+///
+/// The invocation opens with `|handle|`, the name its command expressions
+/// give the stream they run on: each generated body binds it to
+/// `self.handle()` first, hygiene keeping the expressions from naming
+/// `self` themselves.
 macro_rules! smtp_client_commands {
     (
+        |$h:ident|
         $(
             $(#[$meta:meta])*
             fn $name:ident($($arg:ident: $ty:ty),* $(,)?) -> $out:ty {
@@ -341,15 +330,16 @@ macro_rules! smtp_client_commands {
         /// Blocking SMTP command surface: implement [`run`] and inherit
         /// every command.
         ///
-        /// [`SmtpClientStd`] implements it over a `Read + Write` stream;
-        /// a caller whose transport is its own (a JNI upcall bridge, a
-        /// pre-authenticated proxy socket, an in-memory test double)
-        /// implements the same one method and gets the rest.
+        /// [`SmtpClientStd`] implements it over pimalaya-stream's
+        /// `NetHost`; a caller whose transport is its own (a JNI upcall
+        /// bridge, a pre-authenticated proxy socket, an in-memory test
+        /// double) implements the same one method and gets the rest.
         ///
         /// The commands are coroutines over the [`Smtp`] vocabulary on
-        /// the client's one stream, [`HANDLE`].
+        /// the stream [`handle`] names, [`HANDLE`] by default.
         ///
         /// [`run`]: Self::run
+        /// [`handle`]: Self::handle
         pub trait SmtpClient {
             /// Runs a coroutine to completion, answering its reads and
             /// writes against the transport.
@@ -358,9 +348,16 @@ macro_rules! smtp_client_commands {
                 F: Future<Output = Result<T, E>>,
                 SmtpClientError: From<E>;
 
+            /// The handle the commands run on: [`HANDLE`] unless the
+            /// implementation tracks the one its session opened.
+            fn handle(&self) -> Handle {
+                HANDLE
+            }
+
             $(
                 $(#[$meta])*
                 fn $name(&mut self, $($arg: $ty),*) -> Result<$out, SmtpClientError> {
+                    let $h = self.handle();
                     self.run($coroutine)
                 }
             )*
@@ -387,12 +384,19 @@ macro_rules! smtp_client_commands {
                 E: Send,
                 SmtpClientError: From<E>;
 
+            /// The handle the commands run on: [`HANDLE`] unless the
+            /// implementation tracks the one its session opened.
+            fn handle(&self) -> Handle {
+                HANDLE
+            }
+
             $(
                 $(#[$meta])*
                 fn $name(
                     &mut self,
                     $($arg: $ty),*
                 ) -> impl Future<Output = Result<$out, SmtpClientError>> + Send {
+                    let $h = self.handle();
                     async move { self.run($coroutine).await }
                 }
             )*
@@ -403,20 +407,23 @@ macro_rules! smtp_client_commands {
 /// The vocabulary token every client command runs with.
 pub const IO: Io<Smtp> = Io::new();
 
-/// The handle of a client's one stream.
+/// The handle a client runs its commands on by default, the first one a
+/// host gives.
 pub const HANDLE: Handle = Handle(0);
 
 smtp_client_commands! {
+    |handle|
+
     /// Reads the initial server greeting. Call it once on a freshly
     /// opened connection.
     fn greeting() -> SmtpGreeting<'static> {
-        smtp_greeting_get(IO, HANDLE)
+        smtp_greeting_get(IO, handle)
     }
 
     /// `EHLO <domain>` (RFC 5321 §4.1.1.1), returning the raw
     /// capability lines the server reports.
     fn ehlo(domain: SmtpEhloDomain<'_>) -> Vec<Cow<'static, str>> {
-        smtp_ehlo(IO, HANDLE, &domain)
+        smtp_ehlo(IO, handle, &domain)
     }
 
     /// `HELO <domain>` (RFC 5321 §4.1.1.1).
@@ -425,24 +432,24 @@ smtp_client_commands! {
     /// only when the server rejects EHLO with 500/502, which
     /// [`SmtpEhloError::Rejected`] reports.
     fn helo(domain: SmtpDomain<'_>) -> () {
-        smtp_helo(IO, HANDLE, &domain)
+        smtp_helo(IO, handle, &domain)
     }
 
     /// `STARTTLS` (RFC 3207).
     ///
-    /// On success the caller upgrades the underlying socket to TLS,
-    /// hands the upgraded stream to the client (for [`SmtpClientStd`],
-    /// [`set_stream`](SmtpClientStd::set_stream)) and re-issues
-    /// [`ehlo`](Self::ehlo). Bytes the server sent past its 220 reply
+    /// On success the caller upgrades the stream to TLS under the same
+    /// handle and re-issues [`ehlo`](Self::ehlo); [`SmtpClientStd`] does
+    /// both inside [`connect`](SmtpClientStd::connect), through
+    /// [`smtp_session_open`]. Bytes the server sent past its 220 reply
     /// fail it with [`SmtpStartTlsError::Injection`]: the upgrade must not
     /// happen.
     fn starttls() -> () {
-        smtp_start_tls(IO, HANDLE)
+        smtp_start_tls(IO, handle)
     }
 
     /// `QUIT` (RFC 5321 §4.1.1.10).
     fn quit() -> () {
-        smtp_quit(IO, HANDLE)
+        smtp_quit(IO, handle)
     }
 
     /// SASL `AUTH ANONYMOUS` (RFC 4505).
@@ -450,7 +457,7 @@ smtp_client_commands! {
     /// The optional trace token is sent in cleartext for server-side
     /// logging; do not put credentials in it.
     fn auth_anonymous(trace: Option<&str>, domain: SmtpEhloDomain<'_>) -> () {
-        smtp_auth_anonymous(IO, HANDLE, trace, &domain, &SmtpAuthAnonymousOptions::default())
+        smtp_auth_anonymous(IO, handle, trace, &domain, &SmtpAuthAnonymousOptions::default())
     }
 
     /// SASL `AUTH LOGIN` (legacy mechanism).
@@ -463,7 +470,7 @@ smtp_client_commands! {
         password: &SecretString,
         domain: SmtpEhloDomain<'_>,
     ) -> () {
-        smtp_auth_login(IO, HANDLE, login, password, &domain, &SmtpAuthLoginOptions::default())
+        smtp_auth_login(IO, handle, login, password, &domain, &SmtpAuthLoginOptions::default())
     }
 
     /// SASL `AUTH PLAIN` (RFC 4616).
@@ -475,7 +482,7 @@ smtp_client_commands! {
     ) -> () {
         smtp_auth_plain(
             IO,
-            HANDLE,
+            handle,
             authzid,
             authcid,
             password,
@@ -498,7 +505,7 @@ smtp_client_commands! {
     ) -> () {
         smtp_auth_oauthbearer(
             IO,
-            HANDLE,
+            handle,
             username,
             host,
             port,
@@ -518,7 +525,7 @@ smtp_client_commands! {
         token: &SecretString,
         domain: SmtpEhloDomain<'_>,
     ) -> () {
-        smtp_auth_xoauth2(IO, HANDLE, username, token, &domain, &SmtpAuthXoauth2Options::default())
+        smtp_auth_xoauth2(IO, handle, username, token, &domain, &SmtpAuthXoauth2Options::default())
     }
 
     /// SASL `AUTH SCRAM-SHA-256` (RFC 7677).
@@ -536,7 +543,7 @@ smtp_client_commands! {
     ) -> () {
         smtp_auth_scram_sha256(
             IO,
-            HANDLE,
+            handle,
             creds,
             &domain,
             &SmtpAuthScramSha256Options {
@@ -554,7 +561,7 @@ smtp_client_commands! {
         reverse_path: SmtpReversePath<'_>,
         parameters: Vec<SmtpParameter<'_>>,
     ) -> () {
-        smtp_mail(IO, HANDLE, &reverse_path, &parameters)
+        smtp_mail(IO, handle, &reverse_path, &parameters)
     }
 
     /// `RCPT TO:<forward-path>` (RFC 5321 §4.1.1.3).
@@ -565,25 +572,25 @@ smtp_client_commands! {
         forward_path: SmtpForwardPath<'_>,
         parameters: Vec<SmtpParameter<'_>>,
     ) -> () {
-        smtp_rcpt(IO, HANDLE, &forward_path, &parameters)
+        smtp_rcpt(IO, handle, &forward_path, &parameters)
     }
 
     /// `DATA` followed by the body terminator (RFC 5321 §4.1.1.4). The
     /// coroutine dot-stuffs the message as it writes it, in requests of at
     /// most `WRITE_CHUNK` bytes.
     fn data(message: &[u8]) -> () {
-        smtp_data(IO, HANDLE, message)
+        smtp_data(IO, handle, message)
     }
 
     /// `RSET` (RFC 5321 §4.1.1.5), aborting the current mail
     /// transaction.
     fn rset() -> () {
-        smtp_rset(IO, HANDLE)
+        smtp_rset(IO, handle)
     }
 
     /// `NOOP` (RFC 5321 §4.1.1.9).
     fn noop() -> () {
-        smtp_noop(IO, HANDLE)
+        smtp_noop(IO, handle)
     }
 
     /// Sends an arbitrary command line (without the trailing CRLF) and
@@ -594,7 +601,7 @@ smtp_client_commands! {
     /// methods. The line is sent unchecked: a CR or LF in it starts
     /// another command.
     fn raw(command: Cow<'_, str>) -> String {
-        smtp_raw(IO, HANDLE, &command)
+        smtp_raw(IO, handle, &command)
     }
 
     /// A complete `MAIL FROM` / `RCPT TO` (one per recipient) / `DATA`
@@ -610,7 +617,7 @@ smtp_client_commands! {
         message: &[u8],
         options: SmtpMessageSendOptions,
     ) -> Vec<SmtpMessageSendRefusal> {
-        smtp_message_send(IO, HANDLE, &reverse_path, &forward_paths, message, &options)
+        smtp_message_send(IO, handle, &reverse_path, &forward_paths, message, &options)
     }
 }
 
@@ -626,16 +633,17 @@ const READ_BUFFER_LIMIT: usize = 2 * SMTP_MAX_REPLY_LEN;
 // already reach for them through this path.
 pub use crate::session::{default_alpn, default_port};
 
-/// Std-blocking SMTP client wrapping a single boxed stream and the
-/// buffer the coroutines read its replies in.
+/// Std-blocking SMTP client: pimalaya-stream's [`NetHost`], the handle of
+/// the stream its commands run on, and the buffer the coroutines read its
+/// replies in.
 ///
-/// The buffer holds bytes read from the stream and not yet consumed, so
-/// the two are swapped together: [`set_stream`] is the only way to
-/// replace the stream, and it drops the buffer with the old one.
-///
-/// [`set_stream`]: SmtpClientStd::set_stream
+/// The buffer outlives every command, so bytes a reply left unread reach
+/// the next command, and a TLS upgrade asked while any is unread is
+/// refused before the host sees it: plaintext never passes for bytes read
+/// over TLS.
 pub struct SmtpClientStd {
-    stream: Box<dyn SmtpStream>,
+    host: NetHost,
+    handle: Handle,
     buffer: ReadBuffer,
 }
 
@@ -646,41 +654,35 @@ impl SmtpClient for SmtpClientStd {
         SmtpClientError: From<E>,
     {
         let coroutine = pin!(coroutine);
-        let mut pump = Pump::<Smtp, F, _>::new(coroutine, &mut self.buffer);
+        Ok(self.pump(coroutine)?)
+    }
 
-        while let Some((ask, answer)) = pump.resume() {
-            match ask {
-                SmtpYield::Read((handle, _)) => {
-                    read(answer, handle, |spare| {
-                        self.stream.read(spare).map_err(NetError::failed)
-                    });
-                }
-                SmtpYield::Write((_, bytes)) => {
-                    let written = write(&mut *self.stream, &bytes);
-                    answer.reply(SmtpReply::Write(written));
-                }
-                SmtpYield::Connect(_) => answer.fail::<NetConnect>(other_transport()),
-                SmtpYield::TlsUpgrade(_) => answer.fail::<NetTlsUpgrade>(other_transport()),
-            }
-        }
-
-        Ok(pump.output()?)
+    fn handle(&self) -> Handle {
+        self.handle
     }
 }
 
-/// A connected client answering a request for another transport.
-fn other_transport() -> NetError {
-    let err = io::Error::other("SMTP command asked for another transport");
-    NetError::failed(err)
-}
-
 impl SmtpClientStd {
-    /// Builds a client around `stream`. The caller is responsible for opening
-    /// the connection (TCP, TLS handshake if needed, STARTTLS upgrade if
+    /// Builds a client around `stream`, which its host adopts. The caller is
+    /// responsible for opening the connection (TCP, TLS handshake if
     /// needed).
+    ///
+    /// The stream stays as it is: an upgrade of it to TLS is refused, so
+    /// STARTTLS needs [`connect`], and the read timeouts the coroutines ask
+    /// are not enforced on it, the stream keeping its own.
+    ///
+    /// [`connect`]: SmtpClientStd::connect
     pub fn new<S: Read + Write + Send + 'static>(stream: S) -> Self {
+        let mut host = NetHost::default();
+        let handle = host.adopt(stream);
+        Self::with_host(host, handle)
+    }
+
+    /// Builds a client running its commands on `handle` of `host`.
+    fn with_host(host: NetHost, handle: Handle) -> Self {
         Self {
-            stream: Box::new(stream),
+            host,
+            handle,
             buffer: ReadBuffer::new(READ_BUFFER_SIZE, READ_BUFFER_LIMIT),
         }
     }
@@ -709,26 +711,46 @@ impl SmtpClientStd {
         default_port(scheme)
     }
 
-    /// The wrapped stream every coroutine is pumped against, to tune it
-    /// (a read timeout through [`as_any_mut`], for instance).
+    /// Runs a coroutine to completion, each arm of the [`Smtp`]
+    /// vocabulary answered by its [`NetHost`] method.
     ///
-    /// Bytes read from it here bypass the client's buffer and are lost to
-    /// the coroutines. Replace the stream with [`set_stream`] only, not
-    /// through a downcast: the buffer would keep the old stream's bytes.
-    ///
-    /// [`as_any_mut`]: SmtpStream::as_any_mut
-    /// [`set_stream`]: SmtpClientStd::set_stream
-    pub fn stream_mut(&mut self) -> &mut dyn SmtpStream {
-        self.stream.as_mut()
-    }
+    /// The coroutine comes behind a trait object, so this loop compiles
+    /// once per output type, not once per command.
+    fn pump<O>(&mut self, coroutine: Pin<&mut dyn Future<Output = O>>) -> O {
+        let Self { host, buffer, .. } = self;
+        let mut pump = Pump::<Smtp, _, _>::new(coroutine, buffer);
 
-    /// Replaces the underlying stream; useful after a caller-managed TLS
-    /// upgrade or reconnection. Bytes read from the old stream and left
-    /// unread are dropped with it, so none is ever read as the new
-    /// stream's, the plaintext a STARTTLS injection left included.
-    pub fn set_stream<S: Read + Write + Send + 'static>(&mut self, stream: S) {
-        self.stream = Box::new(stream);
-        self.buffer = ReadBuffer::new(READ_BUFFER_SIZE, READ_BUFFER_LIMIT);
+        while let Some((ask, mut answer)) = pump.resume() {
+            match ask {
+                SmtpYield::Connect(endpoint) => match host.connect(endpoint) {
+                    Ok(handle) => answer.reply(SmtpReply::Connect(Ok(handle))),
+                    Err(err) => answer.fail::<NetConnect>(err),
+                },
+                SmtpYield::TlsUpgrade((handle, name, alpn)) => {
+                    match host.tls_upgrade(handle, &name, alpn) {
+                        Ok(()) => answer.reply(SmtpReply::TlsUpgrade(Ok(()))),
+                        Err(err) => answer.fail::<NetTlsUpgrade>(err),
+                    }
+                }
+                SmtpYield::Read((handle, timeout)) => {
+                    let read = match answer.spare(handle) {
+                        Ok(spare) => host.read(handle, spare, timeout),
+                        Err(err) => Err(err.into()),
+                    };
+
+                    match read {
+                        Ok(n) => answer.filled(handle, n),
+                        Err(err) => answer.fail::<NetRead>(err),
+                    }
+                }
+                SmtpYield::Write((handle, bytes)) => {
+                    let written = host.write(handle, &bytes);
+                    answer.reply(SmtpReply::Write(written));
+                }
+            }
+        }
+
+        pump.output()
     }
 }
 
@@ -736,56 +758,4 @@ impl fmt::Debug for SmtpClientStd {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SmtpClientStd").finish_non_exhaustive()
     }
-}
-
-/// Marker for everything the client can run against; auto-implemented for any
-/// blocking `Read + Write + Send + 'static` impl. The `Send` supertrait flows
-/// the auto-trait through the `Box<dyn SmtpStream>` type erasure so
-/// `SmtpClientStd` can travel between threads.  [`as_any_mut`] lets specialized
-/// callers (e.g. byte-level proxies that need [`Stream::set_read_timeout`])
-/// downcast the stream [`stream_mut`] lends back to its concrete type.
-///
-/// [`as_any_mut`]: SmtpStream::as_any_mut
-/// [`stream_mut`]: SmtpClientStd::stream_mut
-/// [`Stream::set_read_timeout`]: pimalaya_stream::stream::Stream::set_read_timeout
-pub trait SmtpStream: Read + Write + Send + Any {
-    /// Downcasts the boxed stream back to its concrete type.
-    fn as_any_mut(&mut self) -> &mut dyn Any;
-}
-
-impl<T: Read + Write + Send + Any> SmtpStream for T {
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
-}
-
-/// Answers a read with what `read` put in the free space of `handle`.
-///
-/// A full buffer or a failed read goes to the coroutine as a [`NetError`].
-pub(crate) fn read<V, B>(
-    mut answer: Answer<'_, V, B>,
-    handle: Handle,
-    read: impl FnOnce(&mut [u8]) -> Result<usize, NetError>,
-) where
-    V: Yields<NetRead>,
-    B: HostBuffers,
-{
-    match answer.spare(handle) {
-        Ok(spare) => match read(spare) {
-            Ok(n) => answer.filled(handle, n),
-            Err(err) => answer.fail::<NetRead>(err),
-        },
-        Err(err) => answer.fail::<NetRead>(err.into()),
-    }
-}
-
-/// Writes `bytes` whole, then flushes them.
-///
-/// The coroutine reads the reply once its write is answered, so a write
-/// answered `Ok` must have reached the transport: a stream buffering its
-/// writes, as a TLS session does, would otherwise keep the command from
-/// the peer, or report its failure only on the next call.
-pub(crate) fn write<S: Write + ?Sized>(stream: &mut S, bytes: &[u8]) -> Result<(), NetError> {
-    stream.write_all(bytes).map_err(NetError::failed)?;
-    stream.flush().map_err(NetError::failed)
 }

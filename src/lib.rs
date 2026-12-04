@@ -15,9 +15,14 @@
 //! The wire-format types (reply codes, enhanced status codes, paths,
 //! addresses, parameters, capabilities) compile in every build. The
 //! `client` feature (default) adds the client coroutines, `server` the
-//! server side ([`server`]), `std` the std-blocking client on top of
-//! `client`, and the TLS features (`rustls-ring`, `rustls-aws`,
-//! `native-tls`) its end-to-end connect.
+//! server side ([`server`]), `std` (default) the std-blocking client on
+//! top of `client`, answering the coroutines with pimalaya-stream's
+//! `NetHost`, and `scram` (default) the SCRAM-SHA-256 mechanism.
+//!
+//! The crate declares no TLS feature: the application picks the provider
+//! (`rustls-ring`, `rustls-aws` or `native-tls`) on its own
+//! pimalaya-stream dependency, and feature unification hands it to the
+//! std client. Without one, a TLS connect or upgrade fails.
 //!
 //! ## The coroutine contract
 //!
@@ -64,8 +69,8 @@
 //! composite session-opening coroutine, the private utils module the shared
 //! byte-escaping and parser helpers, and [`client`] the optional
 //! std-blocking client (std feature) exposing one method per
-//! coroutine plus, with a TLS feature enabled, an end-to-end connect
-//! covering transport, STARTTLS and SASL.
+//! coroutine plus an end-to-end connect covering transport, STARTTLS and
+//! SASL.
 //!
 //! ## Opening a session
 //!
@@ -76,7 +81,8 @@
 //! It asks for transport requests (connect this socket, upgrade that one)
 //! alongside the usual reads and writes, so a caller on any runtime
 //! answers them with its own sockets and inherits the ordering. The std
-//! client is a thirty-line pump over it.
+//! client runs it through its own pump, each request answered by the
+//! matching `NetHost` method.
 //!
 //! ## Serving
 //!

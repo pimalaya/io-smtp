@@ -7,15 +7,17 @@ publish = false
 
 [features]
 default = ["smtp", "sendmail"]
-smtp = ["io-smtp/rustls-ring", "dep:io-sasl", "dep:secrecy", "dep:url"]
+smtp = ["io-smtp/std", "dep:io-sasl", "dep:pimalaya-stream", "dep:secrecy", "dep:url"]
 sendmail = []
 
 [dependencies]
 io-free = { version = "0.1", default-features = false }
 io-sasl = { version = "0.3", default-features = false, optional = true }
 io-smtp = { path = "../..", default-features = false, features = ["client"] }
+pimalaya-stream = { version = "0.4", default-features = false, features = ["net", "rustls-ring"], optional = true }
 secrecy = { version = "0.10", default-features = false, optional = true }
 url = { version = "2", optional = true }
 
 [patch.crates-io]
-io-free = { path = "../../../io-free" }
+io-free.git = "https://github.com/pimalaya/io-free"
+pimalaya-stream.git = "https://github.com/pimalaya/stream"
