@@ -766,4 +766,160 @@ mod tests {
 
         open(&transport, None, &opts, steps)
     }
+
+    /// The credentials pick the exchange: each mechanism the session
+    /// knows sends its own AUTH line, the credentials inside, and comes
+    /// back rejected under its own error; the others are refused before
+    /// any byte.
+    #[test]
+    fn the_credentials_pick_the_exchange() {
+        use base64_codec::codec::Base64Codec;
+        use io_sasl::rfc4422::external::SaslExternalCreds;
+
+        fn line(prefix: &str, payload: &str) -> Vec<u8> {
+            let mut encoded = Vec::new();
+            Base64Codec::default().encode_vec(payload.as_bytes(), &mut encoded);
+            [prefix.as_bytes(), &encoded, b"\r\n"].concat()
+        }
+
+        fn rejected(sasl: Sasl, exchange: &[Step<'_>]) -> SmtpSessionOpenError {
+            let transport = SmtpSessionTransport::Tls {
+                host: "localhost".to_string(),
+                port: 465,
+            };
+
+            let hello = [
+                Connect(NetEndpoint::Tls {
+                    host: "localhost".into(),
+                    port: 465,
+                    alpn: Vec::new(),
+                }),
+                Read(b"220 server.example.org ready\r\n"),
+                Write(b"EHLO client.example.org\r\n"),
+                Read(b"250 AUTH ANONYMOUS PLAIN LOGIN OAUTHBEARER XOAUTH2 EXTERNAL\r\n"),
+            ];
+
+            let steps = [&hello[..], exchange].concat();
+            let opts = SmtpSessionOpenOptions::default();
+            open(&transport, Some(sasl), &opts, &steps).unwrap_err()
+        }
+
+        const NO: Step<'static> = Read(b"535 5.7.8 rejected\r\n");
+
+        let anonymous = Sasl::Anonymous(SaslAnonymousCreds {
+            message: Some("trace".to_string()),
+        });
+        let auth = line("AUTH ANONYMOUS ", "trace");
+        let err = rejected(anonymous, &[Write(&auth), NO]);
+        assert!(
+            matches!(
+                err,
+                SmtpSessionOpenError::AuthAnonymous(SmtpAuthAnonymousError::Rejected {
+                    code: 535,
+                    ..
+                })
+            ),
+            "{err:?}"
+        );
+
+        let plain = Sasl::Plain(SaslPlainCreds {
+            authzid: None,
+            authcid: "alice".to_string(),
+            passwd: "pencil".to_string().into(),
+        });
+        let auth = line("AUTH PLAIN ", "\0alice\0pencil");
+        let err = rejected(plain, &[Write(&auth), NO]);
+        assert!(
+            matches!(
+                err,
+                SmtpSessionOpenError::AuthPlain(SmtpAuthPlainError::Rejected { code: 535, .. })
+            ),
+            "{err:?}"
+        );
+
+        let login = Sasl::Login(SaslLoginCreds {
+            username: "alice".to_string(),
+            password: "pencil".to_string().into(),
+        });
+        let username = line("", "alice");
+        let password = line("", "pencil");
+        let exchange = [
+            Write(b"AUTH LOGIN\r\n"),
+            Read(b"334 VXNlcm5hbWU6\r\n"),
+            Write(&username),
+            Read(b"334 UGFzc3dvcmQ6\r\n"),
+            Write(&password),
+            NO,
+        ];
+        let err = rejected(login, &exchange);
+        assert!(
+            matches!(
+                err,
+                SmtpSessionOpenError::AuthLogin(SmtpAuthLoginError::Rejected { code: 535, .. })
+            ),
+            "{err:?}"
+        );
+
+        let oauthbearer = Sasl::Oauthbearer(SaslOauthbearerCreds {
+            username: "alice".to_string(),
+            host: "server.example.org".to_string(),
+            port: 465,
+            token: "token".to_string().into(),
+        });
+        let payload =
+            "n,a=alice,\x01host=server.example.org\x01port=465\x01auth=Bearer token\x01\x01";
+        let auth = line("AUTH OAUTHBEARER ", payload);
+        let err = rejected(oauthbearer, &[Write(&auth), NO]);
+        assert!(
+            matches!(
+                err,
+                SmtpSessionOpenError::AuthOauthbearer(SmtpAuthOauthbearerError::Rejected {
+                    code: 535,
+                    ..
+                })
+            ),
+            "{err:?}"
+        );
+
+        let xoauth2 = Sasl::Xoauth2(SaslXoauth2Creds {
+            username: "alice".to_string(),
+            token: "token".to_string().into(),
+        });
+        let auth = line("AUTH XOAUTH2 ", "user=alice\x01auth=Bearer token\x01\x01");
+        let err = rejected(xoauth2, &[Write(&auth), NO]);
+        assert!(
+            matches!(
+                err,
+                SmtpSessionOpenError::AuthXoauth2(SmtpAuthXoauth2Error::Rejected { code: 535, .. })
+            ),
+            "{err:?}"
+        );
+
+        let external = Sasl::External(SaslExternalCreds { authzid: None });
+        let err = rejected(external, &[]);
+        assert!(
+            matches!(err, SmtpSessionOpenError::UnsupportedMechanism(_)),
+            "{err:?}"
+        );
+    }
+
+    /// A URL without a host, or of a scheme with IPv4 hosts that is not
+    /// SMTP, opens nothing.
+    #[cfg(feature = "url")]
+    #[test]
+    fn urls_without_an_smtp_host_are_refused() {
+        let url = Url::parse("smtp:relay").unwrap();
+        let err = SmtpSessionTransport::from_url(&url).unwrap_err();
+        assert!(
+            matches!(&err, SmtpSessionOpenError::UrlMissingHost(url) if url == "smtp:relay"),
+            "{err:?}"
+        );
+
+        let url = Url::parse("http://192.0.2.25").unwrap();
+        let err = SmtpSessionTransport::from_url(&url).unwrap_err();
+        assert!(
+            matches!(&err, SmtpSessionOpenError::UrlUnsupportedScheme(_, s) if s == "http"),
+            "{err:?}"
+        );
+    }
 }

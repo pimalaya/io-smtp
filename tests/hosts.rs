@@ -596,3 +596,605 @@ fn a_write_answered_has_reached_the_peer() {
 
     assert_eq!(server.join().unwrap(), expected());
 }
+
+/// A coroutine asking for a transport the connected client does not
+/// own gets a failure, never a socket of the client's own choosing.
+#[test]
+fn a_connected_client_refuses_another_transport() {
+    use io_sasl::mechanism::Sasl;
+    use io_smtp::{
+        client::IO,
+        session::{
+            SmtpSessionOpenError, SmtpSessionOpenOptions, SmtpSessionTransport, smtp_session_open,
+        },
+    };
+
+    let mut client = SmtpClientStd::new(Reset);
+    let transport = SmtpSessionTransport::Unix("/nowhere".into());
+    let opts = SmtpSessionOpenOptions::default();
+    let domain = domain();
+    let open = smtp_session_open(IO, &transport, &domain, None::<Sasl>, &opts);
+
+    let err = client.run(open).unwrap_err();
+    let SmtpClientError::SessionOpen(SmtpSessionOpenError::Net(net)) = &err else {
+        panic!("expected a network error, got {err:?}");
+    };
+
+    let host = net.source().and_then(|err| err.downcast_ref::<io::Error>());
+    assert_eq!(host.map(io::Error::kind), Some(io::ErrorKind::Other));
+}
+
+/// A connected client upgrades no stream itself: a coroutine asking it
+/// to gets a failure, its caller upgrading and swapping the stream.
+#[test]
+fn a_connected_client_refuses_to_upgrade() {
+    use io_smtp::{
+        client::{HANDLE, IO},
+        session::SmtpSessionOpenError,
+    };
+
+    let mut client = SmtpClientStd::new(Reset);
+    let upgrade = async {
+        let upgraded = IO.tls_upgrade(HANDLE, "localhost".into(), Vec::new()).await;
+        upgraded.map_err(SmtpSessionOpenError::from)
+    };
+
+    let err = client.run(upgrade).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            SmtpClientError::SessionOpen(SmtpSessionOpenError::Net(NetError::Failed(_)))
+        ),
+        "{err:?}"
+    );
+}
+
+/// The ALPN token of RFC 7595, and the port each scheme defaults to,
+/// whatever the scheme's case.
+#[test]
+fn defaults_follow_the_scheme() {
+    assert_eq!(SmtpClientStd::default_alpn(), ["smtp"]);
+    assert_eq!(SmtpClientStd::default_port("smtps"), 465);
+    assert_eq!(SmtpClientStd::default_port("SMTPS"), 465);
+    assert_eq!(SmtpClientStd::default_port("smtp"), 25);
+    assert_eq!(SmtpClientStd::default_port("unix"), 25);
+}
+
+/// The bytes a server injected past its STARTTLS reply fail the command
+/// and stay unread in the client's buffer; swapping in the upgraded stream
+/// drops them, so the next reply is read from the new stream alone, which
+/// `stream_mut` lends to check it was read to its end.
+#[test]
+fn a_swapped_stream_drops_the_bytes_injected_before_it() {
+    /// A stream handing one canned chunk per read.
+    struct Replay(Vec<&'static [u8]>);
+
+    impl io::Read for Replay {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let chunk = if self.0.is_empty() {
+                &b""[..]
+            } else {
+                self.0.remove(0)
+            };
+            buf[..chunk.len()].copy_from_slice(chunk);
+            Ok(chunk.len())
+        }
+    }
+
+    impl Write for Replay {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let old = Replay(vec![b"220 old\r\n", b"220 go\r\n250 injected\r\n"]);
+    let mut client = SmtpClientStd::new(old);
+    client.greeting().unwrap();
+    let err = client.starttls().unwrap_err();
+    assert!(
+        matches!(err, SmtpClientError::StartTls(SmtpStartTlsError::Injection)),
+        "{err:?}"
+    );
+
+    client.set_stream(Replay(vec![b"250 fresh\r\n"]));
+    client.noop().unwrap();
+
+    let stream = client.stream_mut().as_any_mut();
+    let stream = stream.downcast_mut::<Replay>().unwrap();
+    assert!(stream.0.is_empty());
+    assert_eq!(format!("{client:?}"), "SmtpClientStd { .. }");
+}
+
+#[cfg(any(
+    feature = "rustls-aws",
+    feature = "rustls-ring",
+    feature = "native-tls"
+))]
+mod connect {
+    use std::{
+        env,
+        error::Error,
+        fs,
+        io::{self, BufRead, BufReader, Read, Write},
+        net::TcpListener,
+        os::unix::net::UnixListener,
+        path::PathBuf,
+        process, thread,
+    };
+
+    use io_sasl::mechanism::Sasl;
+    use io_smtp::{
+        client::{SmtpClient, SmtpClientError, SmtpClientStd, SmtpClientStdConnectOptions},
+        rfc5321::{ehlo::SmtpEhloError, greeting::SmtpGreetingGetError},
+        session::{SmtpSessionOpenError, SmtpSessionOpenOptions},
+    };
+    use pimalaya_coroutine::net::NetError;
+    use pimalaya_stream::{
+        proxy::Proxy,
+        tls::{Tls, TlsServer},
+    };
+    use url::Url;
+
+    use crate::domain;
+
+    /// Replies by the first word of each line until QUIT or EOF, and
+    /// returns the lines received.
+    fn talk(reader: impl Read, mut writer: impl Write) -> Vec<String> {
+        let mut reader = BufReader::new(reader);
+        let mut received = Vec::new();
+
+        writer.write_all(b"220 localhost ESMTP\r\n").unwrap();
+
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                break;
+            }
+
+            received.push(line.trim_end().to_owned());
+
+            let reply: &[u8] = match line.get(..4).unwrap_or_default() {
+                "EHLO" => b"250-localhost\r\n250 AUTH SCRAM-SHA-256\r\n",
+                "QUIT" => b"221 bye\r\n",
+                _ => b"535 no\r\n",
+            };
+            writer.write_all(reply).unwrap();
+
+            if line.starts_with("QUIT") {
+                break;
+            }
+        }
+
+        received
+    }
+
+    fn options(sasl: Option<Sasl>) -> SmtpClientStdConnectOptions {
+        SmtpClientStdConnectOptions {
+            proxy: Proxy::None,
+            sasl,
+            ..Default::default()
+        }
+    }
+
+    /// A plain session over the loopback: greeting, EHLO, then a client
+    /// holding the stream for the next commands.
+    #[test]
+    fn connect_opens_a_session_over_tcp() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            talk(stream.try_clone().unwrap(), stream)
+        });
+
+        let url = Url::parse(&format!("smtp://127.0.0.1:{port}")).unwrap();
+        let (mut client, capabilities) =
+            SmtpClientStd::connect(&url, domain(), options(None)).unwrap();
+        assert_eq!(capabilities, ["AUTH SCRAM-SHA-256"]);
+        client.quit().unwrap();
+
+        assert_eq!(server.join().unwrap(), ["EHLO localhost", "QUIT"]);
+    }
+
+    /// A local socket reached by its path.
+    #[test]
+    fn connect_opens_a_session_over_a_unix_socket() {
+        let path = socket_path("unix");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            talk(stream.try_clone().unwrap(), stream)
+        });
+
+        let url = Url::parse(&format!("unix://{}", path.display())).unwrap();
+        let (mut client, _) = SmtpClientStd::connect(&url, domain(), options(None)).unwrap();
+        client.quit().unwrap();
+
+        assert_eq!(server.join().unwrap(), ["EHLO localhost", "QUIT"]);
+        let _ = fs::remove_file(path);
+    }
+
+    /// An empty SCRAM nonce is drawn at connect time, a fresh one each
+    /// time; a nonce the caller gave is sent as is.
+    #[cfg(feature = "scram")]
+    #[test]
+    fn an_empty_scram_nonce_is_drawn_and_a_given_one_kept() {
+        use base64_codec::codec::Base64Codec;
+        use io_sasl::{rfc5801::SaslGs2ChannelBinding, rfc5802::SaslScramCreds};
+
+        fn scram(nonce: &[u8]) -> Sasl {
+            Sasl::ScramSha256(SaslScramCreds {
+                username: "user".into(),
+                password: "pencil".to_string().into(),
+                nonce: nonce.to_vec(),
+                channel_binding: SaslGs2ChannelBinding::Unsupported,
+            })
+        }
+
+        /// The client nonce of the SCRAM client-first message an AUTH
+        /// line carries.
+        fn nonce_of(auth: &str) -> String {
+            let encoded = auth.rsplit(' ').next().unwrap();
+            let mut decoded = Vec::new();
+            assert!(Base64Codec::default().decode_vec(encoded.as_bytes(), &mut decoded));
+            let first = String::from_utf8(decoded).unwrap();
+            first.rsplit("r=").next().unwrap().to_owned()
+        }
+
+        let mut nonces = Vec::new();
+
+        for nonce in [&b""[..], b"", b"fyko+d2lbbFgONRv9qkxdawL"] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                talk(stream.try_clone().unwrap(), stream)
+            });
+
+            let url = Url::parse(&format!("smtp://127.0.0.1:{port}")).unwrap();
+            let refused = SmtpClientStd::connect(&url, domain(), options(Some(scram(nonce))));
+            assert!(refused.is_err());
+
+            let received = server.join().unwrap();
+            nonces.push(nonce_of(&received[1]));
+        }
+
+        for drawn in &nonces[..2] {
+            assert_eq!(drawn.len(), 24, "{drawn}");
+            assert!(drawn.bytes().all(|b| b.is_ascii_alphanumeric()), "{drawn}");
+        }
+        assert_ne!(nonces[0], nonces[1]);
+        assert_eq!(nonces[2], "fyko+d2lbbFgONRv9qkxdawL");
+    }
+
+    /// A peer speaking plaintext where TLS is expected: it greets, or
+    /// accepts STARTTLS when `starttls`, then answers the handshake with
+    /// plaintext.
+    fn plaintext_peer(starttls: bool) -> (u16, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut writer = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+
+            if starttls {
+                let mut line = String::new();
+                writer.write_all(b"220 localhost ESMTP\r\n").unwrap();
+                reader.read_line(&mut line).unwrap();
+                writer
+                    .write_all(b"250-localhost\r\n250 STARTTLS\r\n")
+                    .unwrap();
+                line.clear();
+                reader.read_line(&mut line).unwrap();
+                assert_eq!(line, "STARTTLS\r\n");
+                writer.write_all(b"220 go ahead\r\n").unwrap();
+            }
+
+            let mut hello = [0; 5];
+            let _ = reader.read(&mut hello);
+            let _ = writer.write_all(b"220 not a handshake\r\n");
+        });
+
+        (port, server)
+    }
+
+    fn tls_options(starttls: bool, tls: Tls) -> SmtpClientStdConnectOptions {
+        SmtpClientStdConnectOptions {
+            tls,
+            session: SmtpSessionOpenOptions {
+                starttls,
+                ..Default::default()
+            },
+            ..options(None)
+        }
+    }
+
+    /// The handshake runs at the first byte over TLS: against a peer
+    /// speaking plaintext, the greeting fails under implicit TLS, the
+    /// second EHLO after STARTTLS, each with the stream's error.
+    #[test]
+    fn a_plaintext_peer_fails_the_first_exchange_over_tls() {
+        for starttls in [false, true] {
+            let (port, server) = plaintext_peer(starttls);
+            let scheme = if starttls { "smtp" } else { "smtps" };
+            let url = Url::parse(&format!("{scheme}://127.0.0.1:{port}")).unwrap();
+            let opts = tls_options(starttls, Tls::default());
+            let err = SmtpClientStd::connect(&url, domain(), opts).unwrap_err();
+
+            let net = match &err {
+                SmtpClientError::SessionOpen(SmtpSessionOpenError::Greeting(
+                    SmtpGreetingGetError::Net(net),
+                )) if !starttls => net,
+                SmtpClientError::SessionOpen(SmtpSessionOpenError::Ehlo(SmtpEhloError::Net(
+                    net,
+                ))) if starttls => net,
+                _ => panic!("starttls {starttls}: {err:?}"),
+            };
+
+            let source = net.source().unwrap();
+            let io = source.downcast_ref::<io::Error>().unwrap();
+            assert_eq!(io.kind(), io::ErrorKind::InvalidData);
+            server.join().unwrap();
+        }
+    }
+
+    /// A TLS setting that cannot be loaded fails the connect, or the
+    /// upgrade after STARTTLS, before any byte is sent over TLS.
+    #[test]
+    fn an_unreadable_certificate_fails_the_connect_and_the_upgrade() {
+        let tls = Tls {
+            server: Some(TlsServer {
+                cert: PathBuf::from("/nonexistent/io-smtp-test.pem"),
+            }),
+            ..Default::default()
+        };
+
+        for starttls in [false, true] {
+            let (port, server) = plaintext_peer(starttls);
+            let scheme = if starttls { "smtp" } else { "smtps" };
+            let url = Url::parse(&format!("{scheme}://127.0.0.1:{port}")).unwrap();
+            let opts = tls_options(starttls, tls.clone());
+            let err = SmtpClientStd::connect(&url, domain(), opts).unwrap_err();
+
+            assert!(
+                matches!(
+                    err,
+                    SmtpClientError::SessionOpen(SmtpSessionOpenError::Net(NetError::Failed(_)))
+                ),
+                "starttls {starttls}: {err:?}"
+            );
+            server.join().unwrap();
+        }
+    }
+
+    /// A refused connect fails with the stream's own error.
+    #[test]
+    fn a_refused_connect_fails_with_the_stream_error() {
+        let url = Url::parse(&format!("unix://{}", socket_path("absent").display())).unwrap();
+        let err = SmtpClientStd::connect(&url, domain(), options(None)).unwrap_err();
+        let SmtpClientError::SessionOpen(SmtpSessionOpenError::Net(net)) = &err else {
+            panic!("expected a network error, got {err:?}");
+        };
+        assert!(net.source().is_some(), "{net:?}");
+    }
+
+    fn socket_path(name: &str) -> PathBuf {
+        let dir = env::temp_dir();
+        dir.join(format!("io-smtp-{}-{name}.sock", process::id()))
+    }
+
+    mod net_host {
+        use std::{
+            error::Error,
+            io::{self, Write},
+            net::TcpListener,
+            path::PathBuf,
+            pin::pin,
+            thread,
+        };
+
+        use io_smtp::client::NetHost;
+        use pimalaya_coroutine::{
+            buffer::ReadBuffers,
+            io::Io,
+            net::{Handle, NetEndpoint, NetError},
+            pump::Pump,
+        };
+        use pimalaya_stream::tls::{Tls, TlsServer};
+
+        use crate::{Bytes, BytesYield};
+
+        fn run<F: Future>(coroutine: F, limit: usize) -> F::Output {
+            run_with(NetHost::default(), coroutine, limit)
+        }
+
+        fn run_with<F: Future>(mut net: NetHost, coroutine: F, limit: usize) -> F::Output {
+            let coroutine = pin!(coroutine);
+            let mut pump = Pump::<Bytes, _, _>::new(coroutine, ReadBuffers::new(limit, limit));
+
+            while let Some((BytesYield::Net(ask), answer)) = pump.resume() {
+                net.answer(ask, answer);
+            }
+
+            pump.output()
+        }
+
+        fn kind(err: &NetError) -> Option<io::ErrorKind> {
+            let source = err.source()?;
+            source.downcast_ref::<io::Error>().map(io::Error::kind)
+        }
+
+        /// An upgrade only swaps the stream: the handshake runs at its
+        /// first byte, so a peer speaking plaintext fails that write,
+        /// and nothing is written in the clear.
+        #[test]
+        fn an_upgraded_stream_handshakes_on_its_first_byte() {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut hello = [0; 5];
+                let n = io::Read::read(&mut stream, &mut hello).unwrap();
+                let _ = stream.write_all(b"220 not a handshake\r\n");
+                hello[..n].to_vec()
+            });
+
+            let io = Io::<Bytes>::new();
+            let coroutine = async move {
+                let endpoint = NetEndpoint::Tcp {
+                    host: "127.0.0.1".into(),
+                    port,
+                };
+                let handle = io.connect(endpoint).await.unwrap();
+                let upgrade = io.tls_upgrade(handle, "127.0.0.1".into(), Vec::new()).await;
+                let write = io.write(handle, &[b"EHLO a\r\n"]).await;
+                (upgrade, write)
+            };
+
+            let (upgrade, write) = run(coroutine, 64);
+            assert!(upgrade.is_ok(), "{upgrade:?}");
+            assert_eq!(kind(&write.unwrap_err()), Some(io::ErrorKind::InvalidData));
+
+            let hello = server.join().unwrap();
+            assert_eq!(hello[0], 0x16, "a TLS handshake record, not plaintext");
+        }
+
+        /// One stream through every request, then each request on the
+        /// stream once closed, which the host no longer knows.
+        #[test]
+        fn every_request_on_a_stream_then_on_it_closed() {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.write_all(b"220 ready\r\n").unwrap();
+                let mut received = Vec::new();
+                io::Read::read_to_end(&mut stream, &mut received).unwrap();
+                received
+            });
+
+            let io = Io::<Bytes>::new();
+            let coroutine = async move {
+                let endpoint = NetEndpoint::Tcp {
+                    host: "127.0.0.1".into(),
+                    port,
+                };
+                let handle = io.connect(endpoint).await.unwrap();
+                let greeting = io
+                    .read_until(handle, |mut view| {
+                        let data = view.data();
+                        let end = data.windows(2).position(|w| w == b"\r\n")? + 2;
+                        view.consume(end);
+                        Some(data[..end].to_vec())
+                    })
+                    .await
+                    .unwrap();
+                io.write(handle, &[b"QUIT\r\n"]).await.unwrap();
+                io.close(handle).await.unwrap();
+
+                let after = [
+                    io.read(handle, |_| ()).await.err(),
+                    io.write(handle, &[b"x"]).await.err(),
+                    io.tls_upgrade(handle, "127.0.0.1".into(), Vec::new())
+                        .await
+                        .err(),
+                    io.close(handle).await.err(),
+                ];
+                (handle, greeting, after)
+            };
+
+            let (handle, greeting, after) = run(coroutine, 64);
+            assert_eq!(handle, Handle(0));
+            assert_eq!(greeting, b"220 ready\r\n");
+            for err in after {
+                assert_eq!(kind(&err.unwrap()), Some(io::ErrorKind::NotFound));
+            }
+            assert_eq!(server.join().unwrap(), b"QUIT\r\n");
+        }
+
+        /// Bytes the coroutine never consumes fill its buffer: the next
+        /// read fails, the stream is not read past the limit.
+        #[test]
+        fn unconsumed_bytes_past_the_limit_fail_the_read() {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.write_all(&[b'x'; 64]).unwrap();
+            });
+
+            let io = Io::<Bytes>::new();
+            let coroutine = async move {
+                let endpoint = NetEndpoint::Tcp {
+                    host: "127.0.0.1".into(),
+                    port,
+                };
+                let handle = io.connect(endpoint).await.unwrap();
+                loop {
+                    if let Err(err) = io.read(handle, |_| ()).await {
+                        return err;
+                    }
+                }
+            };
+
+            assert!(matches!(run(coroutine, 8), NetError::BufferFull(_)));
+            server.join().unwrap();
+        }
+
+        /// With a TLS setting that cannot be loaded, a TLS connect and a
+        /// unix connect to nowhere fail and spend no handle, and a failed
+        /// upgrade drops its stream rather than leave it in plaintext.
+        #[test]
+        fn failed_connects_spend_no_handle_and_a_failed_upgrade_drops_its_stream() {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = thread::spawn(move || {
+                [(); 2].map(|()| {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let mut received = Vec::new();
+                    let _ = io::Read::read_to_end(&mut stream, &mut received);
+                    received
+                })
+            });
+
+            let io = Io::<Bytes>::new();
+            let coroutine = async move {
+                let host = String::from("127.0.0.1");
+                let tls = NetEndpoint::Tls {
+                    host: host.clone(),
+                    port,
+                    alpn: Vec::new(),
+                };
+                let unix = NetEndpoint::Unix(String::from("/nonexistent/io-smtp.sock"));
+                let refused = [io.connect(tls).await, io.connect(unix).await];
+
+                let handle = io.connect(NetEndpoint::Tcp { host, port }).await.unwrap();
+                let upgrade = io.tls_upgrade(handle, "127.0.0.1".into(), Vec::new()).await;
+                let write = io.write(handle, &[b"plaintext\r\n"]).await;
+                (refused, handle, upgrade, write)
+            };
+
+            let tls = Tls {
+                server: Some(TlsServer {
+                    cert: PathBuf::from("/nonexistent/io-smtp-test.pem"),
+                }),
+                ..Default::default()
+            };
+            let (refused, handle, upgrade, write) = run_with(NetHost::new(tls), coroutine, 8);
+
+            for connect in refused {
+                let err = connect.unwrap_err();
+                assert!(matches!(err, NetError::Failed(_)), "{err:?}");
+            }
+            assert_eq!(handle, Handle(0));
+            assert!(matches!(upgrade, Err(NetError::Failed(_))), "{upgrade:?}");
+            assert_eq!(kind(&write.unwrap_err()), Some(io::ErrorKind::NotFound));
+            assert_eq!(server.join().unwrap(), [b"", b""]);
+        }
+    }
+}
