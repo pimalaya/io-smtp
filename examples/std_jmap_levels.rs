@@ -19,7 +19,7 @@ use std::{
     error::Error,
     future::Future,
     io::Write,
-    pin::pin,
+    pin::{Pin, pin},
     process::{Command, Stdio},
 };
 
@@ -204,9 +204,9 @@ vocab! {
 
 /// A layer answering the exchanges of `inner` with HTTP/1.1 over the
 /// network requests of its own vocabulary: `inner` runs over
-/// `Exchanges` in the layer's pump, unchanged.
-async fn http_over_net<V: NetIo, F: Future>(io: Io<V>, inner: F) -> F::Output {
-    let inner = pin!(inner);
+/// `Exchanges` in the layer's pump, unchanged. The caller pins `inner`:
+/// taken by value, it would be stored twice in the layer's future.
+async fn http_over_net<V: NetIo, F: Future>(io: Io<V>, inner: Pin<&mut F>) -> F::Output {
     let mut pump = Pump::<Exchanges, _, _>::new(inner, ReadBuffers::new(0, 0));
 
     while let Some((ask, answer)) = pump.resume() {
@@ -342,7 +342,7 @@ fn main() -> Result<(), BoxError> {
     let exchanges = run_exchanges(exchanges)?;
     println!("  {exchanges:?}");
 
-    let exchanges_over_net = mailbox_names(Io::<Exchanges>::new(), &url, &token);
+    let exchanges_over_net = pin!(mailbox_names(Io::<Exchanges>::new(), &url, &token));
     let bytes = http_over_net(Io::<Bytes>::new(), exchanges_over_net);
     assert_send(&bytes);
     let bytes = run_bytes(bytes)?;

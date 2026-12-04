@@ -8,7 +8,10 @@
 
 #![cfg(feature = "client")]
 
-use std::{future::Future, pin::pin};
+use std::{
+    future::Future,
+    pin::{Pin, pin},
+};
 
 use io_sasl::mechanism::Sasl;
 use io_smtp::{
@@ -28,14 +31,13 @@ vocab! {
     }
 }
 
-/// A layer passing every request down untouched, over a buffer lent for
-/// the stream's life.
-async fn relay<V, F>(io: Io<V>, inner: F, buffer: &mut ReadBuffer) -> F::Output
+/// A layer passing every request down untouched, its inner coroutine
+/// pinned by the caller, over a buffer lent for the stream's life.
+async fn relay<V, F>(io: Io<V>, inner: Pin<&mut F>, buffer: &mut ReadBuffer) -> F::Output
 where
     V: SmtpSessionIo,
     F: Future,
 {
-    let inner = pin!(inner);
     let mut pump = Pump::<Smtp, _, _>::new(inner, buffer);
 
     while let Some((ask, answer)) = pump.resume() {
@@ -133,11 +135,7 @@ fn session_direct() {
 /// The same session through a layer forwarding everything.
 #[test]
 fn session_through_a_layer() {
+    let inner = pin!(session(Io::<Smtp>::new()));
     let mut buffer = ReadBuffer::new(64, 1024);
-    serve(relay(
-        Io::<Wire>::new(),
-        session(Io::<Smtp>::new()),
-        &mut buffer,
-    ))
-    .unwrap();
+    serve(relay(Io::<Wire>::new(), inner, &mut buffer)).unwrap();
 }

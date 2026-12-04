@@ -4,7 +4,10 @@
 
 #![cfg(feature = "client")]
 
-use std::{future::Future, pin::pin};
+use std::{
+    future::Future,
+    pin::{Pin, pin},
+};
 
 use io_sasl::mechanism::Sasl;
 use io_smtp::{
@@ -24,9 +27,9 @@ use pimalaya_coroutine::{
 
 const IO: Io<Smtp> = Io::new();
 
-/// A layer passing every request of `inner` down, over `buffer`.
-async fn relay<F: Future, B: HostBuffers>(inner: F, buffer: B) -> F::Output {
-    let inner = pin!(inner);
+/// A layer passing every request of `inner`, pinned by the caller, down,
+/// over `buffer`.
+async fn relay<F: Future, B: HostBuffers>(inner: Pin<&mut F>, buffer: B) -> F::Output {
     let mut pump = Pump::<Smtp, _, _>::new(inner, buffer);
 
     while let Some((ask, answer)) = pump.resume() {
@@ -37,9 +40,8 @@ async fn relay<F: Future, B: HostBuffers>(inner: F, buffer: B) -> F::Output {
 }
 
 /// A layer ciphering what `inner` writes and deciphering what it reads
-/// with `key`, passing the rest down.
-async fn xor<F: Future>(inner: F, key: u8) -> F::Output {
-    let inner = pin!(inner);
+/// with `key`, passing the rest down, `inner` pinned by the caller.
+async fn xor<F: Future>(inner: Pin<&mut F>, key: u8) -> F::Output {
     let mut pump = Pump::<Smtp, _, _>::new(inner, ReadBuffer::new(64, 1024));
 
     while let Some((ask, mut answer)) = pump.resume() {
@@ -232,7 +234,8 @@ const SHORT_EHLO: &[u8] = b"250-localhost\r\n250 STARTTLS\r\n";
 /// never wait on a server that already sent it.
 #[test]
 fn session_through_a_relay_with_whole_replies() {
-    let layer = relay(session(IO), ReadBuffer::new(64, 1024));
+    let inner = pin!(session(IO));
+    let layer = relay(inner, ReadBuffer::new(64, 1024));
     let (out, seen) = serve(layer, 0, 4096, EHLO, STARTTLS);
 
     assert_eq!(seen.stalled, 0, "lines {:?}", seen.lines);
@@ -249,18 +252,24 @@ fn session_through_stacked_layers_whatever_the_chunking() {
     let direct = (direct.unwrap(), seen.lines);
 
     for chunk in [1, 3, 64, 4096] {
-        let one = relay(session(IO), ReadBuffer::new(64, 1024));
+        let inner = pin!(session(IO));
+        let one = relay(inner, ReadBuffer::new(64, 1024));
         let (out, seen) = serve(one, 0, chunk, EHLO, STARTTLS);
         assert_eq!(seen.stalled, 0, "relay, chunk {chunk}");
         assert_eq!((out.unwrap(), seen.lines), direct, "relay, chunk {chunk}");
 
-        let two = relay(xor(session(IO), 7), ReadBuffer::new(64, 1024));
+        let inner = pin!(session(IO));
+        let ciphered = pin!(xor(inner, 7));
+        let two = relay(ciphered, ReadBuffer::new(64, 1024));
         let (out, seen) = serve(two, 7, chunk, EHLO, STARTTLS);
         assert_eq!(seen.stalled, 0, "relay xor, chunk {chunk}");
         let out = (out.unwrap(), seen.lines);
         assert_eq!(out, direct, "relay xor, chunk {chunk}");
 
-        let three = xor(relay(xor(session(IO), 3), ReadBuffer::new(64, 1024)), 4);
+        let inner = pin!(session(IO));
+        let ciphered = pin!(xor(inner, 3));
+        let relayed = pin!(relay(ciphered, ReadBuffer::new(64, 1024)));
+        let three = xor(relayed, 4);
         let (out, seen) = serve(three, 7, chunk, EHLO, STARTTLS);
         assert_eq!(seen.stalled, 0, "xor relay xor, chunk {chunk}");
         let out = (out.unwrap(), seen.lines);
@@ -280,7 +289,8 @@ fn starttls_injection_through_a_relay_is_refused() {
     starttls.extend_from_slice(b"250-evil\r\n250 AUTH PLAIN\r\n");
 
     for buffer in [ReadBuffer::new(64, 1024), ReadBuffer::new(64, 64)] {
-        let layer = relay(open(IO), buffer);
+        let inner = pin!(open(IO));
+        let layer = relay(inner, buffer);
         let (out, seen) = serve(layer, 0, 4096, SHORT_EHLO, &starttls);
 
         assert_eq!(seen.upgrades, 0, "{out:?}");
@@ -329,7 +339,8 @@ fn no_split_reads_plaintext_as_tls() {
         starttls.extend_from_slice(injected);
 
         let (out, _) = if layered {
-            let layer = relay(open(IO), ReadBuffer::new(capacity, limit));
+            let inner = pin!(open(IO));
+            let layer = relay(inner, ReadBuffer::new(capacity, limit));
             serve(layer, 0, chunk, SHORT_EHLO, &starttls)
         } else {
             serve(open(IO), 0, chunk, SHORT_EHLO, &starttls)
@@ -363,6 +374,8 @@ fn no_split_reads_plaintext_as_tls() {
 fn a_session_through_layers_stays_send() {
     fn send<T: Send>(_: &T) {}
 
-    let deep = relay(xor(session(IO), 7), ReadBuffer::new(64, 1024));
+    let inner = pin!(session(IO));
+    let ciphered = pin!(xor(inner, 7));
+    let deep = relay(ciphered, ReadBuffer::new(64, 1024));
     send(&deep);
 }
