@@ -23,8 +23,8 @@ use std::{
     process::{Command, Stdio},
 };
 
+use io_free::{buffer::*, io::*, net::*, pump::*, vocab, vocab::*};
 use io_smtp::client::NetHost;
-use pimalaya_coroutine::{buffer::*, io::*, net::*, pump::*, vocab, vocab::*};
 use serde_json::{Value, json};
 use url::{Position, Url};
 
@@ -199,7 +199,7 @@ vocab! {
 
 vocab! {
     Bytes, BytesYield, BytesReply {
-        Net(group pimalaya_coroutine::net_group),
+        Net(group io_free::net_group),
     }
 }
 

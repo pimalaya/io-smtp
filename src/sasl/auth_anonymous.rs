@@ -23,7 +23,7 @@
 //!     rfc5321::SmtpEhloDomain,
 //!     sasl::auth_anonymous::{SmtpAuthAnonymousOptions, smtp_auth_anonymous},
 //! };
-//! use pimalaya_coroutine::{buffer::ReadBuffer, io::Io, net::Handle, pump::Pump};
+//! use io_free::{buffer::ReadBuffer, io::Io, net::Handle, pump::Pump};
 //!
 //! // Ready stream needed (TCP-connected, TLS-negociated, EHLO consumed)
 //! let mut stream = TcpStream::connect("localhost:25").unwrap();
@@ -70,7 +70,7 @@ use crate::{
     rfc5321::{SmtpEhloDomain, ehlo::SmtpEhloError},
     send::SmtpCommandSendError,
 };
-use pimalaya_coroutine::{io::Io, net::Handle};
+use io_free::{io::Io, net::Handle};
 
 /// The SASL mechanism name as it appears on the wire.
 pub const ANONYMOUS: &str = "ANONYMOUS";
@@ -222,7 +222,7 @@ mod tests {
         sasl::auth_anonymous::*,
         send::SmtpCommandSendError,
     };
-    use pimalaya_coroutine::io::Io;
+    use io_free::io::Io;
 
     const TRACE: Option<&str> = Some("trace@example.com");
     const IR: &[u8] = b"AUTH ANONYMOUS dHJhY2VAZXhhbXBsZS5jb20=\r\n";

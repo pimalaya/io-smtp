@@ -14,7 +14,7 @@
 //!     coroutine::{Smtp, SmtpReply, SmtpYield},
 //!     rfc5321::data::smtp_data,
 //! };
-//! use pimalaya_coroutine::{buffer::ReadBuffer, io::Io, net::Handle, pump::Pump};
+//! use io_free::{buffer::ReadBuffer, io::Io, net::Handle, pump::Pump};
 //!
 //! // Ready stream needed (TCP-connected, TLS-negociated, MAIL/RCPT done)
 //! let mut stream = TcpStream::connect("localhost:25").unwrap();
@@ -53,7 +53,7 @@ use crate::{
     scan::position,
     send::{SmtpCommandSendError, response_read, smtp_command_send},
 };
-use pimalaya_coroutine::{
+use io_free::{
     io::{Io, WRITE_CHUNK},
     net::Handle,
 };
@@ -320,7 +320,7 @@ mod tests {
         rfc5321::data::*,
         send::SmtpCommandSendError,
     };
-    use pimalaya_coroutine::{
+    use io_free::{
         buffer::ReadBuffer,
         io::{Io, WRITE_CHUNK},
         net::{NetError, NetWrite},

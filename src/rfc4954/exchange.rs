@@ -19,7 +19,7 @@ use crate::{
     },
     send::{SmtpCommandSendError, smtp_command_send_owned},
 };
-use pimalaya_coroutine::{io::Io, net::Handle};
+use io_free::{io::Io, net::Handle};
 
 /// Resumes a mechanism, returning the payload it wants written.
 pub(crate) fn sasl_resume<M, E>(mechanism: &mut M, arg: SaslArg<'_>) -> Result<Option<Vec<u8>>, E>

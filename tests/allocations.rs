@@ -11,6 +11,12 @@ use std::{
     pin::pin,
 };
 
+use io_free::{
+    buffer::{HostBuffers, ReadBuffer},
+    io::{Io, WRITE_CHUNK},
+    net::Handle,
+    pump::Pump,
+};
 use io_smtp::{
     coroutine::{Smtp, SmtpReply, SmtpYield},
     rfc5321::{
@@ -21,12 +27,6 @@ use io_smtp::{
         auth_login::{SmtpAuthLoginOptions, smtp_auth_login},
         auth_plain::{SmtpAuthPlainOptions, smtp_auth_plain},
     },
-};
-use pimalaya_coroutine::{
-    buffer::{HostBuffers, ReadBuffer},
-    io::{Io, WRITE_CHUNK},
-    net::Handle,
-    pump::Pump,
 };
 use secrecy::SecretString;
 

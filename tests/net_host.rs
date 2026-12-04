@@ -15,13 +15,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use io_smtp::client::NetHost;
-use pimalaya_coroutine::{
+use io_free::{
     buffer::ReadBuffers,
     io::Io,
     net::{Net, NetEndpoint, NetError},
     pump::Pump,
 };
+use io_smtp::client::NetHost;
 
 /// What the read with a timeout gave, how long it took, and what the read
 /// without one gave after it.

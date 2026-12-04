@@ -16,7 +16,7 @@
 //!     coroutine::{Smtp, SmtpReply, SmtpYield},
 //!     rfc3207::starttls::smtp_start_tls,
 //! };
-//! use pimalaya_coroutine::{buffer::ReadBuffer, io::Io, net::Handle, pump::Pump};
+//! use io_free::{buffer::ReadBuffer, io::Io, net::Handle, pump::Pump};
 //!
 //! // Ready stream needed (TCP-connected, plain SMTP, greeting + EHLO done)
 //! let mut stream = TcpStream::connect("localhost:25").unwrap();
@@ -56,7 +56,7 @@ use crate::{
     rfc5321::SmtpReplyCode,
     send::{SmtpCommandSendError, response_read},
 };
-use pimalaya_coroutine::{io::Io, net::Handle};
+use io_free::{io::Io, net::Handle};
 
 /// Failure causes during the SMTP STARTTLS handshake.
 #[derive(Clone, Debug)]
@@ -153,7 +153,7 @@ mod tests {
         rfc3207::starttls::*,
         send::{SMTP_MAX_REPLY_LEN, SmtpCommandSendError},
     };
-    use pimalaya_coroutine::{
+    use io_free::{
         buffer::{HostBuffers, ReadBuffer},
         io::Io,
         net::NetError,

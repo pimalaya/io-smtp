@@ -14,7 +14,7 @@
 //!     coroutine::{Smtp, SmtpReply, SmtpYield},
 //!     rfc5321::{SmtpEhloDomain, ehlo::smtp_ehlo},
 //! };
-//! use pimalaya_coroutine::{buffer::ReadBuffer, io::Io, net::Handle, pump::Pump};
+//! use io_free::{buffer::ReadBuffer, io::Io, net::Handle, pump::Pump};
 //!
 //! // Ready stream needed (TCP-connected, TLS-negociated, greeting consumed)
 //! let mut stream = TcpStream::connect("localhost:25").unwrap();
@@ -59,7 +59,7 @@ use crate::{
     rfc5321::{SmtpEhloDomain, SmtpEhloResponse, SmtpReplyCode},
     send::{SmtpCommandSendError, response_read},
 };
-use pimalaya_coroutine::{
+use io_free::{
     io::Io,
     net::{Handle, NetError},
 };
@@ -176,7 +176,7 @@ mod tests {
         rfc5321::{SmtpEhloDomain, ehlo::*},
         send::SMTP_MAX_REPLY_LEN,
     };
-    use pimalaya_coroutine::{io::Io, net::NetError};
+    use io_free::{io::Io, net::NetError};
 
     fn ehlo_domain() -> SmtpEhloDomain<'static> {
         SmtpEhloDomain::try_from("example.com").unwrap()

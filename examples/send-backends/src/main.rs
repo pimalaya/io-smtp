@@ -28,7 +28,7 @@ use io_smtp::{
     rfc5321::{SmtpEhloDomain, quit::smtp_quit},
     session::{SmtpSessionOpenOptions, SmtpSessionTransport, smtp_session_open},
 };
-use pimalaya_coroutine::{buffer::*, capability, io::*, process::*, pump::*, vocab, vocab::*};
+use io_free::{buffer::*, capability, io::*, process::*, pump::*, vocab, vocab::*};
 #[cfg(feature = "smtp")]
 use secrecy::SecretString;
 #[cfg(feature = "smtp")]
@@ -132,7 +132,7 @@ where
 vocab! {
     App, AppYield, AppReply {
         #[cfg(feature = "smtp")]
-        Net(group pimalaya_coroutine::net_group),
+        Net(group io_free::net_group),
         #[cfg(any(feature = "smtp", feature = "sendmail"))]
         Exec(ProcessExec),
     }

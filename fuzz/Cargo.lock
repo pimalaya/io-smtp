@@ -195,6 +195,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "io-free"
+version = "0.1.0"
+
+[[package]]
 name = "io-sasl"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -218,9 +222,9 @@ dependencies = [
  "bounded-static",
  "bounded-static-derive",
  "chumsky",
+ "io-free",
  "io-sasl",
  "log",
- "pimalaya-coroutine",
  "secrecy",
 ]
 
@@ -229,10 +233,10 @@ name = "io-smtp-fuzz"
 version = "0.0.0"
 dependencies = [
  "arbitrary",
+ "io-free",
  "io-sasl",
  "io-smtp",
  "libfuzzer-sys",
- "pimalaya-coroutine",
  "secrecy",
 ]
 
@@ -277,10 +281,6 @@ dependencies = [
  "digest",
  "hmac",
 ]
-
-[[package]]
-name = "pimalaya-coroutine"
-version = "0.1.0"
 
 [[package]]
 name = "proc-macro2"

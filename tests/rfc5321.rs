@@ -7,11 +7,11 @@
 
 use std::pin::pin;
 
+use io_free::{buffer::*, io::*, net::*, pump::*};
 use io_smtp::{
     coroutine::*,
     rfc5321::{SmtpEhloDomain, ehlo::*, greeting::*, noop::*, quit::*, rset::*},
 };
-use pimalaya_coroutine::{buffer::*, io::*, net::*, pump::*};
 
 /// The stream every coroutine of these tests runs on.
 const HANDLE: Handle = Handle(0);

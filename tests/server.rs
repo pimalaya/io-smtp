@@ -723,6 +723,7 @@ fn auth_can_be_disabled() {
 mod client {
     use std::pin::pin;
 
+    use io_free::{buffer::*, io::*, net::*, pump::*};
     use io_sasl::rfc4616::plain::SaslPlainCreds;
     use io_smtp::{
         coroutine::*,
@@ -731,7 +732,6 @@ mod client {
         server::session::*,
         session::{SmtpSessionOpenOptions, SmtpSessionTransport, smtp_session_open},
     };
-    use pimalaya_coroutine::{buffer::*, io::*, net::*, pump::*};
     use secrecy::ExposeSecret;
 
     use crate::{Harness, config, reply};

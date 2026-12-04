@@ -13,7 +13,7 @@
 //!     coroutine::{Smtp, SmtpReply, SmtpYield},
 //!     rfc5321::noop::smtp_noop,
 //! };
-//! use pimalaya_coroutine::{buffer::ReadBuffer, io::Io, net::Handle, pump::Pump};
+//! use io_free::{buffer::ReadBuffer, io::Io, net::Handle, pump::Pump};
 //!
 //! // Ready stream needed (TCP-connected, TLS-negociated, SMTP-handshaked)
 //! let mut stream = TcpStream::connect("localhost:25").unwrap();
@@ -51,7 +51,7 @@ use crate::{
     rfc5321::{SmtpReplyCode, SmtpString},
     send::{SmtpCommandSendError, smtp_command_send},
 };
-use pimalaya_coroutine::{io::Io, net::Handle};
+use io_free::{io::Io, net::Handle};
 
 /// The NOOP command (RFC 5321 §4.1.1.9).
 pub struct SmtpNoopCommand<'a> {
@@ -137,7 +137,7 @@ mod tests {
         rfc5321::noop::*,
         send::SmtpCommandSendError,
     };
-    use pimalaya_coroutine::io::Io;
+    use io_free::io::Io;
 
     #[test]
     fn success_returns_ok() {

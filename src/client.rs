@@ -53,7 +53,7 @@ use crate::{
     send::SMTP_MAX_REPLY_LEN,
     session::*,
 };
-use pimalaya_coroutine::{buffer::*, io::*, net::*, pump::*, vocab::Yields};
+use io_free::{buffer::*, io::*, net::*, pump::*, vocab::Yields};
 
 #[cfg(any(
     feature = "rustls-aws",

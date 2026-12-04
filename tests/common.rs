@@ -19,6 +19,7 @@ use std::{
 };
 
 use bounded_static::IntoBoundedStatic;
+use io_free::{buffer::*, io::*, net::*, pump::*};
 use io_sasl::mechanism::Sasl;
 use io_smtp::{
     client::{SmtpClient, SmtpClientStd, SmtpClientStdConnectOptions},
@@ -39,7 +40,6 @@ use io_smtp::{
     send::SMTP_MAX_REPLY_LEN,
     session::SmtpSessionOpenOptions,
 };
-use pimalaya_coroutine::{buffer::*, io::*, net::*, pump::*};
 use pimalaya_stream::{
     stream::{Stream, TcpConnectOptions, TlsConnectOptions},
     tls::Tls,

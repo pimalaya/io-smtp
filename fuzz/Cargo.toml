@@ -9,10 +9,10 @@ cargo-fuzz = true
 
 [dependencies]
 arbitrary = { version = "1", features = ["derive"] }
+io-free = { version = "0.1", default-features = false }
 io-sasl = { version = "0.3", default-features = false, features = ["scram"] }
 io-smtp = { path = "..", default-features = false, features = ["client", "scram", "server"] }
 libfuzzer-sys = "0.4"
-pimalaya-coroutine = { version = "0.1", default-features = false }
 secrecy = "0.10"
 
 [[bin]]
@@ -33,4 +33,4 @@ bench = false
 [workspace]
 
 [patch.crates-io]
-pimalaya-coroutine = { path = "../../coroutine" }
+io-free = { path = "../../io-free" }

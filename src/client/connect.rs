@@ -33,7 +33,7 @@ use crate::{
     rfc5321::SmtpEhloDomain,
     session::*,
 };
-use pimalaya_coroutine::{buffer::*, net::*, pump::*};
+use io_free::{buffer::*, net::*, pump::*};
 
 /// Optional settings for [`SmtpClientStd::connect`].
 ///

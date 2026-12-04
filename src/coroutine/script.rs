@@ -6,7 +6,7 @@ use core::{future::Future, pin::pin};
 
 use alloc::{format, string::String, vec::Vec};
 
-use pimalaya_coroutine::{
+use io_free::{
     buffer::ReadBuffer,
     net::{Handle, NetConnect, NetEndpoint, NetError, NetRead, NetTlsUpgrade, NetWrite},
     pump::Pump,

@@ -27,7 +27,7 @@
 //!     rfc5321::SmtpEhloDomain,
 //!     sasl::auth_plain::{SmtpAuthPlainOptions, smtp_auth_plain},
 //! };
-//! use pimalaya_coroutine::{buffer::ReadBuffer, io::Io, net::Handle, pump::Pump};
+//! use io_free::{buffer::ReadBuffer, io::Io, net::Handle, pump::Pump};
 //!
 //! // Ready stream needed (TCP-connected, TLS-negociated, EHLO consumed)
 //! let mut stream = TcpStream::connect("localhost:25").unwrap();
@@ -76,7 +76,7 @@ use crate::{
     rfc5321::{SmtpEhloDomain, ehlo::SmtpEhloError},
     send::SmtpCommandSendError,
 };
-use pimalaya_coroutine::{io::Io, net::Handle};
+use io_free::{io::Io, net::Handle};
 
 /// The SASL mechanism name as it appears on the wire.
 pub const PLAIN: &str = "PLAIN";
@@ -238,7 +238,7 @@ mod tests {
         sasl::auth_plain::*,
         send::SmtpCommandSendError,
     };
-    use pimalaya_coroutine::io::Io;
+    use io_free::io::Io;
 
     const IR: &[u8] = b"AUTH PLAIN AGFsaWNlAHNlY3JldA==\r\n";
     const NON_IR: &[u8] = b"AUTH PLAIN\r\n";

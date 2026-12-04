@@ -2,12 +2,12 @@
 //! coroutines run over, and the capabilities they ask of any other.
 //!
 //! The core itself (requests, vocabularies, driver, pump, buffers,
-//! layers) lives in [pimalaya-coroutine](pimalaya_coroutine). Every
+//! layers) lives in [io-free](io_free). Every
 //! coroutine of this crate is an `async fn` bounded by [`SmtpIo`] or
 //! [`SmtpSessionIo`], so it runs over any vocabulary holding the network
 //! requests it asks: [`Smtp`] for a host speaking SMTP only, or an
 //! application's own vocabulary declared with
-//! [`vocab!`](pimalaya_coroutine::vocab!).
+//! [`vocab!`](io_free::vocab!).
 //!
 //! Each vocabulary they run over compiles a copy of them, in the crate
 //! picking it: driving SMTP over [`Smtp`] (as the blocking client does) and
@@ -20,7 +20,7 @@
 //! use core::{future::Future, pin::Pin};
 //!
 //! use io_smtp::coroutine::Smtp;
-//! use pimalaya_coroutine::{
+//! use io_free::{
 //!     buffer::ReadBuffer,
 //!     io::Io,
 //!     net::{NetClose, NetConnect, NetRead, NetTlsUpgrade, NetWrite},
@@ -69,7 +69,7 @@
 #[cfg(all(test, feature = "client"))]
 pub(crate) mod script;
 
-use pimalaya_coroutine::{
+use io_free::{
     net::{NetConnect, NetRead, NetTlsUpgrade, NetWrite},
     vocab,
     vocab::Yields,

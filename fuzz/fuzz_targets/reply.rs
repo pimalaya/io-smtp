@@ -15,7 +15,7 @@ use io_sasl::{
     rfc5801::SaslGs2ChannelBinding,
     rfc5802::{SaslScramCreds, SaslScramOptions},
 };
-use pimalaya_coroutine::{buffer::ReadBuffer, io::Io, net::Handle, pump::Pump};
+use io_free::{buffer::ReadBuffer, io::Io, net::Handle, pump::Pump};
 use io_smtp::{coroutine::{Smtp, SmtpReply, SmtpYield}, rfc3207::starttls::smtp_start_tls, rfc4954::auth_data::{SmtpAuthData, parse_challenge}, rfc5321::{
         SmtpEhloDomain, SmtpEhloResponse, SmtpGreeting, SmtpResponse,
         ehlo::{SmtpEhloError, smtp_ehlo},

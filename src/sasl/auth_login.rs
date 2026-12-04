@@ -29,7 +29,7 @@
 //!     rfc5321::SmtpEhloDomain,
 //!     sasl::auth_login::{SmtpAuthLoginOptions, smtp_auth_login},
 //! };
-//! use pimalaya_coroutine::{buffer::ReadBuffer, io::Io, net::Handle, pump::Pump};
+//! use io_free::{buffer::ReadBuffer, io::Io, net::Handle, pump::Pump};
 //!
 //! // Ready stream needed (TCP-connected, TLS-negociated, EHLO consumed)
 //! let mut stream = TcpStream::connect("localhost:25").unwrap();
@@ -86,7 +86,7 @@ use crate::{
     rfc5321::{SmtpEhloDomain, SmtpReplyCode, SmtpResponse, ehlo::SmtpEhloError},
     send::{SmtpCommandSendError, smtp_command_send_owned},
 };
-use pimalaya_coroutine::{io::Io, net::Handle};
+use io_free::{io::Io, net::Handle};
 
 /// The SASL mechanism name as it appears on the wire.
 pub const LOGIN: &str = "LOGIN";
@@ -280,7 +280,7 @@ mod tests {
         sasl::auth_login::*,
         send::SmtpCommandSendError,
     };
-    use pimalaya_coroutine::io::Io;
+    use io_free::io::Io;
 
     const AUTH: &[u8] = b"AUTH LOGIN\r\n";
     const USERNAME_PROMPT: &[u8] = b"334 VXNlcm5hbWU6\r\n";

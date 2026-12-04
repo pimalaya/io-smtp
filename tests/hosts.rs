@@ -14,6 +14,11 @@ use std::{
     thread,
 };
 
+use io_free::{
+    buffer::ReadBuffer,
+    net::{NetConnect, NetError, NetRead, NetTlsUpgrade},
+    pump::Pump,
+};
 use io_smtp::{
     client::{SmtpClient, SmtpClientAsync, SmtpClientError, SmtpClientStd},
     coroutine::{Smtp, SmtpReply, SmtpYield},
@@ -21,11 +26,6 @@ use io_smtp::{
     rfc3207::starttls::SmtpStartTlsError,
     rfc5321::{SmtpEhloDomain, SmtpForwardPath, SmtpMailbox, SmtpReversePath, noop::SmtpNoopError},
     send::SmtpCommandSendError,
-};
-use pimalaya_coroutine::{
-    buffer::ReadBuffer,
-    net::{NetConnect, NetError, NetRead, NetTlsUpgrade},
-    pump::Pump,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -363,9 +363,9 @@ fn a_failed_read_comes_back_in_the_command_error() {
     feature = "rustls-ring",
     feature = "native-tls"
 ))]
-pimalaya_coroutine::vocab! {
+io_free::vocab! {
     Bytes, BytesYield, BytesReply {
-        Net(group pimalaya_coroutine::net_group),
+        Net(group io_free::net_group),
     }
 }
 
@@ -379,11 +379,11 @@ pimalaya_coroutine::vocab! {
 ))]
 #[test]
 fn the_shared_host_refuses_an_upgrade_naming_another_host() {
-    use io_smtp::client::NetHost;
-    use pimalaya_coroutine::{
+    use io_free::{
         io::Io,
         net::{NetEndpoint, NetError},
     };
+    use io_smtp::client::NetHost;
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -726,13 +726,13 @@ mod connect {
         process, thread,
     };
 
+    use io_free::net::NetError;
     use io_sasl::mechanism::Sasl;
     use io_smtp::{
         client::{SmtpClient, SmtpClientError, SmtpClientStd, SmtpClientStdConnectOptions},
         rfc5321::{ehlo::SmtpEhloError, greeting::SmtpGreetingGetError},
         session::{SmtpSessionOpenError, SmtpSessionOpenOptions},
     };
-    use pimalaya_coroutine::net::NetError;
     use pimalaya_stream::{
         proxy::Proxy,
         tls::{Tls, TlsServer},
@@ -998,13 +998,13 @@ mod connect {
             thread,
         };
 
-        use io_smtp::client::NetHost;
-        use pimalaya_coroutine::{
+        use io_free::{
             buffer::ReadBuffers,
             io::Io,
             net::{Handle, NetEndpoint, NetError},
             pump::Pump,
         };
+        use io_smtp::client::NetHost;
         use pimalaya_stream::tls::{Tls, TlsServer};
 
         use crate::{Bytes, BytesYield};

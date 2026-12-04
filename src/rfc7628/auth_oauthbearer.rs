@@ -27,7 +27,7 @@
 //!     rfc5321::SmtpEhloDomain,
 //!     rfc7628::auth_oauthbearer::{SmtpAuthOauthbearerOptions, smtp_auth_oauthbearer},
 //! };
-//! use pimalaya_coroutine::{buffer::ReadBuffer, io::Io, net::Handle, pump::Pump};
+//! use io_free::{buffer::ReadBuffer, io::Io, net::Handle, pump::Pump};
 //!
 //! // Ready stream needed (TCP-connected, TLS-negociated, EHLO consumed)
 //! let mut stream = TcpStream::connect("localhost:25").unwrap();
@@ -80,7 +80,7 @@ use crate::{
     rfc5321::{SmtpEhloDomain, ehlo::SmtpEhloError},
     send::SmtpCommandSendError,
 };
-use pimalaya_coroutine::{io::Io, net::Handle};
+use io_free::{io::Io, net::Handle};
 
 /// The SASL mechanism name as it appears on the wire.
 pub const OAUTHBEARER: &str = "OAUTHBEARER";
@@ -264,7 +264,7 @@ mod tests {
         rfc7628::auth_oauthbearer::*,
         send::SmtpCommandSendError,
     };
-    use pimalaya_coroutine::io::Io;
+    use io_free::io::Io;
 
     /// The GS2 header, then the host, port and token key-value pairs,
     /// each ended by `%x01`, the whole ended by another.

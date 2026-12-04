@@ -17,7 +17,7 @@ use pimalaya_stream::{
 };
 
 use crate::client;
-use pimalaya_coroutine::{buffer::*, net::*, pump::*, vocab::*};
+use io_free::{buffer::*, net::*, pump::*, vocab::*};
 
 /// The shortest read timeout a socket takes, standing for a zero one.
 const MIN_READ_TIMEOUT: Duration = Duration::from_micros(1);

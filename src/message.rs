@@ -15,7 +15,7 @@
 //!     message::{SmtpMessageSendOptions, smtp_message_send},
 //!     rfc5321::{SmtpForwardPath, SmtpMailbox, SmtpReversePath},
 //! };
-//! use pimalaya_coroutine::{buffer::ReadBuffer, io::Io, net::Handle, pump::Pump};
+//! use io_free::{buffer::ReadBuffer, io::Io, net::Handle, pump::Pump};
 //!
 //! // Ready stream needed (TCP-connected, TLS-negociated, AUTH consumed)
 //! let mut stream = TcpStream::connect("localhost:25").unwrap();
@@ -75,7 +75,7 @@ use crate::{
     },
     scan::position,
 };
-use pimalaya_coroutine::{io::Io, net::Handle};
+use io_free::{io::Io, net::Handle};
 
 const CR: u8 = b'\r';
 const LF: u8 = b'\n';
@@ -356,7 +356,7 @@ mod tests {
         rfc3461::parameter::{SmtpDsnNotify, SmtpDsnRet},
         rfc5321::{SmtpMailbox, data::SmtpDataPieces},
     };
-    use pimalaya_coroutine::{buffer::ReadBuffer, io::Io, pump::Pump};
+    use io_free::{buffer::ReadBuffer, io::Io, pump::Pump};
 
     #[test]
     fn removes_the_bcc_field_and_keeps_everything_else() {

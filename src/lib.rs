@@ -22,10 +22,10 @@
 //! ## The coroutine contract
 //!
 //! Every client coroutine is an `async fn` taking a vocabulary token
-//! ([`pimalaya_coroutine::io::Io`]) and a stream handle
-//! ([`pimalaya_coroutine::net::Handle`]). Each request it awaits (read, write,
+//! ([`io_free::io::Io`]) and a stream handle
+//! ([`io_free::net::Handle`]). Each request it awaits (read, write,
 //! connect, TLS upgrade) suspends it until its host answers. A host
-//! drives any coroutine with a [`pimalaya_coroutine::pump::Pump`]: it receives
+//! drives any coroutine with a [`io_free::pump::Pump`]: it receives
 //! each request, performs it with its own streams (std, tokio, anything
 //! else) and answers it. Reads land in the host's buffers, bounded by a
 //! limit the host sets, and the coroutine parses them in place. Each

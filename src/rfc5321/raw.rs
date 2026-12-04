@@ -22,7 +22,7 @@
 //!     coroutine::{Smtp, SmtpReply, SmtpYield},
 //!     rfc5321::raw::smtp_raw,
 //! };
-//! use pimalaya_coroutine::{buffer::ReadBuffer, io::Io, net::Handle, pump::Pump};
+//! use io_free::{buffer::ReadBuffer, io::Io, net::Handle, pump::Pump};
 //!
 //! // Ready stream needed (TCP-connected, TLS-negociated, SMTP-handshaked)
 //! let mut stream = TcpStream::connect("localhost:25").unwrap();
@@ -60,7 +60,7 @@ use crate::{
     coroutine::SmtpIo,
     send::{SmtpCommandSendError, smtp_command_send_owned},
 };
-use pimalaya_coroutine::{io::Io, net::Handle};
+use io_free::{io::Io, net::Handle};
 
 /// An arbitrary raw SMTP command line, without the trailing CRLF.
 pub struct SmtpRawCommand<'a> {
@@ -147,7 +147,7 @@ mod tests {
         rfc5321::raw::*,
         send::SmtpCommandSendError,
     };
-    use pimalaya_coroutine::io::Io;
+    use io_free::io::Io;
 
     #[test]
     fn success_returns_reply() {

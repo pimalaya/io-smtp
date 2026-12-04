@@ -15,7 +15,7 @@
 //!     coroutine::{Smtp, SmtpReply, SmtpYield},
 //!     rfc5321::{SmtpDomain, helo::smtp_helo},
 //! };
-//! use pimalaya_coroutine::{buffer::ReadBuffer, io::Io, net::Handle, pump::Pump};
+//! use io_free::{buffer::ReadBuffer, io::Io, net::Handle, pump::Pump};
 //!
 //! // Ready stream needed (TCP-connected, TLS-negociated, greeting consumed)
 //! let mut stream = TcpStream::connect("localhost:25").unwrap();
@@ -54,7 +54,7 @@ use crate::{
     rfc5321::{SmtpDomain, SmtpReplyCode},
     send::{SmtpCommandSendError, smtp_command_send_owned},
 };
-use pimalaya_coroutine::{io::Io, net::Handle};
+use io_free::{io::Io, net::Handle};
 
 /// The HELO command (RFC 5321 §4.1.1.1).
 pub struct SmtpHeloCommand<'a> {
@@ -144,7 +144,7 @@ mod tests {
         rfc5321::{SmtpDomain, helo::*},
         send::SmtpCommandSendError,
     };
-    use pimalaya_coroutine::io::Io;
+    use io_free::io::Io;
 
     fn domain() -> SmtpDomain<'static> {
         SmtpDomain::try_from("example.com").unwrap()

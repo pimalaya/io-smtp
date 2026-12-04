@@ -9,6 +9,12 @@ use std::{
     pin::{Pin, pin},
 };
 
+use io_free::{
+    buffer::{HostBuffers, ReadBuffer, ReadBufferFull},
+    io::Io,
+    net::*,
+    pump::Pump,
+};
 use io_sasl::mechanism::Sasl;
 use io_smtp::{
     coroutine::{Smtp, SmtpReply, SmtpSessionIo, SmtpYield},
@@ -17,12 +23,6 @@ use io_smtp::{
     session::{
         SmtpSessionOpenError, SmtpSessionOpenOptions, SmtpSessionTransport, smtp_session_open,
     },
-};
-use pimalaya_coroutine::{
-    buffer::{HostBuffers, ReadBuffer, ReadBufferFull},
-    io::Io,
-    net::*,
-    pump::Pump,
 };
 
 const IO: Io<Smtp> = Io::new();

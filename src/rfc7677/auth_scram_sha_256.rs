@@ -34,7 +34,7 @@
 //!     rfc5321::SmtpEhloDomain,
 //!     rfc7677::auth_scram_sha_256::{SmtpAuthScramSha256Options, smtp_auth_scram_sha256},
 //! };
-//! use pimalaya_coroutine::{buffer::ReadBuffer, io::Io, net::Handle, pump::Pump};
+//! use io_free::{buffer::ReadBuffer, io::Io, net::Handle, pump::Pump};
 //!
 //! // Ready stream needed (TCP-connected, TLS-negociated, EHLO consumed)
 //! let mut stream = TcpStream::connect("localhost:25").unwrap();
@@ -96,7 +96,7 @@ use crate::{
     rfc5321::{SmtpEhloDomain, SmtpReplyCode, ehlo::SmtpEhloError},
     send::{SmtpCommandSendError, smtp_command_send_owned},
 };
-use pimalaya_coroutine::{io::Io, net::Handle};
+use io_free::{io::Io, net::Handle};
 
 /// The SASL mechanism name as it appears on the wire.
 pub const SCRAM_SHA_256: &str = "SCRAM-SHA-256";
@@ -314,7 +314,7 @@ mod tests {
         rfc7677::auth_scram_sha_256::*,
         send::SmtpCommandSendError,
     };
-    use pimalaya_coroutine::io::Io;
+    use io_free::io::Io;
 
     type HmacSha256 = Hmac<Sha256>;
 

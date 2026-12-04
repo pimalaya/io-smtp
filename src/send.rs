@@ -14,7 +14,7 @@ use crate::{
     rfc5321::SmtpResponse,
     utils::{escape_byte_string, parsers::format_rich_errors},
 };
-use pimalaya_coroutine::{
+use io_free::{
     io::Io,
     net::{Handle, NetError},
 };
@@ -212,7 +212,7 @@ mod tests {
     };
     use core::{error::Error, fmt};
 
-    use pimalaya_coroutine::{io::Io, net::NetError};
+    use io_free::{io::Io, net::NetError};
 
     /// Each line is 64 bytes long, what the scripted host's first read
     /// takes at most.

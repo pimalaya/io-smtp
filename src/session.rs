@@ -35,7 +35,7 @@
 //!     rfc5321::SmtpEhloDomain,
 //!     session::{SmtpSessionOpenOptions, SmtpSessionTransport, smtp_session_open},
 //! };
-//! use pimalaya_coroutine::{
+//! use io_free::{
 //!     buffer::ReadBuffer,
 //!     io::Io,
 //!     net::{Handle, NetEndpoint},
@@ -112,7 +112,7 @@ use crate::{
     rfc7628::auth_oauthbearer::*,
     sasl::{auth_anonymous::*, auth_login::*, auth_plain::*, auth_xoauth2::*},
 };
-use pimalaya_coroutine::{
+use io_free::{
     io::Io,
     net::{Handle, NetEndpoint, NetError},
 };
@@ -556,7 +556,7 @@ mod tests {
         },
         session::*,
     };
-    use pimalaya_coroutine::{
+    use io_free::{
         io::Io,
         net::{NetEndpoint, NetError},
     };

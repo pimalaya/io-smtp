@@ -10,13 +10,13 @@ use std::{
     sync::{Mutex, Once},
 };
 
+use io_free::{buffer::ReadBuffer, io::Io, net::Handle, pump::Pump};
 use io_smtp::{
     coroutine::{Smtp, SmtpReply, SmtpYield},
     rfc3207::starttls::smtp_start_tls,
     rfc5321::noop::smtp_noop,
 };
 use log::{LevelFilter, Log, Metadata, Record};
-use pimalaya_coroutine::{buffer::ReadBuffer, io::Io, net::Handle, pump::Pump};
 
 /// Keeps what follows `bytes: ` in the records of io-smtp.
 struct Capture(Mutex<Vec<String>>);

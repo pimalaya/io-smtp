@@ -16,8 +16,8 @@ use std::{
     sync::Arc,
 };
 
+use io_free::{buffer::*, io::*, net::*, pump::*};
 use io_smtp::{coroutine::*, rfc5321::greeting::smtp_greeting_get};
-use pimalaya_coroutine::{buffer::*, io::*, net::*, pump::*};
 use rustls::{ClientConfig, ClientConnection, StreamOwned, crypto::ring, pki_types::ServerName};
 use rustls_platform_verifier::ConfigVerifierExt;
 

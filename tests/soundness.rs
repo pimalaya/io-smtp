@@ -1,6 +1,6 @@
 //! Whole SMTP sessions under Miri, every request borrowing and every
 //! read split, driven directly and through a layer. The core's own misuse
-//! tests live in pimalaya-coroutine.
+//! tests live in io-free.
 //!
 //! ```sh
 //! cargo miri test --no-default-features --features client --test soundness
@@ -13,6 +13,7 @@ use std::{
     pin::{Pin, pin},
 };
 
+use io_free::{buffer::ReadBuffer, io::Io, net::*, pump::Pump, vocab};
 use io_sasl::mechanism::Sasl;
 use io_smtp::{
     coroutine::{Smtp, SmtpSessionIo},
@@ -20,7 +21,6 @@ use io_smtp::{
     rfc5321::{SmtpEhloDomain, SmtpForwardPath, SmtpMailbox, SmtpReversePath, quit::smtp_quit},
     session::{SmtpSessionOpenOptions, SmtpSessionTransport, smtp_session_open},
 };
-use pimalaya_coroutine::{buffer::ReadBuffer, io::Io, net::*, pump::Pump, vocab};
 
 vocab! {
     Wire, WireYield, WireReply {

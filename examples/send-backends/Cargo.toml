@@ -11,11 +11,11 @@ smtp = ["io-smtp/rustls-ring", "dep:io-sasl", "dep:secrecy", "dep:url"]
 sendmail = []
 
 [dependencies]
+io-free = { version = "0.1", default-features = false }
 io-sasl = { version = "0.3", default-features = false, optional = true }
 io-smtp = { path = "../..", default-features = false, features = ["client"] }
-pimalaya-coroutine = { version = "0.1", default-features = false }
 secrecy = { version = "0.10", default-features = false, optional = true }
 url = { version = "2", optional = true }
 
 [patch.crates-io]
-pimalaya-coroutine = { path = "../../../coroutine" }
+io-free = { path = "../../../io-free" }

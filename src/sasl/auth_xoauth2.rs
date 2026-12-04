@@ -29,7 +29,7 @@
 //!     rfc5321::SmtpEhloDomain,
 //!     sasl::auth_xoauth2::{SmtpAuthXoauth2Options, smtp_auth_xoauth2},
 //! };
-//! use pimalaya_coroutine::{buffer::ReadBuffer, io::Io, net::Handle, pump::Pump};
+//! use io_free::{buffer::ReadBuffer, io::Io, net::Handle, pump::Pump};
 //!
 //! // Ready stream needed (TCP-connected, TLS-negociated, EHLO consumed)
 //! let mut stream = TcpStream::connect("localhost:25").unwrap();
@@ -81,7 +81,7 @@ use crate::{
     rfc5321::{SmtpEhloDomain, ehlo::SmtpEhloError},
     send::SmtpCommandSendError,
 };
-use pimalaya_coroutine::{io::Io, net::Handle};
+use io_free::{io::Io, net::Handle};
 
 /// The SASL mechanism name as it appears on the wire.
 pub const XOAUTH2: &str = "XOAUTH2";
@@ -258,7 +258,7 @@ mod tests {
         sasl::auth_xoauth2::*,
         send::SmtpCommandSendError,
     };
-    use pimalaya_coroutine::io::Io;
+    use io_free::io::Io;
 
     /// `user=alice@example.com^Aauth=Bearer ya29.tokenvalue^A^A`, base64
     /// encoded.

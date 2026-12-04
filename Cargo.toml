@@ -80,13 +80,13 @@ base64-codec = { version = "0.1", default-features = false, features = ["alloc"]
 bounded-static = { version = "0.8", default-features = false, features = ["alloc"] }
 bounded-static-derive = { version = "0.8", default-features = false }
 chumsky = { version = "0.13", default-features = false }
+io-free = { version = "0.1", default-features = false }
 io-sasl = { version = "0.3", default-features = false }
 log = { version = "0.4", default-features = false }
-pimalaya-coroutine = { version = "0.1", default-features = false }
 pimalaya-stream = { version = "0.4", default-features = false, optional = true }
 rand = { version = "0.10", default-features = false, features = ["thread_rng"], optional = true }
 secrecy = { version = "0.10", default-features = false }
 url = { version = "2", default-features = false, optional = true }
 
 [patch.crates-io]
-pimalaya-coroutine = { path = "../coroutine" }
+io-free = { path = "../io-free" }
