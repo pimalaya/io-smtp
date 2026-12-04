@@ -80,7 +80,7 @@ change: flat-io-feasibility
 
 - [ ] Rerun the bench workspace (in-memory 2 KiB, 10 MiB, TCP) on the current design, master as baseline
 - [ ] Measure `size_of` of the largest futures (`session_open`, `message_send`, the business send)
-- [ ] Binary size and clean build time of an application with two vocabularies
+- [ ] Binary size and clean build time of an application with two vocabularies. Size measured (2026-12-04, night audit finding 13, minimal sender: TCP, EHLO, AUTH PLAIN, one message, QUIT, stripped release): over `Smtp` 38688 LLVM IR lines and 894760 bytes; over `Smtp` and an application vocabulary 65386 lines and 968216 bytes, the coroutines compiled once per vocabulary; over `Smtp` and, for the application, `Smtp` inside a layer forwarding into its vocabulary 42031 lines and 907824 bytes. The rule (one vocabulary per protocol per binary, `Smtp` inside a forwarding layer when the binary already drives it) is in src/coroutine.rs and the core's vocabulary spec (pimalaya-coroutine cairn log 2026-12-04-one-copy-per-vocabulary). Build time not measured
 - [ ] Build the core for a `no_std` target (thumbv7em-none-eabihf, alloc only)
 
 ## Verdict

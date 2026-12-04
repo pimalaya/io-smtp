@@ -9,6 +9,60 @@
 //! application's own vocabulary declared with
 //! [`vocab!`](pimalaya_coroutine::vocab!).
 //!
+//! Each vocabulary they run over compiles a copy of them, in the crate
+//! picking it: driving SMTP over [`Smtp`] (as the blocking client does) and
+//! over an application vocabulary in one binary nearly doubles its SMTP
+//! code. Such a binary keeps the session on [`Smtp`], inside a layer
+//! forwarding every request into its own vocabulary, for a fraction of
+//! that cost:
+//!
+//! ```
+//! use core::{future::Future, pin::Pin};
+//!
+//! use io_smtp::coroutine::Smtp;
+//! use pimalaya_coroutine::{
+//!     buffer::ReadBuffer,
+//!     io::Io,
+//!     net::{NetClose, NetConnect, NetRead, NetTlsUpgrade, NetWrite},
+//!     pump::Pump,
+//!     vocab,
+//! };
+//!
+//! vocab! {
+//!     App, AppYield, AppReply {
+//!         Read(NetRead),
+//!         Write(NetWrite),
+//!         Connect(NetConnect),
+//!         TlsUpgrade(NetTlsUpgrade),
+//!         Close(NetClose),
+//!     }
+//! }
+//!
+//! /// Runs an SMTP coroutine over [`Smtp`], under the host of `App`, over a
+//! /// buffer lent for the stream's life.
+//! async fn smtp_over_app<F>(
+//!     io: Io<App>,
+//!     smtp: Pin<&mut F>,
+//!     buffer: &mut ReadBuffer,
+//! ) -> F::Output
+//! where
+//!     F: Future,
+//! {
+//!     let mut pump = Pump::<Smtp, _, _>::new(smtp, buffer);
+//!
+//!     while let Some((ask, answer)) = pump.resume() {
+//!         ask.forward(io, answer).await;
+//!     }
+//!
+//!     pump.output()
+//! }
+//! # fn main() {}
+//! ```
+//!
+//! With no [`Smtp`] elsewhere in the binary, running over the application
+//! vocabulary directly is cheaper: the layer adds its own pump and copies
+//! each read into its buffer.
+//!
 //! [`SmtpCoroutineState`] is the state of the server session, still a
 //! hand-written state machine.
 
