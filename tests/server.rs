@@ -402,6 +402,103 @@ fn an_oversized_message_is_read_to_its_end_then_refused() {
     assert!(smtp.seen.messages.is_empty());
 }
 
+/// A peer picks its read length so that doubling the message buffer
+/// would overshoot the cap: 256 reads of 4095 bytes, then one more byte
+/// and the end of data, stay below a 1 MiB cap, yet would end in a buffer
+/// of 2 MiB.
+#[test]
+fn a_message_below_the_cap_holds_no_more_than_the_cap() {
+    let max = 1024 * 1024;
+    let config = SmtpServerConfig {
+        max_message_size: max,
+        ..config()
+    };
+    let mut smtp = Harness::new(SmtpServerMode::Smtp, config);
+    smtp.feed(b"EHLO a\r\nMAIL FROM:<a@b.c>\r\nRCPT TO:<d@e.f>\r\nDATA\r\n");
+
+    for _ in 0..256 {
+        smtp.feed(&[b'x'; 4095]);
+    }
+
+    smtp.feed(b"x\r\n.\r\n");
+
+    let data = &smtp.seen.messages[0].1;
+    assert_eq!(data.len(), 256 * 4095 + 3);
+    assert!(data.capacity() as u64 <= max, "{}", data.capacity());
+}
+
+/// The message a byte-by-byte reader takes from `data`, what follows
+/// DATA: a dot opening a line dropped, a line opening after CRLF only,
+/// up to the `.` line.
+fn unstuff(data: &[u8]) -> Vec<u8> {
+    let mut message = Vec::new();
+    let mut line_start = true;
+    let mut cr = false;
+    let mut i = 0;
+
+    loop {
+        if line_start {
+            if data[i..].starts_with(b".\r\n") {
+                return message;
+            }
+
+            if data[i] == b'.' {
+                i += 1;
+                cr = false;
+            }
+        }
+
+        let b = data[i];
+        message.push(b);
+        line_start = b == b'\n' && cr;
+        cr = b == b'\r';
+        i += 1;
+    }
+}
+
+/// Seeded bodies of `a`, dots, CR, LF and CRLF, fed in reads of 1 to
+/// 40 bytes, received as [`unstuff`] reads them.
+#[test]
+fn random_bodies_in_random_reads_match_a_byte_by_byte_reader() {
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state as usize
+    };
+
+    for _ in 0..3000 {
+        let mut stream = b"EHLO a\r\nMAIL FROM:<a@b.c>\r\nRCPT TO:<d@e.f>\r\nDATA\r\n".to_vec();
+        let start = stream.len();
+
+        for _ in 0..next() % 200 {
+            let piece: &[u8] = match next() % 16 {
+                0 => b"\r",
+                1 => b"\n",
+                2..=4 => b".",
+                5..=8 => b"\r\n",
+                _ => b"a",
+            };
+            stream.extend_from_slice(piece);
+        }
+
+        stream.extend_from_slice(b"\r\n.\r\n");
+        let expected = unstuff(&stream[start..]);
+        let mut smtp = Harness::new(SmtpServerMode::Smtp, config());
+        let mut rest = stream.as_slice();
+
+        while !rest.is_empty() {
+            let n = (next() % 40 + 1).min(rest.len());
+            smtp.feed(&rest[..n]);
+            rest = &rest[n..];
+        }
+
+        assert_eq!(smtp.seen.messages.len(), 1, "{stream:?}");
+        assert_eq!(smtp.seen.messages[0].1, expected, "{stream:?}");
+    }
+}
+
 #[test]
 fn sequence_syntax_and_unknown_commands_are_refused() {
     let mut smtp = Harness::new(SmtpServerMode::Smtp, config());

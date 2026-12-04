@@ -28,7 +28,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
   The client buffers the bytes it reads from the stream, so the two are swapped together: replace the stream with `set_stream`, which drops the bytes read from the old one, and reach it with `stream_mut`. `client.stream.as_any_mut()` becomes `client.stream_mut().as_any_mut()`.
 
+- Changed the server DATA reader to append runs of lines at once, only a line ending followed by a dot or by the end of the read stopping a run: about 39% fewer instructions for a 10 MiB message read in 16 KiB pieces.
+
 ### Fixed
+
+- Fixed the server message buffer growing past the size cap: it doubled as `Vec` does, so a peer choosing its read lengths could end a message just under the cap in a buffer of almost twice the cap (50 MiB under the default 25 MiB). It now grows up to the cap at most.
 
 - Fixed `server::session::SmtpServerSession` keeping a plaintext AUTH identity across the STARTTLS upgrade (RFC 3207 4.2): a man in the middle authenticating as himself before forwarding STARTTLS had the client's messages over TLS carry his identity.
 

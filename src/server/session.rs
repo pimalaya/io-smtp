@@ -303,6 +303,27 @@ struct Data {
     cr: bool,
 }
 
+impl Data {
+    /// Appends `chunk` to the message, doubling the buffer as `Vec`
+    /// does but never past `max` bytes (no cap when 0), so that a
+    /// message under the cap holds at most the cap, whatever the
+    /// lengths of the reads.
+    fn append(&mut self, chunk: &[u8], max: u64) {
+        let need = self.bytes.len() + chunk.len();
+
+        if need > self.bytes.capacity() {
+            let max = match usize::try_from(max) {
+                Ok(0) | Err(_) => usize::MAX,
+                Ok(max) => max,
+            };
+            let capacity = self.bytes.capacity().saturating_mul(2).min(max).max(need);
+            self.bytes.reserve_exact(capacity - self.bytes.len());
+        }
+
+        self.bytes.extend_from_slice(chunk);
+    }
+}
+
 enum Line {
     Complete(usize, usize),
     TooLong,
@@ -607,6 +628,10 @@ impl SmtpServerSession {
     }
 
     /// Reads message data, returning whether the terminator was found.
+    ///
+    /// Lines go in runs: only a line ending followed by a dot or by the
+    /// end of the input stops one, the dot being the only line start
+    /// that needs a look.
     fn read_data(&mut self) -> bool {
         let max = self.config.max_message_size;
         let Phase::ReadData(data) = &mut self.phase else {
@@ -631,11 +656,28 @@ impl SmtpServerSession {
                 continue;
             }
 
-            let (chunk, line_end) = match position(rest, |b| b == b'\n') {
-                Some(0) => (&rest[..1], data.cr),
-                Some(i) => (&rest[..=i], rest[i - 1] == b'\r'),
-                None => (rest, false),
+            let mut len = 0;
+
+            let line_end = loop {
+                let Some(i) = position(&rest[len..], |b| b == b'\n') else {
+                    len = rest.len();
+                    break false;
+                };
+
+                let i = len + i;
+                len = i + 1;
+
+                let line_end = match i {
+                    0 => data.cr,
+                    i => rest[i - 1] == b'\r',
+                };
+
+                if line_end && rest.get(len).is_none_or(|&b| b == b'.') {
+                    break true;
+                }
             };
+
+            let chunk = &rest[..len];
 
             if chunk.is_empty() {
                 return false;
@@ -649,7 +691,7 @@ impl SmtpServerSession {
             }
 
             if !data.too_big {
-                data.bytes.extend_from_slice(chunk);
+                data.append(chunk, max);
             }
 
             self.pos += chunk.len();
