@@ -1,7 +1,6 @@
 //! Base coroutine that every higher-level SMTP coroutine delegates
-//! to: writes a command, reads the reply in the host's buffer, and
-//! feeds it through [`SmtpResponse::is_complete`] /
-//! [`SmtpResponse::parse`].
+//! to: writes a command, reads the reply in the host's buffer up to its
+//! last line, and feeds it through [`SmtpResponse::parse`].
 
 use alloc::string::String;
 
@@ -64,37 +63,42 @@ pub async fn smtp_command_send<V: SmtpIo>(
     io.write(handle, command).await?;
     debug!("command sent, awaiting response");
 
-    let response = response_read(io, handle, SmtpResponse::is_complete).await?;
+    let response = response_read(io, handle).await?;
     debug!("response parsed");
     trace!("{response:?}");
 
     Ok(response)
 }
 
-/// Reads one reply in the host's buffer, `is_complete` telling when it
-/// ended, and parses it.
+/// Reads one reply in the host's buffer and parses it.
+///
+/// Only the bytes up to the end of the first complete reply are consumed
+/// and parsed, [`SMTP_MAX_REPLY_LEN`] bounding that reply alone. The
+/// bytes past it stay unread in the host's buffer for the next reader,
+/// so a reply ends the same whatever reads the server's bytes came in.
 pub(crate) async fn response_read<V: SmtpIo>(
     io: Io<V>,
     handle: Handle,
-    is_complete: fn(&[u8]) -> bool,
 ) -> Result<SmtpResponse<'static>, SmtpCommandSendError> {
     let read = io.read_until(handle, |mut view| {
         let data = view.data();
         trace!("unread bytes: {}", escape_byte_string(data));
 
-        if data.len() > SMTP_MAX_REPLY_LEN {
-            let err = SmtpCommandSendError::TooLarge(SMTP_MAX_REPLY_LEN);
-            return Some(Err(err));
-        }
+        let window = &data[..data.len().min(SMTP_MAX_REPLY_LEN)];
 
-        if !is_complete(data) {
+        let Some(end) = reply_end(window) else {
+            if data.len() > SMTP_MAX_REPLY_LEN {
+                let err = SmtpCommandSendError::TooLarge(SMTP_MAX_REPLY_LEN);
+                return Some(Err(err));
+            }
+
             return None;
-        }
+        };
 
-        view.consume(data.len());
+        view.consume(end);
         debug!("response complete, parsing");
 
-        Some(match SmtpResponse::parse(data) {
+        Some(match SmtpResponse::parse(&data[..end]) {
             Ok(response) => Ok(response.into_static()),
             Err(errors) => {
                 let reason = format_rich_errors(errors);
@@ -104,6 +108,30 @@ pub(crate) async fn response_read<V: SmtpIo>(
     });
 
     read.await.map_err(SmtpCommandSendError::read)?
+}
+
+/// Finds where the first complete reply ends in `buf`.
+///
+/// A reply ends at the first line whose fourth byte is a space, or that is
+/// the code alone (RFC 5321 §4.2.1); a hyphen continues it. Returns the
+/// index just past that line's CRLF, or [`None`] while the reply is still
+/// incomplete. Anything past that index arrived early: the server does not
+/// know the next command yet.
+fn reply_end(buf: &[u8]) -> Option<usize> {
+    let mut start = 0;
+
+    while let Some(rel) = buf[start..].iter().position(|&b| b == b'\n') {
+        let end = start + rel + 1;
+        let line = &buf[start..end];
+
+        if matches!(line.get(3..), Some([b' ', ..] | [b'\r', b'\n'])) {
+            return Some(end);
+        }
+
+        start = end;
+    }
+
+    None
 }
 
 #[cfg(test)]
@@ -133,6 +161,49 @@ mod tests {
             err,
             SmtpCommandSendError::TooLarge(SMTP_MAX_REPLY_LEN)
         ));
+    }
+
+    /// Two replies in one read, across two commands: each command gets
+    /// its own, the second left unread for the next command.
+    #[test]
+    fn bytes_past_the_reply_are_left_for_the_next_reader() {
+        let steps = [
+            Write(b"NOOP\r\n"),
+            Read(b"250-first\r\n250 one\r\n251 second\r\n"),
+            Write(b"NOOP\r\n"),
+        ];
+
+        let io = Io::<Smtp>::new();
+        let sends = async move {
+            let first = smtp_command_send(io, HANDLE, &[b"NOOP\r\n"]).await;
+            let second = smtp_command_send(io, HANDLE, &[b"NOOP\r\n"]).await;
+            (first, second)
+        };
+        let (first, second) = script(sends, &steps);
+
+        let first = first.unwrap();
+        assert_eq!(
+            (first.code.code(), first.message()),
+            (250, "first one".into())
+        );
+        let second = second.unwrap();
+        assert_eq!(
+            (second.code.code(), second.message()),
+            (251, "second".into())
+        );
+    }
+
+    /// The limit bounds one reply, not the bytes that arrived after it.
+    #[test]
+    fn bytes_past_the_reply_count_against_the_next_reply_only() {
+        let mut read = b"250 ok\r\n".to_vec();
+        read.extend_from_slice(&[b'x'; SMTP_MAX_REPLY_LEN]);
+        let steps = [Write(b"NOOP\r\n"), Read(&read)];
+
+        let send = smtp_command_send(Io::<Smtp>::new(), HANDLE, &[b"NOOP\r\n"]);
+        let reply = script(send, &steps).unwrap();
+
+        assert_eq!(reply.code.code(), 250);
     }
 
     /// The host's error survives whole, down to its source.

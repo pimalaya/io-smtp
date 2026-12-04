@@ -117,7 +117,7 @@ pub async fn smtp_ehlo<V: SmtpIo>(
     io.write(handle, &[&command]).await?;
     debug!("ehlo sent, awaiting response");
 
-    let response = match response_read(io, handle, SmtpEhloResponse::is_complete).await {
+    let response = match response_read(io, handle).await {
         Ok(response) => response,
         Err(SmtpCommandSendError::Eof) => return Err(SmtpEhloError::Eof),
         Err(SmtpCommandSendError::TooLarge(n)) => return Err(SmtpEhloError::TooLarge(n)),

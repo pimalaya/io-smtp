@@ -80,7 +80,7 @@ pub async fn smtp_greeting_get<V: SmtpIo>(
     io: Io<V>,
     handle: Handle,
 ) -> Result<SmtpGreeting<'static>, SmtpGreetingGetError> {
-    let response = match response_read(io, handle, SmtpGreeting::is_complete).await {
+    let response = match response_read(io, handle).await {
         Ok(response) => response,
         Err(SmtpCommandSendError::Eof) => return Err(SmtpGreetingGetError::Eof),
         Err(SmtpCommandSendError::TooLarge(n)) => return Err(SmtpGreetingGetError::TooLarge(n)),

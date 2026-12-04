@@ -19,6 +19,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
   `NetHost` no longer reads the ALPN list of its `Tls`, being shared by the sessions of several protocols: each session asks its own through `SmtpSessionOpenOptions::alpn`. `SmtpClientStd::connect` offers `session.alpn`, or `tls.rustls.alpn` when the session's list is empty, so a list configured on the TLS options keeps being offered; a caller setting `tls.rustls.alpn` (such as himalaya, through `into_tls(config.alpn)`) should move it to `SmtpSessionOpenOptions::alpn`. Both hosts refuse an upgrade naming another host than the one the stream connected to.
 
+### Fixed
+
+- Fixed the greeting, `EHLO`, `STARTTLS` and command coroutines reading the bytes past a reply as part of it.
+
+  Each now consumes and parses its reply alone, up to its last line, and leaves the bytes past it unread for the next coroutine, so a reply ends the same whatever reads the server's bytes came in. `SMTP_MAX_REPLY_LEN` bounds that reply only: early bytes after a complete reply no longer make it `TooLarge`.
+
 ## [0.10.0] - 2026-11-19
 
 ### Added

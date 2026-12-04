@@ -46,14 +46,13 @@
 
 use alloc::{string::String, vec::Vec};
 
-use log::{debug, trace};
+use log::debug;
 use thiserror::Error;
 
 use crate::{
     coroutine::SmtpIo,
-    rfc5321::{SmtpReplyCode, SmtpResponse},
-    send::{SMTP_MAX_REPLY_LEN, SmtpCommandSendError},
-    utils::{escape_byte_string, parsers::format_rich_errors},
+    rfc5321::SmtpReplyCode,
+    send::{SmtpCommandSendError, response_read},
 };
 use pimalaya_coroutine::{io::Io, net::Handle};
 
@@ -85,11 +84,9 @@ pub enum SmtpStartTlsError {
 /// Sends `STARTTLS` and reads its 220 reply, returning how many bytes
 /// the server sent past it.
 ///
-/// The reply is read here rather than through
-/// [`smtp_command_send`](crate::send::smtp_command_send), which consumes all it
-/// read: the bytes past the reply arrived early and, for STARTTLS, from
-/// an attacker (RFC 3207 §4). They stay unread in the host's buffer, and
-/// a non-zero count must refuse the upgrade.
+/// The reply is read as any other, the bytes past it left unread in the
+/// host's buffer. Here they arrived early and from an attacker (RFC 3207
+/// §4), so a non-zero count must refuse the upgrade.
 pub async fn smtp_start_tls<V: SmtpIo>(
     io: Io<V>,
     handle: Handle,
@@ -99,62 +96,16 @@ pub async fn smtp_start_tls<V: SmtpIo>(
         .map_err(SmtpCommandSendError::from)?;
     debug!("starttls sent, awaiting response");
 
-    let read = io.read_until(handle, |mut view| {
-        let data = view.data();
-        trace!("unread bytes: {}", escape_byte_string(data));
+    let response = response_read(io, handle).await?;
 
-        if data.len() > SMTP_MAX_REPLY_LEN {
-            let err = SmtpCommandSendError::TooLarge(SMTP_MAX_REPLY_LEN);
-            return Some(Err(SmtpStartTlsError::Send(err)));
-        }
-
-        let end = reply_end(data)?;
-        view.consume(end);
-        debug!("starttls response complete, parsing");
-
-        Some(match SmtpResponse::parse(&data[..end]) {
-            Ok(response) if response.code == SmtpReplyCode::SERVICE_READY => {
-                debug!("starttls accepted, ready to upgrade");
-                Ok(data.len() - end)
-            }
-            Ok(response) => {
-                let code = response.code.code();
-                let message = response.message();
-                Err(SmtpStartTlsError::Rejected { code, message })
-            }
-            Err(errors) => {
-                let reason = format_rich_errors(errors);
-                let err = SmtpCommandSendError::ParseResponse(reason);
-                Err(SmtpStartTlsError::Send(err))
-            }
-        })
-    });
-
-    read.await.map_err(SmtpCommandSendError::read)?
-}
-
-/// Finds where the first complete reply ends in `buf`.
-///
-/// A reply ends at the first line whose fourth byte is a space, or that is
-/// the code alone (RFC 5321 §4.2.1); a hyphen continues it. Returns the
-/// index just past that line's CRLF, or [`None`] while the reply is still
-/// incomplete. Anything past that index arrived early and, for STARTTLS,
-/// arrived from an attacker.
-fn reply_end(buf: &[u8]) -> Option<usize> {
-    let mut start = 0;
-
-    while let Some(rel) = buf[start..].iter().position(|&b| b == b'\n') {
-        let end = start + rel + 1;
-        let line = &buf[start..end];
-
-        if matches!(line.get(3..), Some([b' ', ..] | [b'\r', b'\n'])) {
-            return Some(end);
-        }
-
-        start = end;
+    if response.code != SmtpReplyCode::SERVICE_READY {
+        let code = response.code.code();
+        let message = response.message();
+        return Err(SmtpStartTlsError::Rejected { code, message });
     }
 
-    None
+    debug!("starttls accepted, ready to upgrade");
+    Ok(io.peek(handle, |view| view.data().len()).await)
 }
 
 #[cfg(test)]
@@ -169,7 +120,7 @@ mod tests {
             script::{HANDLE, Step::*, script},
         },
         rfc3207::starttls::*,
-        send::SmtpCommandSendError,
+        send::{SMTP_MAX_REPLY_LEN, SmtpCommandSendError},
     };
     use pimalaya_coroutine::{
         buffer::{HostBuffers, ReadBuffer},
