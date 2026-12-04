@@ -40,7 +40,7 @@
 //! pump.output().unwrap();
 //! ```
 
-use alloc::{string::String, vec::Vec};
+use alloc::string::String;
 
 use log::debug;
 use thiserror::Error;
@@ -51,15 +51,6 @@ use crate::{
     send::{SmtpCommandSendError, smtp_command_send},
 };
 use pimalaya_coroutine::{io::Io, net::Handle};
-
-/// The RSET command (RFC 5321 §4.1.1.5).
-pub struct SmtpRsetCommand;
-
-impl From<SmtpRsetCommand> for Vec<u8> {
-    fn from(_: SmtpRsetCommand) -> Vec<u8> {
-        b"RSET\r\n".to_vec()
-    }
-}
 
 /// Failure causes during the SMTP RSET exchange.
 #[derive(Clone, Debug, Error)]

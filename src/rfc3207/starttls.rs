@@ -45,7 +45,7 @@
 //! // Now upgrade `stream` to TLS before sending further SMTP commands.
 //! ```
 
-use alloc::{string::String, vec::Vec};
+use alloc::string::String;
 
 use log::debug;
 use thiserror::Error;
@@ -56,15 +56,6 @@ use crate::{
     send::{SmtpCommandSendError, response_read},
 };
 use pimalaya_coroutine::{io::Io, net::Handle};
-
-/// The STARTTLS command (RFC 3207).
-pub struct SmtpStartTlsCommand;
-
-impl From<SmtpStartTlsCommand> for Vec<u8> {
-    fn from(_: SmtpStartTlsCommand) -> Vec<u8> {
-        b"STARTTLS\r\n".to_vec()
-    }
-}
 
 /// Failure causes during the SMTP STARTTLS handshake.
 #[derive(Clone, Debug, Error)]

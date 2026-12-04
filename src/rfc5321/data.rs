@@ -63,25 +63,6 @@ const CR: u8 = b'\r';
 const LF: u8 = b'\n';
 const CRLF: &[u8] = b"\r\n";
 
-/// The DATA command (RFC 5321 §4.1.1.4).
-pub struct SmtpDataCommand;
-
-impl From<SmtpDataCommand> for Vec<u8> {
-    fn from(_: SmtpDataCommand) -> Vec<u8> {
-        b"DATA\r\n".to_vec()
-    }
-}
-
-/// The message body terminated by `<CR><LF>.<CR><LF>` with
-/// dot-stuffing applied to any line starting with `.`.
-pub struct SmtpDataBody(pub Vec<u8>);
-
-impl From<SmtpDataBody> for Vec<u8> {
-    fn from(body: SmtpDataBody) -> Vec<u8> {
-        body.0
-    }
-}
-
 /// Failure causes during the SMTP DATA exchange.
 #[derive(Clone, Debug, Error)]
 pub enum SmtpDataError {

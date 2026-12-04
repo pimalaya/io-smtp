@@ -38,6 +38,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Changed `SmtpResponse::parse` to read well-formed replies without the parser combinators: a `NOOP` costs about half as many instructions and a 103-line `EHLO` response about a quarter. The errors of a malformed reply are unchanged.
 
+### Removed
+
+- **BREAKING**: Removed `rfc3207::starttls::SmtpStartTlsCommand`, `rfc5321::data::SmtpDataCommand`, `rfc5321::data::SmtpDataBody`, `rfc5321::quit::SmtpQuitCommand` and `rfc5321::rset::SmtpRsetCommand`: since the coroutines moved to the flat core they write their command bytes as literals, and these types no longer said what goes on the wire.
+
 ### Fixed
 
 - Fixed the server message buffer growing past the size cap: it doubled as `Vec` does, so a peer choosing its read lengths could end a message just under the cap in a buffer of almost twice the cap (50 MiB under the default 25 MiB). It now grows up to the cap at most.

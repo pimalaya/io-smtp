@@ -415,7 +415,8 @@ smtp_client_commands! {
     }
 
     /// `DATA` followed by the body terminator (RFC 5321 §4.1.1.4). The
-    /// coroutine dot-stuffs the message without copying it.
+    /// coroutine dot-stuffs the message as it writes it, in requests of at
+    /// most `WRITE_CHUNK` bytes.
     fn data(message: &[u8]) -> () {
         smtp_data(IO, HANDLE, message)
     }
