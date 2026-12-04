@@ -718,4 +718,53 @@ mod tests {
         let err = SmtpServerCommand::parse(b"MAIL FROM:<\xff@b>").unwrap_err();
         assert_eq!(err, SmtpServerCommandError::Syntax);
     }
+
+    #[test]
+    fn edge_arguments_are_read_or_refused() {
+        let line = r#"MAIL FROM:<"a\>b\"c"@x.example>"#;
+        let SmtpServerCommand::Mail { reverse_path, .. } = parse(line).unwrap() else {
+            panic!();
+        };
+        assert_eq!(reverse_path.to_string(), r#"<"a\>b\"c"@x.example>"#);
+
+        let line = "RCPT TO:<a@b.example> NOTIFY=delay,Failure";
+        let SmtpServerCommand::Rcpt { params, .. } = parse(line).unwrap() else {
+            panic!();
+        };
+        assert_eq!(
+            params.notify,
+            Some(SmtpDsnNotify::DELAY | SmtpDsnNotify::FAILURE)
+        );
+
+        let cases = vec![
+            ("AUTH PLAIN ", SmtpServerCommandError::Syntax),
+            ("HELO a\x01b", SmtpServerCommandError::Syntax),
+            ("RCPT TO:<@a.example:>", SmtpServerCommandError::Address),
+            ("RCPT TO:<@a.example>", SmtpServerCommandError::Address),
+            (
+                "MAIL FROM:<a@b.example> SMTPUTF8=yes",
+                SmtpServerCommandError::InvalidParam("SMTPUTF8".into()),
+            ),
+            (
+                "MAIL FROM:<a@b.example> SMTPUTF8 SMTPUTF8",
+                SmtpServerCommandError::InvalidParam("SMTPUTF8".into()),
+            ),
+            (
+                "MAIL FROM:<a@b.example> RET=BODY",
+                SmtpServerCommandError::InvalidParam("RET".into()),
+            ),
+            (
+                "RCPT TO:<a@b.example> ORCPT=rfc822;",
+                SmtpServerCommandError::InvalidParam("ORCPT".into()),
+            ),
+            (
+                "RCPT TO:<a@b.example> ORCPT=rfc_822;a@b.example",
+                SmtpServerCommandError::InvalidParam("ORCPT".into()),
+            ),
+        ];
+
+        for (line, expected) in cases {
+            assert_eq!(parse(line).unwrap_err(), expected, "{line:?}");
+        }
+    }
 }

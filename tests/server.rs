@@ -854,4 +854,312 @@ mod client {
         assert_eq!(envelope.recipients.len(), 2);
         assert_eq!(data, &message);
     }
+
+    /// A message larger than one write request, dot-led lines on every
+    /// side of the request boundaries, reaches the server byte for byte.
+    #[test]
+    fn a_message_past_one_write_request_arrives_whole() {
+        let mut server = Harness::new(SmtpServerMode::Smtp, config());
+        let transport = SmtpSessionTransport::Tcp {
+            host: "foo.com".into(),
+            port: 25,
+        };
+        let domain = SmtpEhloDomain::try_from("bar.com").unwrap();
+        let opts = SmtpSessionOpenOptions::default();
+        let io = Io::<Smtp>::new();
+        let mut wire = Wire::new();
+
+        let open = smtp_session_open(io, &transport, &domain, None::<SaslPlainCreds>, &opts);
+        let (handle, _) = wire.drive(&mut server, open).unwrap();
+
+        let mut message = b"Subject: big\r\n\r\n".to_vec();
+        let mut line = 0;
+        while message.len() < 3 * WRITE_CHUNK {
+            let lead = if line % 3 == 0 { "." } else { "" };
+            message.extend(format!("{lead}line {line} {}\r\n", "y".repeat(line % 97)).bytes());
+            line += 1;
+        }
+
+        let from = SmtpReversePath::from(SmtpMailbox::try_from("alice@bar.com").unwrap());
+        let to = [SmtpForwardPath::from(
+            SmtpMailbox::try_from("bob@foo.com").unwrap(),
+        )];
+        let options = SmtpMessageSendOptions::default();
+
+        let send = smtp_message_send(io, handle, &from, &to, &message, &options);
+        assert!(wire.drive(&mut server, send).unwrap().is_empty());
+
+        let (_, data) = &server.seen.messages[0];
+        assert_eq!(data.len(), message.len());
+        assert!(data == &message);
+    }
+}
+
+/// Drives a session over `input`, accepting the first `skip` decisions,
+/// and returns it at the next decision, unanswered.
+fn session_at_decision(
+    mode: SmtpServerMode,
+    config: SmtpServerConfig,
+    input: &[u8],
+    mut skip: usize,
+) -> SmtpServerSession {
+    let mut session = SmtpServerSession::new(mode, config);
+    let mut state = session.resume(SmtpServerArg::None);
+    let mut input = Some(input);
+
+    loop {
+        let arg = match state {
+            SmtpCoroutineState::Yielded(SmtpServerYield::WantsWrite(_)) => SmtpServerArg::None,
+            SmtpCoroutineState::Yielded(SmtpServerYield::WantsRead) => {
+                SmtpServerArg::Read(input.take().expect("input exhausted"))
+            }
+            SmtpCoroutineState::Yielded(_) if skip > 0 => {
+                skip -= 1;
+                SmtpServerArg::Accept
+            }
+            SmtpCoroutineState::Yielded(_) => return session,
+            SmtpCoroutineState::Complete(result) => panic!("session ended: {result:?}"),
+        };
+
+        state = session.resume(arg);
+    }
+}
+
+fn is_unexpected(state: SmtpServerState) -> bool {
+    matches!(
+        state,
+        SmtpCoroutineState::Complete(Err(SmtpServerError::UnexpectedArg))
+    )
+}
+
+/// Every decision refuses an argument meant for another, and the session
+/// stays closed after.
+#[test]
+fn every_decision_refuses_an_argument_meant_for_another() {
+    let mail = b"EHLO a\r\nMAIL FROM:<a@b.c>\r\n".as_slice();
+    let rcpt = b"EHLO a\r\nMAIL FROM:<a@b.c>\r\nRCPT TO:<d@e.f>\r\n".as_slice();
+    let auth = b"EHLO a\r\nAUTH PLAIN AGFsaWNlAHBlbmNpbA==\r\n".as_slice();
+    let data = b"EHLO a\r\nMAIL FROM:<a@b.c>\r\nRCPT TO:<d@e.f>\r\nDATA\r\nx\r\n.\r\n".as_slice();
+    let two = SmtpServerArg::Replies(vec![reply(250, None, "a"), reply(250, None, "b")]);
+
+    let cases = [
+        (mail, 0, SmtpServerArg::Read(b"x")),
+        (rcpt, 1, SmtpServerArg::None),
+        (auth, 0, SmtpServerArg::Read(b"x")),
+        (data, 2, two),
+    ];
+
+    for (input, skip, arg) in cases {
+        let mut session = session_at_decision(SmtpServerMode::Smtp, config(), input, skip);
+        assert!(is_unexpected(session.resume(arg)));
+        assert!(is_unexpected(session.resume(SmtpServerArg::None)));
+    }
+}
+
+/// The STARTTLS reply must be flushed, then the upgrade done, each
+/// answered with nothing: anything else ends the session.
+#[test]
+fn the_tls_upgrade_refuses_any_other_argument() {
+    let config = SmtpServerConfig {
+        extensions: SmtpServerExtensions {
+            starttls: true,
+            ..Default::default()
+        },
+        ..config()
+    };
+
+    for step in 0..2 {
+        let mut session = SmtpServerSession::new(SmtpServerMode::Smtp, config.clone());
+        let _ = session.resume(SmtpServerArg::None);
+        let _ = session.resume(SmtpServerArg::None);
+        let state = session.resume(SmtpServerArg::Read(b"EHLO a\r\nSTARTTLS\r\n"));
+        assert!(matches!(
+            state,
+            SmtpCoroutineState::Yielded(SmtpServerYield::WantsWrite(_))
+        ));
+
+        if step == 1 {
+            let state = session.resume(SmtpServerArg::None);
+            assert!(matches!(
+                state,
+                SmtpCoroutineState::Yielded(SmtpServerYield::WantsTlsUpgrade)
+            ));
+        }
+
+        assert!(is_unexpected(session.resume(SmtpServerArg::Read(b"x"))));
+        assert!(!session.is_tls());
+    }
+}
+
+/// A message verdict is written as given, once in SMTP, once per
+/// recipient in LMTP.
+#[test]
+fn message_verdicts_follow_the_mode() {
+    let transaction =
+        b"MAIL FROM:<a@b.c>\r\nRCPT TO:<d@e.f>\r\nRCPT TO:<g@h.i>\r\nDATA\r\nx\r\n.\r\n";
+    let refused = || reply(554, Some((5, 7, 1)), "Spam");
+
+    let cases: [(SmtpServerMode, Box<Decide>, &str); 4] = [
+        (
+            SmtpServerMode::Smtp,
+            Box::new(move |y| match y {
+                SmtpServerYield::WantsMessage { .. } => SmtpServerArg::Reply(refused()),
+                _ => SmtpServerArg::Accept,
+            }),
+            "554 5.7.1 Spam\r\n",
+        ),
+        (
+            SmtpServerMode::Smtp,
+            Box::new(move |y| match y {
+                SmtpServerYield::WantsMessage { .. } => SmtpServerArg::Replies(vec![refused()]),
+                _ => SmtpServerArg::Accept,
+            }),
+            "554 5.7.1 Spam\r\n",
+        ),
+        (
+            SmtpServerMode::Lmtp,
+            Box::new(accept_all),
+            "250 2.1.5 Delivered\r\n250 2.1.5 Delivered\r\n",
+        ),
+        (
+            SmtpServerMode::Lmtp,
+            Box::new(move |y| match y {
+                SmtpServerYield::WantsMessage { .. } => SmtpServerArg::Reply(refused()),
+                _ => SmtpServerArg::Accept,
+            }),
+            "554 5.7.1 Spam\r\n554 5.7.1 Spam\r\n",
+        ),
+    ];
+
+    for (mode, decide, expected) in cases {
+        let mut server = Harness::new(mode, config());
+        server.decide = decide;
+        let hello: &[u8] = match mode {
+            SmtpServerMode::Smtp => b"EHLO a\r\n",
+            SmtpServerMode::Lmtp => b"LHLO a\r\n",
+        };
+        server.feed(hello);
+        server.feed(transaction);
+        let output = server.take_output();
+        assert!(output.ends_with(expected), "{mode:?}: {output}");
+        assert_eq!(server.seen.messages.len(), 1);
+    }
+}
+
+/// An AUTH response past the AUTH line cap ends the exchange with 500,
+/// and the next line is read as a command again.
+#[test]
+fn an_overlong_auth_response_is_refused_then_commands_resume() {
+    let mut smtp = Harness::new(SmtpServerMode::Smtp, config());
+    smtp.feed(b"EHLO a\r\nAUTH LOGIN\r\n");
+    assert!(smtp.take_output().ends_with("334 VXNlcm5hbWU6\r\n"));
+
+    let long = format!("{}\r\nNOOP\r\n", "A".repeat(SMTP_SERVER_MAX_AUTH_LINE_LEN));
+    smtp.feed(long.as_bytes());
+
+    assert_eq!(
+        smtp.take_output(),
+        "500 5.5.2 Line too long\r\n250 2.0.0 OK\r\n"
+    );
+    assert_eq!(smtp.session.identity(), None);
+}
+
+/// A line longer than the cap coming in pieces, its end far later, is
+/// refused once, when its end comes, and the next line is read.
+#[test]
+fn a_line_without_its_end_is_discarded_as_it_comes() {
+    let mut smtp = Harness::new(SmtpServerMode::Smtp, config());
+    smtp.take_output();
+
+    smtp.feed(b"NOOP ");
+    for _ in 0..1024 {
+        smtp.feed(&[b'x'; 1024]);
+    }
+    assert_eq!(smtp.take_output(), "");
+
+    smtp.feed(b"x\r\nNOOP\r\n");
+    assert_eq!(
+        smtp.take_output(),
+        "500 5.5.2 Line too long\r\n250 2.0.0 OK\r\n"
+    );
+}
+
+/// Each command refusal carries its own reply code and enhanced code.
+#[test]
+fn each_refusal_has_its_own_code() {
+    let mut smtp = Harness::new(SmtpServerMode::Smtp, config());
+    smtp.feed(b"EHLO a\r\n");
+    smtp.take_output();
+
+    let cases = [
+        ("RCPT TO:<>", "501 5.1.3 Invalid address syntax"),
+        ("MAIL FROM:<a@b.c> SIZE=x", "501 5.5.4 Invalid parameter"),
+        ("LHLO a", "500 5.5.1 Command unrecognized"),
+        ("HELP", "214 2.0.0 See RFC 5321"),
+        ("STARTTLS", "502 5.5.1 Command not implemented"),
+        (
+            "MAIL FROM:<a@b.c> BODY=BINARYMIME",
+            "504 5.5.4 BINARYMIME requires CHUNKING",
+        ),
+        ("AUTH PLAIN !!!", "501 5.5.2 Invalid base64 data"),
+        ("MAIL FROM:<a@b.c>", "250 2.1.0 Sender OK"),
+        (
+            "RCPT TO:<jörg@bücher.example>",
+            "553 5.6.7 Address requires SMTPUTF8",
+        ),
+        (
+            "AUTH PLAIN AGFsaWNlAHBlbmNpbA==",
+            "503 5.5.1 AUTH not permitted during a mail transaction",
+        ),
+    ];
+
+    for (line, expected) in cases {
+        smtp.feed(format!("{line}\r\n").as_bytes());
+        assert_eq!(smtp.take_output(), format!("{expected}\r\n"), "{line}");
+    }
+}
+
+/// With a host name that makes no mailbox, the postmaster recipient is
+/// refused rather than invented.
+#[test]
+fn postmaster_of_a_host_name_that_is_no_domain_is_unavailable() {
+    let config = SmtpServerConfig {
+        hostname: "not a domain".into(),
+        ..config()
+    };
+    let mut smtp = Harness::new(SmtpServerMode::Smtp, config);
+    smtp.feed(b"EHLO a\r\nMAIL FROM:<>\r\n");
+    smtp.take_output();
+
+    smtp.feed(b"RCPT TO:<Postmaster>\r\n");
+    assert_eq!(smtp.take_output(), "550 5.1.1 Mailbox unavailable\r\n");
+}
+
+/// No size cap: SIZE is advertised bare and any declared size accepted.
+#[test]
+fn no_size_cap_advertises_size_without_a_value() {
+    let config = SmtpServerConfig {
+        max_message_size: 0,
+        ..config()
+    };
+    let mut smtp = Harness::new(SmtpServerMode::Smtp, config);
+    smtp.feed(b"EHLO a\r\n");
+    assert!(smtp.take_output().contains("250-SIZE\r\n"));
+
+    smtp.feed(b"MAIL FROM:<a@b.c> SIZE=18446744073709551615\r\n");
+    assert_eq!(smtp.codes(), [250]);
+}
+
+/// The session's debug output names its state, never the client bytes it
+/// holds, credentials included.
+#[test]
+fn the_session_debug_holds_no_client_bytes() {
+    let mut smtp = Harness::new(SmtpServerMode::Lmtp, config());
+    smtp.feed(b"LHLO a\r\nAUTH PLAIN AGFsaWNlAHBlbmNpbA==");
+
+    assert_eq!(
+        format!("{:?}", smtp.session),
+        "SmtpServerSession { mode: Lmtp, helo: Some(\"a\"), identity: None, \
+         tls: false, errors: 0, .. }"
+    );
 }

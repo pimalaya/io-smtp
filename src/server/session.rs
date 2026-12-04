@@ -1087,10 +1087,6 @@ impl SmtpServerSession {
         self.helo = None;
         self.extended = false;
         self.txn = None;
-
-        if !matches!(self.phase, Phase::ReadCommand | Phase::Greet) {
-            self.phase = Phase::ReadCommand;
-        }
     }
 
     fn write(&mut self, reply: &SmtpServerReply) {
@@ -1134,5 +1130,61 @@ fn verdict(arg: SmtpServerArg<'_>) -> Option<Option<SmtpServerReply>> {
         SmtpServerArg::Accept => Some(None),
         SmtpServerArg::Reply(reply) => Some(Some(reply)),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{coroutine::SmtpCoroutineState, server::session::*};
+
+    /// Resumes the session with `arg`, then flushes every write, and
+    /// returns the bytes written.
+    fn feed(session: &mut SmtpServerSession, arg: SmtpServerArg<'_>) -> Vec<u8> {
+        let mut written = Vec::new();
+        let mut state = session.resume(arg);
+
+        loop {
+            match state {
+                SmtpCoroutineState::Yielded(SmtpServerYield::WantsWrite(bytes)) => {
+                    written.extend(bytes);
+                    state = session.resume(SmtpServerArg::None);
+                }
+                SmtpCoroutineState::Yielded(SmtpServerYield::WantsRead) => return written,
+                _ => panic!("the session did not ask for a read"),
+            }
+        }
+    }
+
+    /// A peer sending a line with no end, as a command or as an AUTH
+    /// response, holds at most the line cap plus one read in the session,
+    /// however long it goes on.
+    #[test]
+    fn a_line_without_its_end_holds_a_bounded_input() {
+        let config = SmtpServerConfig {
+            auth_requires_tls: false,
+            ..Default::default()
+        };
+        let command = (b"".as_slice(), config.max_line_len);
+        let auth = (
+            b"EHLO a\r\nAUTH LOGIN\r\n".as_slice(),
+            SMTP_SERVER_MAX_AUTH_LINE_LEN,
+        );
+        let chunk = [b'x'; 100];
+
+        for (prefix, cap) in [command, auth] {
+            let mut session = SmtpServerSession::new(SmtpServerMode::Smtp, config.clone());
+            feed(&mut session, SmtpServerArg::None);
+
+            if !prefix.is_empty() {
+                let written = feed(&mut session, SmtpServerArg::Read(prefix));
+                assert!(written.ends_with(b"334 VXNlcm5hbWU6\r\n"));
+            }
+
+            for _ in 0..10 * cap / chunk.len() {
+                let written = feed(&mut session, SmtpServerArg::Read(&chunk));
+                assert!(written.is_empty());
+                assert!(session.input.len() < cap + chunk.len());
+            }
+        }
     }
 }
