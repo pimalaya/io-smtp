@@ -1,6 +1,7 @@
-//! SMTP STARTTLS coroutine; returns how many bytes the server sent past
-//! the `220` reply. RFC 3207 §6 forbids trailing bytes, so a non-zero
-//! count is a STARTTLS-injection signal: refuse the upgrade.
+//! SMTP STARTTLS coroutine. RFC 3207 §4 forbids bytes past the `220`
+//! reply, so their presence is a STARTTLS-injection signal: the coroutine
+//! fails with [`SmtpStartTlsError::Injection`] and the upgrade must not
+//! happen.
 //!
 //! # Example
 //!
@@ -39,8 +40,8 @@
 //!     }
 //! }
 //!
-//! let unread = pump.output().unwrap();
-//! assert_eq!(unread, 0, "STARTTLS-injection: refuse the upgrade");
+//! // An error, injection included, refuses the upgrade.
+//! pump.output().unwrap();
 //! // Now upgrade `stream` to TLS before sending further SMTP commands.
 //! ```
 
@@ -76,21 +77,28 @@ pub enum SmtpStartTlsError {
         /// The reply text.
         message: String,
     },
+    /// The server sent bytes past its 220 reply.
+    ///
+    /// RFC 3207 §4 forbids them, so their presence means an attacker
+    /// injected plaintext the stream would read as if sent over TLS. The
+    /// bytes stay unread in the host's buffer: the stream must not be
+    /// upgraded, nor that buffer read once it is.
+    #[error("SMTP STARTTLS failed: bytes past the 220 reply, refusing the TLS upgrade")]
+    Injection,
     /// The underlying command exchange failed.
     #[error("SMTP STARTTLS failed: {0}")]
     Send(#[from] SmtpCommandSendError),
 }
 
-/// Sends `STARTTLS` and reads its 220 reply, returning how many bytes
-/// the server sent past it.
+/// Sends `STARTTLS` and reads its 220 reply, failing with
+/// [`SmtpStartTlsError::Injection`] when the server sent bytes past it.
 ///
 /// The reply is read as any other, the bytes past it left unread in the
 /// host's buffer. Here they arrived early and from an attacker (RFC 3207
-/// §4), so a non-zero count must refuse the upgrade.
-pub async fn smtp_start_tls<V: SmtpIo>(
-    io: Io<V>,
-    handle: Handle,
-) -> Result<usize, SmtpStartTlsError> {
+/// §4). A rejection code comes first, then the injection: the refusal is
+/// the coroutine's, so no caller can upgrade the stream past them by
+/// ignoring a count.
+pub async fn smtp_start_tls<V: SmtpIo>(io: Io<V>, handle: Handle) -> Result<(), SmtpStartTlsError> {
     io.write(handle, &[b"STARTTLS\r\n"])
         .await
         .map_err(SmtpCommandSendError::from)?;
@@ -104,8 +112,13 @@ pub async fn smtp_start_tls<V: SmtpIo>(
         return Err(SmtpStartTlsError::Rejected { code, message });
     }
 
+    if io.peek(handle, |view| !view.data().is_empty()).await {
+        debug!("starttls reply followed by unread bytes, refusing the upgrade");
+        return Err(SmtpStartTlsError::Injection);
+    }
+
     debug!("starttls accepted, ready to upgrade");
-    Ok(io.peek(handle, |view| view.data().len()).await)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -130,66 +143,76 @@ mod tests {
     };
 
     #[test]
-    fn success_returns_empty_remaining() {
+    fn ready_reply_succeeds() {
         let steps = [Write(b"STARTTLS\r\n"), Read(b"220 ready\r\n")];
-        let remaining = script(smtp_start_tls(Io::<Smtp>::new(), HANDLE), &steps).unwrap();
-        assert_eq!(remaining, 0);
+        script(smtp_start_tls(Io::<Smtp>::new(), HANDLE), &steps).unwrap();
     }
 
     #[test]
-    fn multi_line_success_returns_empty_remaining() {
+    fn multi_line_ready_reply_succeeds() {
         let steps = [
             Write(b"STARTTLS\r\n"),
             Read(b"220-server.example.com\r\n220 ready\r\n"),
         ];
-        let remaining = script(smtp_start_tls(Io::<Smtp>::new(), HANDLE), &steps).unwrap();
-        assert_eq!(remaining, 0);
+        script(smtp_start_tls(Io::<Smtp>::new(), HANDLE), &steps).unwrap();
     }
 
     #[test]
-    fn bare_code_success_returns_remaining() {
-        let (remaining, unread) = starttls_over(&[b"220\r\nRSET\r\n"]);
-        assert_eq!(remaining.unwrap(), 6);
+    fn bytes_past_a_bare_code_reply_refuse_the_upgrade() {
+        let (output, unread) = starttls_over(&[b"220\r\nRSET\r\n"]);
+        assert!(matches!(output, Err(SmtpStartTlsError::Injection)));
         assert_eq!(unread, b"RSET\r\n");
     }
 
     /// The injected command rides in the same TCP segment as the 220
     /// reply, so the server would replay it inside the TLS session; the
-    /// caller must refuse the upgrade.
+    /// coroutine refuses the upgrade and leaves it unread.
     #[test]
-    fn bytes_past_the_reply_are_returned_verbatim() {
-        let (remaining, unread) = starttls_over(&[b"220 ready\r\nRSET\r\n"]);
-        assert_eq!(remaining.unwrap(), 6);
+    fn bytes_past_the_reply_refuse_the_upgrade() {
+        let (output, unread) = starttls_over(&[b"220 ready\r\nRSET\r\n"]);
+        assert!(matches!(output, Err(SmtpStartTlsError::Injection)));
         assert_eq!(unread, b"RSET\r\n");
     }
 
     /// The reply ends in a later read than it started, the injected
     /// command riding in that later read.
     #[test]
-    fn bytes_past_a_split_reply_are_returned_verbatim() {
+    fn bytes_past_a_split_reply_refuse_the_upgrade() {
         let reads: [&[u8]; 3] = [b"220-server.example.com\r\n", b"220 rea", b"dy\r\nRSET\r\n"];
 
-        let (remaining, unread) = starttls_over(&reads);
-        assert_eq!(remaining.unwrap(), 6);
+        let (output, unread) = starttls_over(&reads);
+        assert!(matches!(output, Err(SmtpStartTlsError::Injection)));
         assert_eq!(unread, b"RSET\r\n");
     }
 
     /// The reply's CRLF is split across two reads, the injected command
     /// following its LF.
     #[test]
-    fn bytes_past_a_split_crlf_are_returned_verbatim() {
-        let (remaining, unread) = starttls_over(&[b"220 ready\r", b"\nRSET\r\n"]);
-        assert_eq!(remaining.unwrap(), 6);
+    fn bytes_past_a_split_crlf_refuse_the_upgrade() {
+        let (output, unread) = starttls_over(&[b"220 ready\r", b"\nRSET\r\n"]);
+        assert!(matches!(output, Err(SmtpStartTlsError::Injection)));
         assert_eq!(unread, b"RSET\r\n");
     }
 
     /// Only the first bytes of the injected command came with the reply:
     /// they are enough to refuse the upgrade.
     #[test]
-    fn partial_bytes_past_the_reply_are_returned_verbatim() {
-        let (remaining, unread) = starttls_over(&[b"220 ready\r\nRS"]);
-        assert_eq!(remaining.unwrap(), 2);
+    fn partial_bytes_past_the_reply_refuse_the_upgrade() {
+        let (output, unread) = starttls_over(&[b"220 ready\r\nRS"]);
+        assert!(matches!(output, Err(SmtpStartTlsError::Injection)));
         assert_eq!(unread, b"RS");
+    }
+
+    /// A rejection followed by bytes is reported as the rejection: the
+    /// code comes first, the injection only on a 220.
+    #[test]
+    fn a_rejection_comes_before_the_bytes_past_it() {
+        let (output, unread) = starttls_over(&[b"454 not now\r\nRSET\r\n"]);
+        assert!(matches!(
+            output,
+            Err(SmtpStartTlsError::Rejected { code: 454, .. })
+        ));
+        assert_eq!(unread, b"RSET\r\n");
     }
 
     #[test]
@@ -207,8 +230,7 @@ mod tests {
     #[test]
     fn partial_reply_re_yields_read() {
         let steps = [Write(b"STARTTLS\r\n"), Read(b"220 rea"), Read(b"dy\r\n")];
-        let remaining = script(smtp_start_tls(Io::<Smtp>::new(), HANDLE), &steps).unwrap();
-        assert_eq!(remaining, 0);
+        script(smtp_start_tls(Io::<Smtp>::new(), HANDLE), &steps).unwrap();
     }
 
     #[test]
@@ -237,7 +259,7 @@ mod tests {
     /// Runs STARTTLS over `reads`, returning its output and the bytes it
     /// left unread in the host's buffer, which the scripted host does not
     /// expose.
-    fn starttls_over(reads: &[&[u8]]) -> (Result<usize, SmtpStartTlsError>, Vec<u8>) {
+    fn starttls_over(reads: &[&[u8]]) -> (Result<(), SmtpStartTlsError>, Vec<u8>) {
         let coroutine = pin!(smtp_start_tls(Io::<Smtp>::new(), HANDLE));
         let mut pump = Pump::<Smtp, _, _>::new(coroutine, ReadBuffer::new(64, 1024 * 1024));
         let mut reads = reads.iter();

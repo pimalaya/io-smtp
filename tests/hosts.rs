@@ -18,6 +18,7 @@ use io_smtp::{
     client::{SmtpClient, SmtpClientAsync, SmtpClientError, SmtpClientStd},
     coroutine::{Smtp, SmtpReply, SmtpYield},
     message::SmtpMessageSendOptions,
+    rfc3207::starttls::SmtpStartTlsError,
     rfc5321::{SmtpEhloDomain, SmtpForwardPath, SmtpMailbox, SmtpReversePath, noop::SmtpNoopError},
     send::SmtpCommandSendError,
 };
@@ -435,4 +436,47 @@ fn conflicting_alpn_lists_fail_before_connecting() {
     };
 
     assert_eq!((tls, session), (vec!["smtp".into()], vec!["lmtp".into()]));
+}
+
+/// A stream reading canned bytes, swallowing writes.
+struct Canned(io::Cursor<Vec<u8>>);
+
+impl Canned {
+    fn new(bytes: &[u8]) -> Self {
+        Self(io::Cursor::new(bytes.to_vec()))
+    }
+}
+
+impl io::Read for Canned {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        io::Read::read(&mut self.0, buf)
+    }
+}
+
+impl Write for Canned {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Plaintext sent past the 220 reply to STARTTLS fails the command, so no
+/// caller upgrades the stream past it, and the stream swap after it drops
+/// the plaintext left in the client's buffer: the reply read next is the
+/// new stream's.
+#[test]
+fn starttls_plaintext_is_never_read_from_the_next_stream() {
+    let mut client = SmtpClientStd::new(Canned::new(b"220 ready\r\n500 injected\r\n"));
+    let err = client.starttls().unwrap_err();
+
+    assert!(
+        matches!(err, SmtpClientError::StartTls(SmtpStartTlsError::Injection)),
+        "expected a STARTTLS injection, got {err:?}"
+    );
+
+    client.set_stream(Canned::new(b"250 over tls\r\n"));
+    client.noop().expect("NOOP answered by the plaintext reply");
 }

@@ -12,12 +12,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added `SmtpSessionOpenOptions::alpn`, the ALPN protocols the session asks on its TLS connect and its STARTTLS upgrade, empty by default (`default_alpn()` is `["smtp"]`).
 - Added `SmtpSessionOpenError::StartTlsOverUnix`: STARTTLS on a unix socket fails before connecting, having no host name to verify.
 - Added `SmtpClientError::AlpnConflict`: `SmtpClientStd::connect` fails before connecting when `tls.rustls.alpn` and `session.alpn` are both set and differ.
+- Added `SmtpClientStd::stream_mut`, lending the wrapped stream as `&mut dyn SmtpStream` (for the `as_any_mut` downcast).
 
 ### Changed
 
 - **BREAKING**: The STARTTLS upgrade names the transport host as the certificate's, and the hosts offer the ALPN protocols the session asks.
 
   `NetHost` no longer reads the ALPN list of its `Tls`, being shared by the sessions of several protocols: each session asks its own through `SmtpSessionOpenOptions::alpn`. `SmtpClientStd::connect` offers `session.alpn`, or `tls.rustls.alpn` when the session's list is empty, so a list configured on the TLS options keeps being offered; a caller setting `tls.rustls.alpn` (such as himalaya, through `into_tls(config.alpn)`) should move it to `SmtpSessionOpenOptions::alpn`. Both hosts refuse an upgrade naming another host than the one the stream connected to.
+
+- **BREAKING**: Changed `smtp_start_tls`, `SmtpClient::starttls` and `SmtpClientAsync::starttls` to refuse bytes past the 220 reply themselves.
+
+  They return `()` and fail with the new `SmtpStartTlsError::Injection` when the server sent anything past its 220 reply, so no caller can upgrade past a STARTTLS injection by ignoring what came back. A rejection code is still reported first, as `Rejected`. `smtp_session_open` still fails with `SmtpSessionOpenError::StartTlsInjection`.
+
+- **BREAKING**: Made the `SmtpClientStd::stream` field private.
+
+  The client buffers the bytes it reads from the stream, so the two are swapped together: replace the stream with `set_stream`, which drops the bytes read from the old one, and reach it with `stream_mut`. `client.stream.as_any_mut()` becomes `client.stream_mut().as_any_mut()`.
 
 ### Fixed
 

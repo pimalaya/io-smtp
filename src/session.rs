@@ -130,7 +130,8 @@ pub enum SmtpSessionOpenError {
     ///
     /// RFC 3207 §4 forbids them, so their presence means an attacker
     /// injected plaintext commands the server will replay inside the TLS
-    /// session. The upgrade is refused rather than performed.
+    /// session. The upgrade is refused rather than performed: this is
+    /// [`SmtpStartTlsError::Injection`] lifted to the session.
     #[error("SMTP STARTTLS reply carried trailing bytes: refusing the TLS upgrade")]
     StartTlsInjection,
     /// Credentials were given for a mechanism this crate does not
@@ -337,8 +338,11 @@ pub async fn smtp_session_open<V: SmtpSessionIo>(
     if let Some(host) = starttls {
         debug!("send starttls");
 
-        if smtp_start_tls(io, handle).await? > 0 {
-            return Err(SmtpSessionOpenError::StartTlsInjection);
+        match smtp_start_tls(io, handle).await {
+            Err(SmtpStartTlsError::Injection) => {
+                return Err(SmtpSessionOpenError::StartTlsInjection);
+            }
+            result => result?,
         }
 
         io.tls_upgrade(handle, host.clone(), opts.alpn.clone())

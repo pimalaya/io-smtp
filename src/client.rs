@@ -277,11 +277,12 @@ smtp_client_commands! {
     /// `STARTTLS` (RFC 3207).
     ///
     /// On success the caller upgrades the underlying socket to TLS,
-    /// builds a new client around the upgraded stream and re-issues
-    /// [`ehlo`](Self::ehlo). The returned count is the bytes the server
-    /// sent past its 220 reply: non-zero is a STARTTLS-injection signal,
-    /// refuse the upgrade.
-    fn starttls() -> usize {
+    /// hands the upgraded stream to the client (for [`SmtpClientStd`],
+    /// [`set_stream`](SmtpClientStd::set_stream)) and re-issues
+    /// [`ehlo`](Self::ehlo). Bytes the server sent past its 220 reply
+    /// fail it with [`SmtpStartTlsError::Injection`]: the upgrade must not
+    /// happen.
+    fn starttls() -> () {
         smtp_start_tls(IO, HANDLE)
     }
 
@@ -472,9 +473,14 @@ pub use crate::session::{default_alpn, default_port};
 
 /// Std-blocking SMTP client wrapping a single boxed stream and the
 /// buffer the coroutines read its replies in.
+///
+/// The buffer holds bytes read from the stream and not yet consumed, so
+/// the two are swapped together: [`set_stream`] is the only way to
+/// replace the stream, and it drops the buffer with the old one.
+///
+/// [`set_stream`]: SmtpClientStd::set_stream
 pub struct SmtpClientStd {
-    /// The wrapped stream every coroutine is pumped against.
-    pub stream: Box<dyn SmtpStream>,
+    stream: Box<dyn SmtpStream>,
     buffer: ReadBuffer,
 }
 
@@ -546,9 +552,23 @@ impl SmtpClientStd {
         default_port(scheme)
     }
 
+    /// The wrapped stream every coroutine is pumped against, to tune it
+    /// (a read timeout through [`as_any_mut`], for instance).
+    ///
+    /// Bytes read from it here bypass the client's buffer and are lost to
+    /// the coroutines. Replace the stream with [`set_stream`] only, not
+    /// through a downcast: the buffer would keep the old stream's bytes.
+    ///
+    /// [`as_any_mut`]: SmtpStream::as_any_mut
+    /// [`set_stream`]: SmtpClientStd::set_stream
+    pub fn stream_mut(&mut self) -> &mut dyn SmtpStream {
+        self.stream.as_mut()
+    }
+
     /// Replaces the underlying stream; useful after a caller-managed TLS
     /// upgrade or reconnection. Bytes read from the old stream and left
-    /// unread are dropped with it.
+    /// unread are dropped with it, so none is ever read as the new
+    /// stream's, the plaintext a STARTTLS injection left included.
     pub fn set_stream<S: Read + Write + Send + 'static>(&mut self, stream: S) {
         self.stream = Box::new(stream);
         self.buffer = ReadBuffer::new(READ_BUFFER_SIZE, READ_BUFFER_LIMIT);
@@ -566,9 +586,10 @@ impl fmt::Debug for SmtpClientStd {
 /// the auto-trait through the `Box<dyn SmtpStream>` type erasure so
 /// `SmtpClientStd` can travel between threads.  [`as_any_mut`] lets specialized
 /// callers (e.g. byte-level proxies that need [`Stream::set_read_timeout`])
-/// downcast the boxed stream back to its concrete type.
+/// downcast the stream [`stream_mut`] lends back to its concrete type.
 ///
 /// [`as_any_mut`]: SmtpStream::as_any_mut
+/// [`stream_mut`]: SmtpClientStd::stream_mut
 /// [`Stream::set_read_timeout`]: pimalaya_stream::stream::Stream::set_read_timeout
 pub trait SmtpStream: Read + Write + Send + Any {
     /// Downcasts the boxed stream back to its concrete type.
