@@ -192,7 +192,9 @@ pub enum SmtpServerYield {
     /// Write these bytes and resume with [`SmtpServerArg::None`].
     WantsWrite(Vec<u8>),
     /// Upgrade the stream to TLS and resume with
-    /// [`SmtpServerArg::None`]; the session restarts from the EHLO.
+    /// [`SmtpServerArg::None`]; the session restarts from the EHLO,
+    /// the hello, the identity and the transaction forgotten (RFC 3207
+    /// section 4.2).
     WantsTlsUpgrade,
     /// Verify these credentials and resume with a verdict.
     WantsAuth(SaslServerCredentials),
@@ -374,6 +376,7 @@ impl SmtpServerSession {
                 SmtpServerArg::None => {
                     debug!("smtp stream upgraded to tls");
                     self.tls = true;
+                    self.identity = None;
                     self.reset_hello();
                     self.input.clear();
                     self.pos = 0;

@@ -512,6 +512,36 @@ fn starttls_upgrades_then_auth_is_offered() {
     assert_eq!(smtp.codes(), [503, 235]);
 }
 
+/// RFC 3207 section 4.2: the upgrade forgets a plaintext identity, or a man
+/// in the middle authenticating as himself before forwarding STARTTLS would
+/// have the victim submit under his name over TLS.
+#[test]
+fn starttls_forgets_a_plaintext_identity() {
+    let config = SmtpServerConfig {
+        auth_required: true,
+        extensions: SmtpServerExtensions {
+            starttls: true,
+            ..Default::default()
+        },
+        ..config()
+    };
+    let mut smtp = Harness::new(SmtpServerMode::Smtp, config);
+    smtp.take_output();
+
+    smtp.feed(b"EHLO a\r\nAUTH PLAIN AG1hbGxvcnkAc2VjcmV0\r\nSTARTTLS\r\n");
+    assert_eq!(smtp.codes(), [250, 235, 220]);
+    assert_eq!(smtp.seen.upgrades, 1);
+    assert_eq!(smtp.session.identity(), None);
+
+    smtp.feed(b"EHLO a\r\nMAIL FROM:<a@b.c>\r\nAUTH PLAIN AGFsaWNlAHBlbmNpbA==\r\n");
+    smtp.feed(b"MAIL FROM:<a@b.c>\r\nRCPT TO:<d@e.f>\r\nDATA\r\nx\r\n.\r\n");
+    assert_eq!(smtp.codes(), [250, 530, 235, 250, 250, 354, 250]);
+
+    let (envelope, _) = &smtp.seen.messages[0];
+    assert!(envelope.tls);
+    assert_eq!(envelope.identity.as_ref().unwrap().authcid, "alice");
+}
+
 #[test]
 fn utf8_addresses_need_smtputf8() {
     let mut smtp = Harness::new(SmtpServerMode::Smtp, config());

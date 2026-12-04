@@ -34,7 +34,7 @@ MAIL before a hello, a nested MAIL, RCPT or DATA without MAIL, and AUTH twice or
 
 ## Requirement: STARTTLS
 
-STARTTLS SHALL be honoured only when advertised and TLS is not active. After its 220 the session SHALL drop any byte already buffered, ask for the upgrade, then forget the hello, the identity and the transaction.
+STARTTLS SHALL be honoured only when advertised and TLS is not active. After its 220 the session SHALL drop any byte already buffered, ask for the upgrade, then forget the hello, the identity and the transaction (RFC 3207 4.2): an identity authenticated in plaintext SHALL NOT reach an envelope received over TLS, a MAIL under `auth_required` SHALL get 530 5.7.0 until the client authenticates again, and that AUTH SHALL be accepted.
 
 ## Requirement: AUTH
 

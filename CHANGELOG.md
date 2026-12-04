@@ -30,6 +30,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fixed `server::session::SmtpServerSession` keeping a plaintext AUTH identity across the STARTTLS upgrade (RFC 3207 4.2): a man in the middle authenticating as himself before forwarding STARTTLS had the client's messages over TLS carry his identity.
+
 - Fixed the greeting, `EHLO`, `STARTTLS` and command coroutines reading the bytes past a reply as part of it.
 
   Each now consumes and parses its reply alone, up to its last line, and leaves the bytes past it unread for the next coroutine, so a reply ends the same whatever reads the server's bytes came in. `SMTP_MAX_REPLY_LEN` bounds that reply only: early bytes after a complete reply no longer make it `TooLarge`.
