@@ -94,3 +94,4 @@ change: flat-io-feasibility
 
 - [ ] Write report.md: one section per question, its evidence, go or no go
 - [ ] On go: write the landing change (core crate, io-smtp migration, tests, docs, spec, changelog); on no go: archive this change with the reason
+- [ ] No switch of io-imap to the core before io-smtp is green on every light (owner ruling 2026-12-04): every audit group landed; Miri in both models, the model-based and differential harnesses and the fuzz campaigns clean; coverage full or each uncovered line justified; the core renamed io-free and published, io-smtp pinned to it and released as its next minor; at least one app (himalaya) on it with its live suites green. Until then io-imap work stays on the scratch port (~/code/pimalaya/.flat-io/io-imap-flat) and in analysis.
