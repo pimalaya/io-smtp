@@ -45,14 +45,14 @@
 use alloc::{string::String, vec::Vec};
 use core::mem;
 
-use log::debug;
+use log::{debug, trace};
 use thiserror::Error;
 
 use crate::{
     coroutine::SmtpIo,
     rfc5321::SmtpReplyCode,
     scan::position,
-    send::{SmtpCommandSendError, smtp_command_send, smtp_command_send_owned},
+    send::{SmtpCommandSendError, response_read, smtp_command_send},
 };
 use pimalaya_coroutine::{
     io::{Io, WRITE_CHUNK},
@@ -101,9 +101,13 @@ pub enum SmtpDataError {
         /// The reply text.
         message: String,
     },
-    /// The underlying command exchange failed.
+    /// The underlying command exchange failed, the terminator not sent.
     #[error("SMTP DATA failed: {0}")]
     Send(#[from] SmtpCommandSendError),
+    /// The terminator went out but its reply failed: the server may have
+    /// taken the message, so sending it again may deliver it twice.
+    #[error("SMTP DATA body sent, reply failed: {0}")]
+    Unconfirmed(#[source] SmtpCommandSendError),
 }
 
 /// Sends `DATA`, then `message` (the complete email, headers plus body)
@@ -113,6 +117,11 @@ pub enum SmtpDataError {
 /// write requests of [`WRITE_CHUNK`] bytes handed to the host one at a
 /// time: the heap holds one chunk of the message, whatever its size or
 /// its line endings.
+///
+/// A failure once the terminator went out is
+/// [`SmtpDataError::Unconfirmed`], whatever writes the body took: a host
+/// tells a message possibly delivered from one never sent by this
+/// variant, not by the bytes it wrote.
 pub async fn smtp_data<V: SmtpIo>(
     io: Io<V>,
     handle: Handle,
@@ -149,7 +158,18 @@ pub async fn smtp_data<V: SmtpIo>(
         }
     }
 
-    let response = smtp_command_send_owned(io, handle, chunk).await?;
+    io.write_owned(handle, chunk)
+        .await
+        .map_err(SmtpCommandSendError::from)?;
+
+    debug!("body sent, awaiting response");
+
+    let response = response_read(io, handle)
+        .await
+        .map_err(SmtpDataError::Unconfirmed)?;
+
+    debug!("response parsed");
+    trace!("{response:?}");
 
     if response.code == SmtpReplyCode::OK {
         debug!("body accepted");
@@ -282,7 +302,7 @@ fn rewrite_find(message: &[u8], mut at: usize) -> Option<(usize, usize, bool)> {
 
 #[cfg(test)]
 mod tests {
-    use core::pin::pin;
+    use core::{error::Error, pin::pin};
 
     use alloc::vec::Vec;
 
@@ -297,7 +317,7 @@ mod tests {
     use pimalaya_coroutine::{
         buffer::ReadBuffer,
         io::{Io, WRITE_CHUNK},
-        net::NetError,
+        net::{NetError, NetWrite},
         pump::Pump,
     };
 
@@ -457,6 +477,82 @@ mod tests {
 
         out.extend_from_slice(b".\r\n");
         out
+    }
+
+    /// For every length around the first two chunk boundaries, a failed
+    /// body write returns `Send` and a reply failed after the last one
+    /// returns `Unconfirmed`, wherever the terminator was cut.
+    #[test]
+    fn only_a_failure_past_the_terminator_returns_unconfirmed() {
+        let around = |n: usize| n * WRITE_CHUNK - 8..n * WRITE_CHUNK + 8;
+        let lens = (0..8).chain(around(1)).chain(around(2));
+
+        for len in lens {
+            for ending in [&b""[..], b"\r\n", b"\r"] {
+                let mut message = alloc::vec![b'x'; len];
+                message.extend_from_slice(ending);
+
+                let (writes, err) = data_failing(&message, usize::MAX);
+                assert!(
+                    matches!(err, SmtpDataError::Unconfirmed(SmtpCommandSendError::Eof)),
+                    "{len} bytes + {ending:?}: got {err:?}",
+                );
+                assert!(err.source().is_some(), "{len} bytes: no source");
+
+                for at in 0..writes {
+                    let (_, err) = data_failing(&message, at);
+                    assert!(
+                        matches!(
+                            err,
+                            SmtpDataError::Send(SmtpCommandSendError::Net(NetError::Interrupted))
+                        ),
+                        "{len} bytes + {ending:?}, write {at} failed: got {err:?}",
+                    );
+                }
+            }
+        }
+    }
+
+    /// Sends `message` after a 354, failing body write number `at`, or
+    /// meeting EOF on the reply once every write succeeded: returns the
+    /// number of body writes asked and the error.
+    fn data_failing(message: &[u8], at: usize) -> (usize, SmtpDataError) {
+        let data = pin!(smtp_data(Io::<Smtp>::new(), HANDLE, message));
+        let mut pump = Pump::<Smtp, _, _>::new(data, ReadBuffer::new(4096, 4096));
+        let mut written = Vec::new();
+        let mut writes = 0;
+        let mut accepted = false;
+
+        while let Some((ask, mut answer)) = pump.resume() {
+            match ask {
+                SmtpYield::Write((_, bytes)) if !accepted => {
+                    assert_eq!(bytes, b"DATA\r\n");
+                    answer.reply(SmtpReply::Write(Ok(())));
+                }
+                SmtpYield::Write(_) if writes == at => {
+                    writes += 1;
+                    answer.fail::<NetWrite>(NetError::Interrupted);
+                }
+                SmtpYield::Write((_, bytes)) => {
+                    writes += 1;
+                    written.extend_from_slice(&bytes);
+                    answer.reply(SmtpReply::Write(Ok(())));
+                }
+                SmtpYield::Read((handle, _)) if !accepted => {
+                    accepted = true;
+                    let reply = b"354 go\r\n";
+                    answer.spare(handle).unwrap()[..reply.len()].copy_from_slice(reply);
+                    answer.filled(handle, reply.len());
+                }
+                SmtpYield::Read((handle, _)) => {
+                    assert_eq!(written, prepare_body(message));
+                    answer.filled(handle, 0);
+                }
+                _ => panic!("expected a read or a write"),
+            }
+        }
+
+        (writes, pump.output().unwrap_err())
     }
 
     #[test]

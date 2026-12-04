@@ -85,9 +85,11 @@ const CLOSING: u16 = 421;
 
 /// Failure causes during the SMTP send composite coroutine.
 ///
-/// The message reached nobody. When the server refused a recipient or
-/// the DATA command, RSET was sent first, so the connection is ready
-/// for another transaction; after any other failure, drop it.
+/// The message reached nobody, except after
+/// [`SmtpDataError::Unconfirmed`], where it may have. When the server
+/// refused a recipient or the DATA command, RSET was sent first, so the
+/// connection is ready for another transaction; after any other failure,
+/// drop it.
 #[derive(Debug, Error)]
 pub enum SmtpMessageSendError {
     /// The MAIL FROM step failed.
@@ -556,6 +558,18 @@ mod tests {
         let (written, result) = sent(&["c@x"], Default::default(), &replies);
 
         assert!(matches!(result, Err(SmtpMessageSendError::Data(_))));
+        assert_eq!(written.len(), 4);
+    }
+
+    #[test]
+    fn a_lost_reply_to_the_body_returns_unconfirmed() {
+        let replies = [OK, OK, b"354 go\r\n", b""];
+        let (written, result) = sent(&["c@x"], Default::default(), &replies);
+
+        assert!(matches!(
+            result,
+            Err(SmtpMessageSendError::Data(SmtpDataError::Unconfirmed(_)))
+        ));
         assert_eq!(written.len(), 4);
     }
 

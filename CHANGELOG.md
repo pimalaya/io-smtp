@@ -14,6 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added `SmtpClientError::AlpnConflict`: `SmtpClientStd::connect` fails before connecting when `tls.rustls.alpn` and `session.alpn` are both set and differ.
 - Added `SmtpClientStd::stream_mut`, lending the wrapped stream as `&mut dyn SmtpStream` (for the `as_any_mut` downcast).
 
+- **BREAKING**: Added the `SmtpDataError::Unconfirmed` variant.
+
+  The DATA coroutine and `smtp_message_send` fail with it once the `.` line went out and the reply to the body failed: the server may have taken the message, so a host must not send it again as a message never sent. `Send` now means the terminator did not go out, provided the host answers a write Ok only once its bytes went out. Hosts telling a possibly delivered message from the bytes they wrote (the Android outbox, neverest) move to matching this variant.
+
 ### Changed
 
 - **BREAKING**: The STARTTLS upgrade names the transport host as the certificate's, and the hosts offer the ALPN protocols the session asks.
