@@ -28,10 +28,15 @@ vocab! {
     }
 }
 
-/// A layer passing every request down untouched.
-async fn relay<V: SmtpSessionIo, F: Future>(io: Io<V>, inner: F) -> F::Output {
+/// A layer passing every request down untouched, over a buffer lent for
+/// the stream's life.
+async fn relay<V, F>(io: Io<V>, inner: F, buffer: &mut ReadBuffer) -> F::Output
+where
+    V: SmtpSessionIo,
+    F: Future,
+{
     let inner = pin!(inner);
-    let mut pump = Pump::<Smtp, _, _>::new(inner, ReadBuffer::new(64, 1024));
+    let mut pump = Pump::<Smtp, _, _>::new(inner, buffer);
 
     while let Some((ask, answer)) = pump.resume() {
         ask.forward(io, answer).await;
@@ -128,5 +133,11 @@ fn session_direct() {
 /// The same session through a layer forwarding everything.
 #[test]
 fn session_through_a_layer() {
-    serve(relay(Io::<Wire>::new(), session(Io::<Smtp>::new()))).unwrap();
+    let mut buffer = ReadBuffer::new(64, 1024);
+    serve(relay(
+        Io::<Wire>::new(),
+        session(Io::<Smtp>::new()),
+        &mut buffer,
+    ))
+    .unwrap();
 }
