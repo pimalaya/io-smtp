@@ -30,6 +30,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Changed the server DATA reader to append runs of lines at once, only a line ending followed by a dot or by the end of the read stopping a run: about 39% fewer instructions for a 10 MiB message read in 16 KiB pieces.
 
+- Changed the `DATA` body rewrite to skip the CRLF line endings it leaves as they are in one tight loop, one iterator round per rewritten ending only: 10 MiB of 75-byte CRLF lines sent through `smtp_message_send` to an in-memory host cost 11.74 M instructions, against 13.22 M in 0.10.0.
+
 ### Fixed
 
 - Fixed the server message buffer growing past the size cap: it doubled as `Vec` does, so a peer choosing its read lengths could end a message just under the cap in a buffer of almost twice the cap (50 MiB under the default 25 MiB). It now grows up to the cap at most.

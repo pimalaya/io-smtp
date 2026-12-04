@@ -161,7 +161,6 @@ pub async fn smtp_data<V: SmtpIo>(
 /// <https://datatracker.ietf.org/doc/html/rfc5321#section-4.5.2>
 pub struct SmtpDataPieces<'a> {
     message: &'a [u8],
-    at: usize,
     copied: usize,
     queue: [&'a [u8]; 3],
     head: usize,
@@ -175,7 +174,6 @@ impl<'a> SmtpDataPieces<'a> {
     pub fn new(message: &'a [u8]) -> Self {
         Self {
             message,
-            at: 0,
             copied: 0,
             queue: [&[]; 3],
             head: 0,
@@ -225,7 +223,7 @@ impl<'a> Iterator for SmtpDataPieces<'a> {
                 continue;
             }
 
-            let Some(i) = position(&message[self.at..], |b| (b == CR) | (b == LF)) else {
+            let Some((i, end, dot)) = rewrite_find(message, self.copied) else {
                 self.push(&message[self.copied..]);
 
                 let ended = match self.copied < message.len() {
@@ -242,27 +240,34 @@ impl<'a> Iterator for SmtpDataPieces<'a> {
                 continue;
             };
 
-            let i = self.at + i;
+            self.push(&message[self.copied..i]);
+            self.push(CRLF);
 
-            let (end, bare) = match message.get(i..i + 2) {
-                Some(CRLF) => (i + 2, false),
-                _ => (i + 1, true),
-            };
-
-            let dot = message.get(end) == Some(&b'.');
-
-            if bare || dot {
-                self.push(&message[self.copied..i]);
-                self.push(CRLF);
-
-                if dot {
-                    self.push(b".");
-                }
-
-                self.copied = end;
+            if dot {
+                self.push(b".");
             }
 
-            self.at = end;
+            self.copied = end;
+        }
+    }
+}
+
+/// The first line ending from `at` the DATA body rewrites, a bare CR, a
+/// bare LF or a CRLF before a dot: its start, its end, and whether a dot
+/// follows it.
+///
+/// The CRLFs left as they are, a message's every line, are skipped here in
+/// a loop over [`position`] rather than one [`SmtpDataPieces::next`] round
+/// each.
+fn rewrite_find(message: &[u8], mut at: usize) -> Option<(usize, usize, bool)> {
+    loop {
+        let i = at + position(&message[at..], |b| (b == CR) | (b == LF))?;
+
+        match message.get(i..i + 3) {
+            Some([CR, LF, b'.']) => return Some((i, i + 2, true)),
+            Some([CR, LF, _]) => at = i + 2,
+            None if &message[i..] == CRLF => return None,
+            _ => return Some((i, i + 1, message.get(i + 1) == Some(&b'.'))),
         }
     }
 }
@@ -368,6 +373,40 @@ mod tests {
                 let expected = byte_by_byte(&message);
                 assert_eq!(prepare_body(&message), expected);
             }
+        }
+    }
+
+    /// Messages longer than a block of [`crate::scan::position`], so that
+    /// line endings fall anywhere in its sixteen-byte blocks and across
+    /// them: a seeded stream of mostly CRLF lines, with bare endings and
+    /// leading dots.
+    #[test]
+    fn matches_a_byte_by_byte_rewrite_on_long_messages() {
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut message = Vec::new();
+
+        for _ in 0..20_000 {
+            message.clear();
+
+            for _ in 0..next() % 300 {
+                let piece: &[u8] = match next() % 40 {
+                    0 => b"\r",
+                    1 => b"\n",
+                    2..=5 => b".",
+                    6..=9 => b"\r\n",
+                    _ => b"a",
+                };
+                message.extend_from_slice(piece);
+            }
+
+            let expected = byte_by_byte(&message);
+            assert_eq!(prepare_body(&message), expected, "message {message:?}");
         }
     }
 
