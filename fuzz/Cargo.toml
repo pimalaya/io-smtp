@@ -33,5 +33,4 @@ bench = false
 [workspace]
 
 [patch.crates-io]
-io-sasl = { path = "../../io-sasl" }
 pimalaya-coroutine = { path = "../../coroutine" }
