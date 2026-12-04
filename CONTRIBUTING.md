@@ -40,3 +40,11 @@ The tests folder ships ignored end-to-end tests against real servers: fastmail a
 ## Fuzzing
 
 The fuzz folder holds two cargo-fuzz targets, one over the reply parsers and the coroutines reading them, one over the server session; [fuzz/README.md](./fuzz/README.md) has the oracle and the command, run through the `fuzz` devShell of the flake.
+
+## Coverage
+
+Line coverage is measured with tarpaulin from the devshell; .tarpaulin.toml keeps cairn/ and fuzz/ out of the figure, since cargo test compiles neither:
+
+```sh
+cargo tarpaulin --all-features --engine llvm --out Stdout
+```

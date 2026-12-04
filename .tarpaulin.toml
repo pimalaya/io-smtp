@@ -1,0 +1,4 @@
+# Only the crate counts: cairn/ holds design notes and fuzz/ is a crate of
+# its own, and cargo test compiles neither.
+[default]
+exclude-files = ["cairn/*", "fuzz/*"]
