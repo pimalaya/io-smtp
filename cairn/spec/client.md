@@ -87,3 +87,12 @@ The methods of `SmtpClient` and `SmtpClientAsync` SHALL accept their paths, doma
 - GIVEN a reverse path and forward paths parsed from strings the caller owns
 - WHEN it calls `send` with them, then drops the strings
 - THEN the code compiles and the server receives `MAIL FROM`, `RCPT TO` and `DATA`
+
+## Requirement: A write answered has reached the transport
+
+Every host of the crate (`SmtpClientStd`, `SmtpClientStd::connect`, `NetHost`) SHALL write the bytes of a write request whole and flush them before answering it `Ok`, and SHALL answer a failure of either as a `NetError`.
+
+### Scenario: A stream buffering its writes
+- GIVEN a `SmtpClientStd` over a stream whose writes wait in a buffer until flushed
+- WHEN it sends `EHLO`
+- THEN the command reaches the server and the client reads its reply

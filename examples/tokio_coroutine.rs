@@ -46,6 +46,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             }
             SmtpYield::Write((_, pieces)) => {
                 stream.write_all(&pieces).await?;
+                stream.flush().await?;
 
                 answer.reply(SmtpReply::Write(Ok(())));
             }

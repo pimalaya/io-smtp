@@ -49,6 +49,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
             SmtpYield::Write((_, pieces)) => {
                 stream.write_all(&pieces)?;
+                stream.flush()?;
 
                 answer.reply(SmtpReply::Write(Ok(())));
             }

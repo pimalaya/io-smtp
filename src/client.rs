@@ -500,8 +500,8 @@ impl SmtpClient for SmtpClientStd {
                     read(answer, handle, |spare| self.stream.read(spare));
                 }
                 SmtpYield::Write((_, bytes)) => {
-                    let written = self.stream.write_all(&bytes);
-                    answer.reply(SmtpReply::Write(written.map_err(NetError::failed)));
+                    let written = write(&mut *self.stream, &bytes);
+                    answer.reply(SmtpReply::Write(written));
                 }
                 SmtpYield::Connect(_) => answer.fail::<NetConnect>(other_transport()),
                 SmtpYield::TlsUpgrade(_) => answer.fail::<NetTlsUpgrade>(other_transport()),
@@ -621,4 +621,15 @@ pub(crate) fn read<V, B>(
         },
         Err(err) => answer.fail::<NetRead>(err.into()),
     }
+}
+
+/// Writes `bytes` whole, then flushes them.
+///
+/// The coroutine reads the reply once its write is answered, so a write
+/// answered `Ok` must have reached the transport: a stream buffering its
+/// writes, as a TLS session does, would otherwise keep the command from
+/// the peer, or report its failure only on the next call.
+pub(crate) fn write<S: Write + ?Sized>(stream: &mut S, bytes: &[u8]) -> Result<(), NetError> {
+    stream.write_all(bytes).map_err(NetError::failed)?;
+    stream.flush().map_err(NetError::failed)
 }

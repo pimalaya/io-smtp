@@ -6,7 +6,7 @@
 
 use alloc::{boxed::Box, format, string::String, vec::Vec};
 
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 
 use pimalaya_stream::{
     stream::{Stream, TcpConnectOptions, TlsConnectOptions, UnixConnectOptions},
@@ -66,11 +66,9 @@ impl NetHost {
                 Err(err) => answer.fail::<NetRead>(err),
             },
             NetYield::Write((handle, bytes)) => {
-                let written = self.index(handle).and_then(|i| {
-                    let stream = &mut self.streams[i].1;
-                    stream.write_all(&bytes).map_err(NetError::failed)?;
-                    stream.flush().map_err(NetError::failed)
-                });
+                let written = self
+                    .index(handle)
+                    .and_then(|i| client::write(&mut self.streams[i].1, &bytes));
 
                 answer.reply(<V as Yields<NetWrite>>::reply(written));
             }

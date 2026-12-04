@@ -239,12 +239,16 @@ impl TokioStream {
         }
     }
 
-    /// Writes a whole piece; a short write would desynchronise the
-    /// exchange.
+    /// Writes a whole piece, then flushes it; a short write would
+    /// desynchronise the exchange, and TLS bytes left in the session
+    /// would keep the reply read next from ever coming.
     async fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
         match self {
             Self::Tcp(stream) => stream.write_all(bytes).await,
-            Self::Tls(stream) => stream.write_all(bytes).await,
+            Self::Tls(stream) => {
+                stream.write_all(bytes).await?;
+                stream.flush().await
+            }
             Self::Unix(stream) => stream.write_all(bytes).await,
         }
     }

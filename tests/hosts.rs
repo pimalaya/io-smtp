@@ -551,3 +551,48 @@ fn starttls_plaintext_is_never_read_from_the_next_stream() {
     client.set_stream(Canned::new(b"250 over tls\r\n"));
     client.noop().expect("NOOP answered by the plaintext reply");
 }
+
+/// A loopback socket whose writes wait in a buffer until flushed, as
+/// they do in a TLS session or behind a `BufWriter`.
+struct Buffered {
+    reader: std::net::TcpStream,
+    writer: io::BufWriter<std::net::TcpStream>,
+}
+
+impl io::Read for Buffered {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        self.reader.read(bytes)
+    }
+}
+
+impl Write for Buffered {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.writer.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.writer.flush()
+    }
+}
+
+/// A write the host answers has reached the peer: the reply read next
+/// comes, instead of the read waiting for a command still buffered.
+#[test]
+fn a_write_answered_has_reached_the_peer() {
+    let (addr, server) = serve();
+    let stream = std::net::TcpStream::connect(addr).unwrap();
+    let timeout = Some(std::time::Duration::from_secs(2));
+    stream.set_read_timeout(timeout).unwrap();
+    let writer = io::BufWriter::new(stream.try_clone().unwrap());
+    let reader = stream;
+    let mut client = SmtpClientStd::new(Buffered { reader, writer });
+
+    client.greeting().unwrap();
+    client.ehlo(domain()).unwrap();
+    let options = SmtpMessageSendOptions::default();
+    let refused = client.send(from(), to(), MESSAGE, options).unwrap();
+    assert!(refused.is_empty());
+    client.quit().unwrap();
+
+    assert_eq!(server.join().unwrap(), expected());
+}

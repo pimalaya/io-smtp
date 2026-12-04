@@ -116,6 +116,7 @@ fn drive<S: Read + Write, F: Future>(
             }
             SmtpYield::Write((_, pieces)) => {
                 stream.write_all(&pieces).expect("write");
+                stream.flush().expect("flush");
 
                 answer.reply(SmtpReply::Write(Ok(())));
             }
