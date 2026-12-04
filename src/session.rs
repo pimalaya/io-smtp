@@ -122,6 +122,10 @@ pub enum SmtpSessionOpenError {
     /// STARTTLS was requested on a transport that is already TLS.
     #[error("STARTTLS requested on an already-encrypted transport: TLS is active")]
     StartTlsOverTls,
+    /// STARTTLS was requested on a local socket, which has no host name
+    /// for the server's certificate to carry.
+    #[error("STARTTLS requested on a unix socket: no host name to verify the certificate against")]
+    StartTlsOverUnix,
     /// The server sent bytes past the STARTTLS 220 reply.
     ///
     /// RFC 3207 §4 forbids them, so their presence means an attacker
@@ -260,6 +264,10 @@ pub struct SmtpSessionOpenOptions {
     /// The highest iteration count a SCRAM exchange accepts from the
     /// server, `None` being the io-sasl default.
     pub scram_max_iterations: Option<u32>,
+    /// The application protocols offered through ALPN on the TLS
+    /// session, implicit or after STARTTLS, none skipping ALPN (see
+    /// [`default_alpn`] for the SMTP one).
+    pub alpn: Vec<String>,
 }
 
 /// An opened SMTP session.
@@ -277,6 +285,10 @@ pub struct SmtpSessionOpenData {
 ///
 /// The connect and the upgrade are requests like reads and writes: the
 /// host answers them with its own sockets and inherits the ordering.
+/// Both ask the TLS session to offer `opts.alpn`, and the upgrade names
+/// the transport host as the one the certificate must carry, so a host
+/// shared by several protocols and accounts needs no settings of its own
+/// per session. A unix socket refuses STARTTLS, having no such name.
 /// EHLO is sent again over TLS because RFC 3207 §4.2 invalidates the
 /// capabilities learnt before, and the upgrade is refused when the
 /// server sent bytes past its 220 reply. `sasl` of `None` stops after
@@ -289,17 +301,26 @@ pub async fn smtp_session_open<V: SmtpSessionIo>(
     sasl: Option<impl Into<Sasl>>,
     opts: &SmtpSessionOpenOptions,
 ) -> Result<(Handle, SmtpSessionOpenData), SmtpSessionOpenError> {
+    let starttls = match transport {
+        SmtpSessionTransport::Tcp { host, .. } if opts.starttls => Some(host),
+        SmtpSessionTransport::Tls { .. } if opts.starttls => {
+            return Err(SmtpSessionOpenError::StartTlsOverTls);
+        }
+        SmtpSessionTransport::Unix(_) if opts.starttls => {
+            return Err(SmtpSessionOpenError::StartTlsOverUnix);
+        }
+        _ => None,
+    };
+
     let endpoint = match transport {
         SmtpSessionTransport::Tcp { host, port } => NetEndpoint::Tcp {
             host: host.clone(),
             port: *port,
         },
-        SmtpSessionTransport::Tls { .. } if opts.starttls => {
-            return Err(SmtpSessionOpenError::StartTlsOverTls);
-        }
         SmtpSessionTransport::Tls { host, port } => NetEndpoint::Tls {
             host: host.clone(),
             port: *port,
+            alpn: opts.alpn.clone(),
         },
         SmtpSessionTransport::Unix(path) => NetEndpoint::Unix(path.clone()),
     };
@@ -313,14 +334,15 @@ pub async fn smtp_session_open<V: SmtpSessionIo>(
     debug!("send ehlo");
     let mut capabilities = smtp_ehlo(io, handle, domain).await?;
 
-    if opts.starttls {
+    if let Some(host) = starttls {
         debug!("send starttls");
 
         if smtp_start_tls(io, handle).await? > 0 {
             return Err(SmtpSessionOpenError::StartTlsInjection);
         }
 
-        io.tls_upgrade(handle).await?;
+        io.tls_upgrade(handle, host.clone(), opts.alpn.clone())
+            .await?;
 
         debug!("send ehlo over tls");
         capabilities = smtp_ehlo(io, handle, domain).await?;
@@ -471,6 +493,45 @@ mod tests {
     }
 
     #[test]
+    fn tls_transport_offers_the_alpn_protocols_on_connect() {
+        let transport = SmtpSessionTransport::Tls {
+            host: "smtp.example.org".to_string(),
+            port: 465,
+        };
+
+        let opts = SmtpSessionOpenOptions {
+            alpn: default_alpn(),
+            ..Default::default()
+        };
+
+        let steps = [
+            Connect(NetEndpoint::Tls {
+                host: "smtp.example.org".into(),
+                port: 465,
+                alpn: vec!["smtp".into()],
+            }),
+            Read(b"220 server.example.org ready\r\n"),
+            Write(b"EHLO client.example.org\r\n"),
+            Read(b"250 server.example.org\r\n"),
+        ];
+
+        open(&transport, None::<Sasl>, &opts, &steps).unwrap();
+    }
+
+    #[test]
+    fn starttls_over_unix_fails_before_opening_a_socket() {
+        let transport = SmtpSessionTransport::Unix("/run/sirup.sock".to_string());
+
+        let opts = SmtpSessionOpenOptions {
+            starttls: true,
+            ..Default::default()
+        };
+
+        let err = open(&transport, None::<Sasl>, &opts, &[]).unwrap_err();
+        assert!(matches!(err, SmtpSessionOpenError::StartTlsOverUnix));
+    }
+
+    #[test]
     fn starttls_over_tls_fails_before_opening_a_socket() {
         let transport = SmtpSessionTransport::Tls {
             host: "localhost".to_string(),
@@ -498,7 +559,7 @@ mod tests {
             Read(b"250-server.example.org\r\n250 STARTTLS\r\n"),
             Write(b"STARTTLS\r\n"),
             Read(b"220 go ahead\r\n"),
-            TlsUpgrade,
+            TlsUpgrade("localhost", &["smtp"]),
             Write(b"EHLO client.example.org\r\n"),
             Read(b"250-server.example.org\r\n250 AUTH PLAIN\r\n"),
         ];
@@ -695,6 +756,7 @@ mod tests {
 
         let opts = SmtpSessionOpenOptions {
             starttls: true,
+            alpn: default_alpn(),
             ..Default::default()
         };
 

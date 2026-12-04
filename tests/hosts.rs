@@ -285,3 +285,154 @@ fn a_failed_read_comes_back_in_the_command_error() {
         Some(io::ErrorKind::ConnectionReset)
     );
 }
+
+#[cfg(any(
+    feature = "rustls-aws",
+    feature = "rustls-ring",
+    feature = "native-tls"
+))]
+pimalaya_coroutine::vocab! {
+    Bytes, BytesYield, BytesReply {
+        Net(group pimalaya_coroutine::net_group),
+    }
+}
+
+/// The shared host verifies the certificate against the host a stream
+/// connected to, so it refuses an upgrade naming another one rather than
+/// verifying the wrong name.
+#[cfg(any(
+    feature = "rustls-aws",
+    feature = "rustls-ring",
+    feature = "native-tls"
+))]
+#[test]
+fn the_shared_host_refuses_an_upgrade_naming_another_host() {
+    use io_smtp::client::NetHost;
+    use pimalaya_coroutine::{
+        io::Io,
+        net::{NetEndpoint, NetError},
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let coroutine = pin!(async {
+        let io = Io::<Bytes>::new();
+        let endpoint = NetEndpoint::Tcp {
+            host: "127.0.0.1".into(),
+            port,
+        };
+        let handle = io.connect(endpoint).await?;
+        let alpn = vec![String::from("smtp")];
+        io.tls_upgrade(handle, "smtp.example.org".into(), alpn)
+            .await
+    });
+
+    let mut pump = Pump::<Bytes, _, _>::new(coroutine, ReadBuffer::new(64, 64));
+    let mut net = NetHost::default();
+
+    while let Some((BytesYield::Net(ask), answer)) = pump.resume() {
+        net.answer(ask, answer);
+    }
+
+    let err = pump.output().unwrap_err();
+    let NetError::Failed(host) = &err else {
+        panic!("expected a host error, got {err:?}");
+    };
+
+    let host = host.downcast_ref::<io::Error>().map(io::Error::kind);
+    assert_eq!(host, Some(io::ErrorKind::InvalidInput));
+}
+
+/// An ALPN list set on the TLS options only still reaches the server: the
+/// std client offers it on the session's behalf. The loopback server reads
+/// the ClientHello and hangs up, so the connect fails after it.
+#[cfg(any(feature = "rustls-aws", feature = "rustls-ring"))]
+#[test]
+fn an_alpn_list_set_on_the_tls_options_is_offered() {
+    use std::io::Read;
+
+    use io_smtp::client::SmtpClientStdConnectOptions;
+    use pimalaya_stream::{
+        proxy::Proxy,
+        tls::{Rustls, Tls, TlsProvider},
+    };
+    use url::Url;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut header = [0; 5];
+        stream.read_exact(&mut header).unwrap();
+        let len = u16::from_be_bytes([header[3], header[4]]);
+        let mut hello = vec![0; usize::from(len)];
+        stream.read_exact(&mut hello).unwrap();
+        hello
+    });
+
+    let tls = Tls {
+        provider: Some(TlsProvider::Rustls),
+        rustls: Rustls {
+            alpn: vec![String::from("smtp")],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let opts = SmtpClientStdConnectOptions {
+        tls,
+        proxy: Proxy::None,
+        ..Default::default()
+    };
+
+    let url = Url::parse(&format!("smtps://127.0.0.1:{port}")).unwrap();
+    assert!(SmtpClientStd::connect(&url, domain(), opts).is_err());
+
+    let hello = server.join().unwrap();
+    let offered = hello.windows(5).any(|window| window == b"\x04smtp");
+    assert!(offered, "no smtp ALPN in the ClientHello");
+}
+
+/// ALPN lists set both on the TLS options and on the session, and
+/// different, fail the connect before any socket opens.
+#[cfg(any(
+    feature = "rustls-aws",
+    feature = "rustls-ring",
+    feature = "native-tls"
+))]
+#[test]
+fn conflicting_alpn_lists_fail_before_connecting() {
+    use io_smtp::{client::SmtpClientStdConnectOptions, session::SmtpSessionOpenOptions};
+    use pimalaya_stream::tls::{Rustls, Tls};
+    use url::Url;
+
+    let tls = Tls {
+        rustls: Rustls {
+            alpn: vec![String::from("smtp")],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let session = SmtpSessionOpenOptions {
+        alpn: vec![String::from("lmtp")],
+        ..Default::default()
+    };
+
+    let opts = SmtpClientStdConnectOptions {
+        tls,
+        session,
+        ..Default::default()
+    };
+
+    let url = Url::parse("smtps://127.0.0.1:1").unwrap();
+    let err = SmtpClientStd::connect(&url, domain(), opts).unwrap_err();
+
+    let SmtpClientError::AlpnConflict { tls, session } = err else {
+        panic!("expected an ALPN conflict, got {err:?}");
+    };
+
+    assert_eq!((tls, session), (vec!["smtp".into()], vec!["lmtp".into()]));
+}

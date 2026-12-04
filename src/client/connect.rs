@@ -8,7 +8,7 @@
 
 use core::pin::pin;
 
-use alloc::{borrow::Cow, boxed::Box, vec::Vec};
+use alloc::{borrow::Cow, boxed::Box, string::String, vec::Vec};
 
 use std::io::{self, Read, Write};
 
@@ -45,9 +45,13 @@ pub struct SmtpClientStdConnectOptions {
     /// How the TLS transports are secured, implicit or via STARTTLS
     /// (see [`SmtpSessionOpenOptions::starttls`]).
     ///
-    /// It carries the rustls/native-tls options and the ALPN list (see
+    /// It carries the rustls/native-tls options. The session asks its
+    /// ALPN protocols from [`SmtpSessionOpenOptions::alpn`] (see
     /// [`SmtpClientStd::default_alpn`] for the SMTP-conformant
-    /// `["smtp"]`; set `tls.rustls.alpn` to an empty vec to skip ALPN).
+    /// `["smtp"]`); when that list is empty, the ALPN list of these
+    /// options (`tls.rustls.alpn`) takes its place, and when both are set
+    /// and differ, [`SmtpClientStd::connect`] fails with
+    /// [`SmtpClientError::AlpnConflict`] before connecting.
     pub tls: Tls,
     /// How the TCP and TLS transports reach the server.
     ///
@@ -93,8 +97,17 @@ impl SmtpClientStd {
             tls,
             proxy,
             sasl,
-            session,
+            mut session,
         } = opts;
+
+        if session.alpn.is_empty() {
+            session.alpn = tls.rustls.alpn.clone();
+        } else if !tls.rustls.alpn.is_empty() && tls.rustls.alpn != session.alpn {
+            return Err(SmtpClientError::AlpnConflict {
+                tls: tls.rustls.alpn,
+                session: session.alpn,
+            });
+        }
 
         let transport = SmtpSessionTransport::from_url(url)?;
         let sasl = sasl.map(with_client_nonce);
@@ -102,6 +115,7 @@ impl SmtpClientStd {
         let mut buffer = ReadBuffer::new(READ_BUFFER_SIZE, READ_BUFFER_LIMIT);
         let mut pump = Pump::<Smtp, _, _>::new(open, &mut buffer);
         let mut stream: Option<Stream> = None;
+        let mut tcp_host = String::new();
 
         while let Some((ask, answer)) = pump.resume() {
             match ask {
@@ -113,11 +127,15 @@ impl SmtpClientStd {
                                 ..Default::default()
                             };
 
+                            tcp_host = host.clone();
                             Stream::connect_tcp(host, port, opts)
                         }
-                        NetEndpoint::Tls { host, port } => {
+                        NetEndpoint::Tls { host, port, alpn } => {
+                            let mut tls = tls.clone();
+                            tls.rustls.alpn = alpn;
+
                             let opts = TlsConnectOptions {
-                                tls: tls.clone(),
+                                tls,
                                 proxy: proxy.clone(),
                                 ..Default::default()
                             };
@@ -137,8 +155,12 @@ impl SmtpClientStd {
                         Err(err) => answer.fail::<NetConnect>(net::failed(err)),
                     }
                 }
-                SmtpYield::TlsUpgrade(_) => {
+                SmtpYield::TlsUpgrade((_, host, alpn)) => {
+                    let mut tls = tls.clone();
+                    tls.rustls.alpn = alpn;
+
                     let secure = match stream.take() {
+                        Some(_) if host != tcp_host => Err(net::other_host(&host, &tcp_host)),
                         Some(plain) => plain.upgrade_tls(&tls).map_err(net::failed),
                         None => Err(not_connected()),
                     };

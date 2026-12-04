@@ -147,6 +147,17 @@ pub enum SmtpClientError {
     /// The composite message send coroutine failed.
     #[error(transparent)]
     MessageSend(#[from] SmtpMessageSendError),
+    /// The ALPN protocols were set both in the TLS options and in the
+    /// session options of `SmtpClientStd::connect`, and differ: which
+    /// to offer is ambiguous, so the connect fails before opening a
+    /// socket.
+    #[error("ALPN set in the TLS options as {tls:?} and in the session options as {session:?}")]
+    AlpnConflict {
+        /// The protocols of `tls.rustls.alpn`.
+        tls: Vec<String>,
+        /// The protocols of `session.alpn`.
+        session: Vec<String>,
+    },
     /// The implementor's own transport failed.
     ///
     /// [`SmtpClientStd`] answers its I/O failures to the coroutine, so they

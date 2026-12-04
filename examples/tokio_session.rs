@@ -57,7 +57,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .ok();
 
     let config = ClientConfig::with_platform_verifier()?;
-    let connector = TlsConnector::from(Arc::new(config));
 
     let sasl = env::var("LOGIN")
         .ok()
@@ -70,11 +69,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let opts = SmtpSessionOpenOptions {
         starttls,
+        alpn: default_alpn(),
         ..Default::default()
     };
 
     let (mut client, capabilities) =
-        SmtpClientTokio::connect(&url, &connector, domain, sasl, opts).await?;
+        SmtpClientTokio::connect(&url, &config, domain, sasl, opts).await?;
 
     for capability in &capabilities {
         println!("{capability}");
@@ -102,7 +102,7 @@ impl SmtpClientTokio {
     /// always comes before any read, write or upgrade.
     async fn connect(
         url: &Url,
-        connector: &TlsConnector,
+        config: &ClientConfig,
         domain: SmtpEhloDomain<'_>,
         sasl: Option<impl Into<Sasl>>,
         opts: SmtpSessionOpenOptions,
@@ -119,10 +119,13 @@ impl SmtpClientTokio {
             match ask {
                 SmtpYield::Connect(NetEndpoint::Tcp { host, port }) => {
                     let sock = TcpStream::connect((host.as_str(), port)).await?;
-                    stream = Some(TokioStream::Tcp(sock, host));
+                    stream = Some(TokioStream::Tcp(sock));
                     answer.reply(SmtpReply::Connect(Ok(HANDLE)));
                 }
-                SmtpYield::Connect(NetEndpoint::Tls { host, port }) => {
+                SmtpYield::Connect(NetEndpoint::Tls { host, port, alpn }) => {
+                    let mut config = config.clone();
+                    config.alpn_protocols = alpn.into_iter().map(String::into_bytes).collect();
+                    let connector = TlsConnector::from(Arc::new(config));
                     let name = ServerName::try_from(host.clone())?;
                     let sock = TcpStream::connect((host.as_str(), port)).await?;
                     let tls = connector.connect(name, sock).await?;
@@ -134,9 +137,12 @@ impl SmtpClientTokio {
                     stream = Some(TokioStream::Unix(sock));
                     answer.reply(SmtpReply::Connect(Ok(HANDLE)));
                 }
-                SmtpYield::TlsUpgrade(_) => {
+                SmtpYield::TlsUpgrade((_, host, alpn)) => {
+                    let mut config = config.clone();
+                    config.alpn_protocols = alpn.into_iter().map(String::into_bytes).collect();
+                    let connector = TlsConnector::from(Arc::new(config));
                     let plain = stream.take().ok_or_else(missing)?;
-                    stream = Some(plain.upgrade_tls(connector).await?);
+                    stream = Some(plain.upgrade_tls(&connector, host).await?);
                     answer.reply(SmtpReply::TlsUpgrade(Ok(())));
                 }
                 SmtpYield::Read((handle, _)) => {
@@ -212,9 +218,8 @@ impl SmtpClientAsync for SmtpClientTokio {
 /// The sockets [`smtp_session_open`] can ask for, plus the TLS session a
 /// STARTTLS upgrade swaps in.
 enum TokioStream {
-    /// Plain TCP, from an `smtp://` URL, with its host name kept for the
-    /// certificate check of a later upgrade.
-    Tcp(TcpStream, String),
+    /// Plain TCP, from an `smtp://` URL.
+    Tcp(TcpStream),
     /// TLS, either from an `smtps://` URL or from a STARTTLS upgrade.
     ///
     /// Boxed because a rustls session is far bigger than a bare socket,
@@ -228,7 +233,7 @@ impl TokioStream {
     /// Reads whatever the socket has.
     async fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
-            Self::Tcp(stream, _) => stream.read(buf).await,
+            Self::Tcp(stream) => stream.read(buf).await,
             Self::Tls(stream) => stream.read(buf).await,
             Self::Unix(stream) => stream.read(buf).await,
         }
@@ -238,16 +243,21 @@ impl TokioStream {
     /// exchange.
     async fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
         match self {
-            Self::Tcp(stream, _) => stream.write_all(bytes).await,
+            Self::Tcp(stream) => stream.write_all(bytes).await,
             Self::Tls(stream) => stream.write_all(bytes).await,
             Self::Unix(stream) => stream.write_all(bytes).await,
         }
     }
 
     /// Consumes the plaintext socket and hands it to rustls, the
-    /// STARTTLS half the coroutine cannot perform itself.
-    async fn upgrade_tls(self, connector: &TlsConnector) -> Result<Self, Box<dyn Error>> {
-        let Self::Tcp(sock, host) = self else {
+    /// STARTTLS half the coroutine cannot perform itself, verifying the
+    /// certificate against `host`, the one the session asked.
+    async fn upgrade_tls(
+        self,
+        connector: &TlsConnector,
+        host: String,
+    ) -> Result<Self, Box<dyn Error>> {
+        let Self::Tcp(sock) = self else {
             let err = String::from("SMTP STARTTLS upgrade on an already-encrypted transport");
             return Err(err.into());
         };

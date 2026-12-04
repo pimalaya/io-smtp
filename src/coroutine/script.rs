@@ -31,8 +31,9 @@ pub(crate) enum Step<'a> {
     /// The coroutine connects to this endpoint; the host replies with
     /// [`HANDLE`].
     Connect(NetEndpoint),
-    /// The coroutine upgrades its stream to TLS.
-    TlsUpgrade,
+    /// The coroutine upgrades its stream to TLS, naming this certificate
+    /// host and offering these ALPN protocols.
+    TlsUpgrade(&'a str, &'a [&'a str]),
     /// The coroutine asks anything; the host fails it with this error.
     Fail(NetError),
 }
@@ -75,7 +76,9 @@ pub(crate) fn script<F: Future>(coroutine: F, steps: &[Step<'_>]) -> F::Output {
                 assert_eq!(endpoint, expected, "unexpected endpoint");
                 answer.reply(SmtpReply::Connect(Ok(HANDLE)));
             }
-            (SmtpYield::TlsUpgrade(_), Some(Step::TlsUpgrade)) => {
+            (SmtpYield::TlsUpgrade((_, host, alpn)), Some(Step::TlsUpgrade(name, offered))) => {
+                assert_eq!(host, name, "unexpected certificate host");
+                assert_eq!(alpn, offered, "unexpected ALPN protocols");
                 answer.reply(SmtpReply::TlsUpgrade(Ok(())));
             }
             (ask, step) => panic!("expected {step:?}, got {}", describe(ask)),
@@ -95,7 +98,7 @@ fn describe(ask: SmtpYield) -> String {
         SmtpYield::Write((_, pieces)) => format!("Write({:?})", escape(&pieces)),
         SmtpYield::Read(_) => String::from("Read"),
         SmtpYield::Connect(endpoint) => format!("Connect({endpoint:?})"),
-        SmtpYield::TlsUpgrade(_) => String::from("TlsUpgrade"),
+        SmtpYield::TlsUpgrade((_, host, alpn)) => format!("TlsUpgrade({host:?}, {alpn:?})"),
     }
 }
 

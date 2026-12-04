@@ -131,6 +131,7 @@ where
         "https" => NetEndpoint::Tls {
             host: host.to_owned(),
             port,
+            alpn: vec![String::from("http/1.1")],
         },
         _ => NetEndpoint::Tcp {
             host: host.to_owned(),

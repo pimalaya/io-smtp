@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Added `SmtpSessionOpenOptions::alpn`, the ALPN protocols the session asks on its TLS connect and its STARTTLS upgrade, empty by default (`default_alpn()` is `["smtp"]`).
+- Added `SmtpSessionOpenError::StartTlsOverUnix`: STARTTLS on a unix socket fails before connecting, having no host name to verify.
+- Added `SmtpClientError::AlpnConflict`: `SmtpClientStd::connect` fails before connecting when `tls.rustls.alpn` and `session.alpn` are both set and differ.
+
+### Changed
+
+- **BREAKING**: The STARTTLS upgrade names the transport host as the certificate's, and the hosts offer the ALPN protocols the session asks.
+
+  `NetHost` no longer reads the ALPN list of its `Tls`, being shared by the sessions of several protocols: each session asks its own through `SmtpSessionOpenOptions::alpn`. `SmtpClientStd::connect` offers `session.alpn`, or `tls.rustls.alpn` when the session's list is empty, so a list configured on the TLS options keeps being offered; a caller setting `tls.rustls.alpn` (such as himalaya, through `into_tls(config.alpn)`) should move it to `SmtpSessionOpenOptions::alpn`. Both hosts refuse an upgrade naming another host than the one the stream connected to.
+
 ## [0.10.0] - 2026-11-19
 
 ### Added
