@@ -4,11 +4,14 @@
 //! way, whatever the protocol above them: this is that answer, meant to
 //! move to pimalaya-stream next to the streams it opens.
 
+use core::time::Duration;
+
 use alloc::{boxed::Box, format, string::String, vec::Vec};
 
 use std::io::{self, Read};
 
 use pimalaya_stream::{
+    retry::Retry,
     stream::{Stream, TcpConnectOptions, TlsConnectOptions, UnixConnectOptions},
     tls::Tls,
 };
@@ -16,11 +19,16 @@ use pimalaya_stream::{
 use crate::client;
 use pimalaya_coroutine::{buffer::*, net::*, pump::*, vocab::*};
 
+/// The shortest read timeout a socket takes, standing for a zero one.
+const MIN_READ_TIMEOUT: Duration = Duration::from_micros(1);
+
 /// The streams of one application, each behind the handle it was given,
 /// with the host it connected to.
 ///
-/// Every failure goes to the coroutine that asked, as a [`NetError`].
-/// Read timeouts are not applied yet.
+/// Every failure goes to the coroutine that asked, as a [`NetError`]. A
+/// read asking a timeout waits that long for a byte, then answers
+/// [`NetError::TimedOut`]; a read asking none waits as long as the stream's
+/// own [`Retry`] allows.
 #[derive(Debug, Default)]
 pub struct NetHost {
     tls: Tls,
@@ -61,8 +69,11 @@ impl NetHost {
                 Ok(()) => answer.reply(<V as Yields<NetTlsUpgrade>>::reply(Ok(()))),
                 Err(err) => answer.fail::<NetTlsUpgrade>(err),
             },
-            NetYield::Read((handle, _)) => match self.index(handle) {
-                Ok(i) => client::read(answer, handle, |spare| self.streams[i].1.read(spare)),
+            NetYield::Read((handle, timeout)) => match self.index(handle) {
+                Ok(i) => {
+                    let stream = &mut self.streams[i].1;
+                    client::read(answer, handle, |spare| read(stream, spare, timeout));
+                }
                 Err(err) => answer.fail::<NetRead>(err),
             },
             NetYield::Write((handle, bytes)) => {
@@ -133,6 +144,48 @@ impl NetHost {
         let unknown = || io::Error::new(io::ErrorKind::NotFound, "unknown stream");
         i.ok_or_else(|| NetError::failed(unknown()))
     }
+}
+
+/// Reads from `stream` into `spare`, waiting at most `timeout` for a byte
+/// when one is asked.
+///
+/// The asked timeout stands for the stream's [`Retry`] budget and its
+/// socket read deadline during this read alone, both put back after it. A
+/// budget running out answers [`NetError::TimedOut`]; with no timeout
+/// asked, it is the stream failing, kept whole.
+pub(crate) fn read(
+    stream: &mut Stream,
+    spare: &mut [u8],
+    timeout: Option<Duration>,
+) -> Result<usize, NetError> {
+    let Some(timeout) = timeout else {
+        return stream.read(spare).map_err(NetError::failed);
+    };
+
+    let opened = stream.retry;
+    arm(stream, Retry::Until(timeout.max(MIN_READ_TIMEOUT)))?;
+    let read = stream.read(spare);
+    arm(stream, opened)?;
+
+    read.map_err(|err| match err.kind() {
+        io::ErrorKind::TimedOut => NetError::TimedOut,
+        _ => NetError::failed(err),
+    })
+}
+
+/// Gives `stream` the `retry` strategy and the socket read deadline it
+/// implies, as connecting with it does.
+fn arm(stream: &mut Stream, retry: Retry) -> Result<(), NetError> {
+    let deadline = match retry {
+        Retry::Until(timeout) => Some(timeout),
+        Retry::Never => None,
+    };
+
+    stream
+        .set_read_timeout(deadline)
+        .map_err(NetError::failed)?;
+    stream.retry = retry;
+    Ok(())
 }
 
 /// A TLS upgrade naming a certificate host other than the one the stream

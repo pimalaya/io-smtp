@@ -497,7 +497,9 @@ impl SmtpClient for SmtpClientStd {
         while let Some((ask, answer)) = pump.resume() {
             match ask {
                 SmtpYield::Read((handle, _)) => {
-                    read(answer, handle, |spare| self.stream.read(spare));
+                    read(answer, handle, |spare| {
+                        self.stream.read(spare).map_err(NetError::failed)
+                    });
                 }
                 SmtpYield::Write((_, bytes)) => {
                     let written = write(&mut *self.stream, &bytes);
@@ -609,7 +611,7 @@ impl<T: Read + Write + Send + Any> SmtpStream for T {
 pub(crate) fn read<V, B>(
     mut answer: Answer<'_, V, B>,
     handle: Handle,
-    read: impl FnOnce(&mut [u8]) -> io::Result<usize>,
+    read: impl FnOnce(&mut [u8]) -> Result<usize, NetError>,
 ) where
     V: Yields<NetRead>,
     B: HostBuffers,
@@ -617,7 +619,7 @@ pub(crate) fn read<V, B>(
     match answer.spare(handle) {
         Ok(spare) => match read(spare) {
             Ok(n) => answer.filled(handle, n),
-            Err(err) => answer.fail::<NetRead>(NetError::failed(err)),
+            Err(err) => answer.fail::<NetRead>(err),
         },
         Err(err) => answer.fail::<NetRead>(err.into()),
     }

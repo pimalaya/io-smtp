@@ -10,7 +10,7 @@ use core::pin::pin;
 
 use alloc::{borrow::Cow, boxed::Box, string::String, vec::Vec};
 
-use std::io::{self, Read};
+use std::io;
 
 use io_sasl::mechanism::Sasl;
 #[cfg(feature = "scram")]
@@ -173,8 +173,10 @@ impl SmtpClientStd {
                         Err(err) => answer.fail::<NetTlsUpgrade>(err),
                     }
                 }
-                SmtpYield::Read((handle, _)) => match stream.as_mut() {
-                    Some(stream) => client::read(answer, handle, |spare| stream.read(spare)),
+                SmtpYield::Read((handle, timeout)) => match stream.as_mut() {
+                    Some(stream) => {
+                        client::read(answer, handle, |spare| net::read(stream, spare, timeout))
+                    }
                     None => answer.fail::<NetRead>(not_connected()),
                 },
                 SmtpYield::Write((_, bytes)) => {
