@@ -299,4 +299,19 @@ mod tests {
             SmtpStartTlsError::Send(SmtpCommandSendError::Net(NetError::TimedOut))
         ));
     }
+
+    /// A complete reply that is no SMTP reply fails as such, before any
+    /// upgrade.
+    #[test]
+    fn an_unparsable_reply_fails_the_exchange() {
+        let steps = [Write(b"STARTTLS\r\n"), Read(b"2x0 ready\r\n")];
+        let err = script(smtp_start_tls(Io::<Smtp>::new(), HANDLE), &steps).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                SmtpStartTlsError::Send(SmtpCommandSendError::ParseResponse(_))
+            ),
+            "{err:?}"
+        );
+    }
 }

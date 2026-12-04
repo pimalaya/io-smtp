@@ -280,4 +280,20 @@ mod tests {
             SmtpAuthAnonymousError::Send(SmtpCommandSendError::Eof)
         ));
     }
+
+    /// Without an initial response, a server accepting before asking for
+    /// the trace never saw what it claims to accept.
+    #[test]
+    fn non_ir_success_before_the_trace_returns_expected_continuation_error() {
+        let opts = SmtpAuthAnonymousOptions {
+            initial_request: false,
+            ..Default::default()
+        };
+        let steps = [Write(b"AUTH ANONYMOUS\r\n"), Read(b"235 OK\r\n")];
+        let err = run(TRACE, &opts, &steps).unwrap_err();
+        assert!(
+            matches!(err, SmtpAuthAnonymousError::ExpectedContinuationRequest),
+            "{err:?}"
+        );
+    }
 }

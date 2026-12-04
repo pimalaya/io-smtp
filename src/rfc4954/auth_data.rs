@@ -145,4 +145,18 @@ mod tests {
             Ok(SmtpAuthData::Cancel)
         ));
     }
+
+    #[test]
+    fn data_without_its_line_end_or_not_base64_is_refused() {
+        assert!(!SmtpAuthData::is_complete(b"AGFs"));
+        assert!(SmtpAuthData::is_complete(b"AGFs\r\n"));
+        assert!(matches!(
+            SmtpAuthData::parse(b"AGFs"),
+            Err(SmtpAuthDataError::Incomplete)
+        ));
+        assert!(matches!(
+            SmtpAuthData::parse(b"!!\r\n"),
+            Err(SmtpAuthDataError::Base64)
+        ));
+    }
 }

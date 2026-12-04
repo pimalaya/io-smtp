@@ -603,4 +603,25 @@ mod tests {
         assert!(Base64Codec::default().decode_vec(text.as_bytes(), &mut decoded));
         decoded
     }
+
+    /// A server answering the client-first message with 235 proved
+    /// nothing: the mechanism refuses it as unverified, not as a plain
+    /// rejection.
+    #[test]
+    fn success_to_the_client_first_returns_mechanism_error() {
+        let ex = Exchange::new();
+        let steps = [
+            Write(&ex.auth),
+            Read(b"235 2.7.0 Authentication successful\r\n"),
+        ];
+
+        let err = run(&SmtpAuthScramSha256Options::default(), &steps).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                SmtpAuthScramSha256Error::Mechanism(SaslScramError::ServerSignatureNotVerified)
+            ),
+            "{err:?}"
+        );
+    }
 }

@@ -108,4 +108,10 @@ mod tests {
         let cap = SmtpAuthCapability::parse("AUTH").unwrap();
         assert!(cap.available_mechanisms().is_empty());
     }
+
+    #[test]
+    fn another_capability_line_is_refused() {
+        assert!(SmtpAuthCapability::parse("SIZE 1000").is_err());
+        assert!(SmtpAuthCapability::parse("").is_err());
+    }
 }

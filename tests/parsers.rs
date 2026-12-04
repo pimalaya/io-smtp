@@ -444,3 +444,144 @@ fn real_world_stalwart_greeting() {
         "ESMTP Stalwart Mail Server"
     );
 }
+
+/// Reply text built or parsed by hand never holds a line break, so it
+/// cannot smuggle a second reply line.
+#[test]
+fn text_refuses_line_breaks() {
+    use io_smtp::rfc5321::SmtpText;
+
+    for bytes in [&b"ok\r\n250 smuggled"[..], b"ok\n", b"ok\r", b""] {
+        assert!(SmtpText::parse(bytes).is_err(), "{bytes:?}");
+    }
+
+    let text = SmtpText::parse(b"mail.example ready").unwrap();
+    assert_eq!(text.to_string(), "mail.example ready");
+}
+
+/// Hand-built greetings and replies print and classify as parsed ones.
+#[test]
+fn built_greetings_and_replies_match_parsed_ones() {
+    use io_smtp::rfc5321::SmtpText;
+
+    let domain = SmtpText::parse(b"mx.example").unwrap();
+    let text = SmtpText::parse(b"ESMTP ready").unwrap();
+    let greeting = SmtpGreeting::new(domain.clone(), Some(text));
+    assert_eq!(greeting.to_string(), "220 mx.example ESMTP ready");
+    assert_eq!(
+        SmtpGreeting::parse(b"220 mx.example ESMTP ready\r\n").unwrap(),
+        greeting
+    );
+    assert_eq!(
+        SmtpGreeting::new(domain.clone(), None).to_string(),
+        "220 mx.example"
+    );
+
+    let ok = SmtpResponse::new(SmtpReplyCode::OK, domain.clone());
+    assert!(ok.is_success() && !ok.is_error());
+    assert_eq!(SmtpResponse::parse(b"250 mx.example\r\n").unwrap(), ok);
+
+    let refused = SmtpResponse::new(SmtpReplyCode::SYNTAX_ERROR, domain.clone());
+    assert!(refused.is_error() && !refused.is_success());
+
+    let lines = SmtpResponse::parse(b"250-a\r\n250 b\r\n").unwrap().lines;
+    let lines: Vec<String> = lines.into_inner().iter().map(ToString::to_string).collect();
+    assert_eq!(lines, ["a", "b"]);
+}
+
+/// An EHLO argument built from an address prints as the address literal
+/// RFC 5321 section 4.1.3 asks, and survives its source.
+#[test]
+fn ehlo_arguments_from_addresses_print_as_literals() {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    use bounded_static::{IntoBoundedStatic, ToBoundedStatic};
+    use io_smtp::rfc5321::{SmtpAddressLiteral, SmtpEhloDomain};
+
+    let v4 = SmtpEhloDomain::from(Ipv4Addr::new(192, 0, 2, 1));
+    assert_eq!(v4.to_string(), "[192.0.2.1]");
+    let v6 = SmtpEhloDomain::from("2001:db8::1".parse::<Ipv6Addr>().unwrap());
+    assert_eq!(v6.to_string(), "[IPv6:2001:db8::1]");
+    let named = SmtpEhloDomain::from(SmtpDomain::try_from("client.example").unwrap());
+    assert_eq!(named.to_string(), "client.example");
+
+    let owned = {
+        let source = String::from("[x-tag:opaque]");
+        let literal = SmtpAddressLiteral::try_from(source.as_str()).unwrap();
+        assert_eq!(literal.to_static(), literal.clone().into_static());
+        SmtpEhloDomain::from(literal.into_static())
+    };
+    assert_eq!(owned.to_string(), "[x-tag:opaque]");
+
+    for literal in ["[192.0.2.1]", "[IPv6:2001:db8::1]"] {
+        let parsed = SmtpAddressLiteral::try_from(literal).unwrap();
+        assert_eq!(parsed.to_static().to_string(), literal);
+        assert_eq!(parsed.into_static().to_string(), literal);
+    }
+}
+
+/// The SIZE capability: its limit, none when bare or zero, and a clear
+/// error for anything else.
+#[test]
+fn size_capability_reads_the_server_limit() {
+    use io_smtp::rfc1870::size::{SmtpSizeCapability, SmtpSizeCapabilityError};
+
+    assert_eq!(
+        SmtpSizeCapability::parse("SIZE 52428800").unwrap().0,
+        52428800
+    );
+    assert_eq!(SmtpSizeCapability::parse("size").unwrap().0, 0);
+    assert!(matches!(
+        SmtpSizeCapability::parse("AUTH PLAIN"),
+        Err(SmtpSizeCapabilityError::InvalidKey(key)) if key == "AUTH"
+    ));
+    assert!(matches!(
+        SmtpSizeCapability::parse(""),
+        Err(SmtpSizeCapabilityError::InvalidKey(_))
+    ));
+    assert!(matches!(
+        SmtpSizeCapability::parse("SIZE -1"),
+        Err(SmtpSizeCapabilityError::InvalidValue(_, value)) if value == "-1"
+    ));
+}
+
+/// DSN parameters print as RFC 3461 spells them.
+#[test]
+fn dsn_parameters_print_as_rfc3461_spells_them() {
+    use io_smtp::rfc3461::parameter::{SmtpDsnNotify, SmtpDsnRet};
+
+    assert_eq!(SmtpDsnRet::Full.into_parameter().to_string(), "RET=FULL");
+    assert_eq!(
+        SmtpDsnNotify::NEVER.into_parameter().to_string(),
+        "NOTIFY=NEVER"
+    );
+    let all = SmtpDsnNotify::DELAY.or(SmtpDsnNotify::SUCCESS);
+    assert_eq!(
+        all.or(SmtpDsnNotify::FAILURE).into_parameter().to_string(),
+        "NOTIFY=SUCCESS,FAILURE,DELAY"
+    );
+    assert!(all.contains(SmtpDsnNotify::DELAY) && !all.contains(SmtpDsnNotify::FAILURE));
+}
+
+/// Enhanced status codes classify by their class digit.
+#[test]
+fn enhanced_status_codes_classify_by_class() {
+    use io_smtp::rfc3463::enhanced_status_code::SmtpEnhancedStatusCode;
+
+    let classes = [2, 4, 5].map(|class| {
+        let code = SmtpEnhancedStatusCode::new(class, 1, 0).unwrap();
+        [
+            code.is_success(),
+            code.is_temporary_failure(),
+            code.is_permanent_failure(),
+        ]
+    });
+    assert_eq!(
+        classes,
+        [
+            [true, false, false],
+            [false, true, false],
+            [false, false, true]
+        ]
+    );
+}

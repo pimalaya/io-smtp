@@ -340,4 +340,20 @@ mod tests {
             SmtpAuthOauthbearerError::Send(SmtpCommandSendError::Eof)
         ));
     }
+
+    /// Without an initial response, a server accepting before asking for
+    /// the token never saw what it claims to accept.
+    #[test]
+    fn non_ir_success_before_the_token_returns_expected_continuation_error() {
+        let opts = SmtpAuthOauthbearerOptions {
+            initial_request: false,
+            ..Default::default()
+        };
+        let steps = [Write(b"AUTH OAUTHBEARER\r\n"), Read(b"235 OK\r\n")];
+        let err = run(&opts, &steps).unwrap_err();
+        assert!(
+            matches!(err, SmtpAuthOauthbearerError::ExpectedContinuationRequest),
+            "{err:?}"
+        );
+    }
 }

@@ -37,9 +37,6 @@ pub fn escape_byte_string(bytes: impl AsRef<[u8]>) -> String {
 pub mod parsers {
     //! Chumsky parser helpers for SMTP byte-slice parsing.
 
-    #[cfg(test)]
-    use core::str::from_utf8;
-
     #[cfg(any(feature = "client", test))]
     use alloc::{
         format,
@@ -132,43 +129,13 @@ pub mod parsers {
         just(b' ').ignored()
     }
 
-    /// Match the exact bytes in `kw` (case-insensitive ASCII).
-    ///
-    /// Prefer `just(kw)` for case-sensitive matches: chumsky
-    /// generates better `ExpectedFound` errors automatically. Use
-    /// this only when case-folding is needed.
-    #[cfg(test)]
-    pub fn tag_no_case<'src>(
-        kw: &'static [u8],
-    ) -> impl Parser<'src, &'src [u8], (), Extra<'src>> + Clone {
-        any()
-            .repeated()
-            .at_least(kw.len())
-            .at_most(kw.len())
-            .to_slice()
-            .try_map(move |bytes: &[u8], span| {
-                if bytes.eq_ignore_ascii_case(kw) {
-                    Ok(())
-                } else {
-                    let expected = from_utf8(kw).unwrap_or("<binary>").to_uppercase();
-                    let found = from_utf8(bytes)
-                        .map(|s| format!("{s:?}"))
-                        .unwrap_or_else(|_| format!("{bytes:?}"));
-                    Err(Rich::custom(
-                        span,
-                        format!("expected {expected:?} (case-insensitive), found {found}"),
-                    ))
-                }
-            })
-    }
-
     #[cfg(test)]
     mod tests {
         use alloc::string::String;
 
         use chumsky::prelude::*;
 
-        use crate::utils::parsers::{Extra, format_rich_errors, tag_no_case};
+        use crate::utils::parsers::{Extra, format_rich_errors};
 
         fn parse_errors<'src, P, O>(parser: P, input: &'src [u8]) -> String
         where
@@ -234,13 +201,6 @@ pub mod parsers {
         }
 
         #[test]
-        fn tag_no_case_shows_expected_and_found() {
-            let msg = parse_errors(tag_no_case(b"EHLO"), b"QUIT");
-            assert!(msg.contains("EHLO"), "expected keyword in: {msg}");
-            assert!(msg.contains("QUIT"), "found value in: {msg}");
-        }
-
-        #[test]
         fn multiple_errors_are_joined_with_semicolon() {
             // NOTE: choice with two failing alternatives produces two
             // errors; chumsky merges them into one ExpectedFound
@@ -252,5 +212,36 @@ pub mod parsers {
                 "alternatives in: {msg}"
             );
         }
+
+        #[test]
+        fn a_trailing_byte_shows_end_of_input_expected() {
+            let msg = parse_errors(just(b'A').then_ignore(end()), b"AB");
+            assert_eq!(msg, "expected end of input, found 'B' at byte 1");
+        }
+
+        #[test]
+        fn a_filtered_byte_shows_something_else_expected() {
+            let msg = parse_errors(any().filter(|b| *b == b'A'), b"B");
+            assert_eq!(msg, "expected something else, found 'B' at byte 0");
+        }
+    }
+}
+
+#[cfg(all(test, feature = "client"))]
+mod tests {
+    use alloc::vec::Vec;
+
+    use crate::utils::escape_byte_string;
+
+    /// Logged peer bytes never carry a raw control or non-ASCII byte, so a
+    /// trace line cannot be split or forged by the peer.
+    #[test]
+    fn escaped_bytes_print_as_one_line_of_ascii() {
+        let every: Vec<u8> = (0..=255).collect();
+        let escaped = escape_byte_string(&every);
+        assert!(escaped.bytes().all(|b| b.is_ascii_graphic() || b == b' '));
+
+        let escaped = escape_byte_string(b"250 ok\r\n\t\"\\\x00\x0b\x7f\xff");
+        assert_eq!(escaped, r#"250 ok\r\n\t\"\\\x00\x0b\x7f\xff"#);
     }
 }
