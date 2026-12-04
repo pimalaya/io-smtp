@@ -128,6 +128,58 @@ fn blocking_std_host() {
     assert_eq!(server.join().unwrap(), expected());
 }
 
+/// The addresses a caller holds, as an application reads them from its
+/// own envelope.
+struct Envelope {
+    domain: String,
+    from: String,
+    to: Vec<String>,
+}
+
+impl Envelope {
+    fn new() -> Self {
+        Self {
+            domain: String::from("localhost"),
+            from: String::from("alice@localhost"),
+            to: vec![String::from("bob@localhost")],
+        }
+    }
+
+    fn domain(&self) -> SmtpEhloDomain<'_> {
+        SmtpEhloDomain::try_from(self.domain.as_str()).unwrap()
+    }
+
+    fn from(&self) -> SmtpReversePath<'_> {
+        SmtpReversePath::SmtpMailbox(SmtpMailbox::try_from(self.from.as_str()).unwrap())
+    }
+
+    fn to(&self) -> Vec<SmtpForwardPath<'_>> {
+        let to = self.to.iter().map(|to| SmtpMailbox::try_from(to.as_str()));
+        to.map(|to| SmtpForwardPath(to.unwrap())).collect()
+    }
+}
+
+/// The commands borrow their arguments for the length of the call: a
+/// caller sends with paths parsed from its own strings, without making
+/// them `'static`.
+#[test]
+fn blocking_std_host_with_borrowed_paths() {
+    let (addr, server) = serve();
+    let stream = std::net::TcpStream::connect(addr).unwrap();
+    let mut client = SmtpClientStd::new(stream);
+    let envelope = Envelope::new();
+
+    client.greeting().unwrap();
+    client.ehlo(envelope.domain()).unwrap();
+    let options = SmtpMessageSendOptions::default();
+    let refused = client.send(envelope.from(), envelope.to(), MESSAGE, options);
+    assert!(refused.unwrap().is_empty());
+    client.quit().unwrap();
+    drop(envelope);
+
+    assert_eq!(server.join().unwrap(), expected());
+}
+
 /// A tokio client: the same coroutines, answered with tokio sockets.
 struct SmtpClientTokio {
     stream: TcpStream,
@@ -200,6 +252,25 @@ async fn tokio_current_thread_host() {
     let refused = client.send(from(), to(), MESSAGE, options).await.unwrap();
     assert!(refused.is_empty());
     client.quit().await.unwrap();
+
+    assert_eq!(server.join().unwrap(), expected());
+}
+
+/// The async twin borrows the same way: the command future holds the
+/// caller's paths, not copies of them.
+#[tokio::test(flavor = "current_thread")]
+async fn tokio_current_thread_host_with_borrowed_paths() {
+    let (addr, server) = serve();
+    let mut client = SmtpClientTokio::connect(addr).await;
+    let envelope = Envelope::new();
+
+    client.greeting().await.unwrap();
+    client.ehlo(envelope.domain()).await.unwrap();
+    let options = SmtpMessageSendOptions::default();
+    let refused = client.send(envelope.from(), envelope.to(), MESSAGE, options);
+    assert!(refused.await.unwrap().is_empty());
+    client.quit().await.unwrap();
+    drop(envelope);
 
     assert_eq!(server.join().unwrap(), expected());
 }

@@ -78,3 +78,12 @@ It SHALL take the URL and the EHLO domain as its only required arguments and eve
 - GIVEN an `SmtpClientStd` whose STARTTLS failed with `Injection`, `500 injected\r\n` left in its buffer
 - WHEN the caller calls `set_stream` with a stream answering `250 over tls\r\n` and sends NOOP
 - THEN NOOP succeeds on the new stream's reply
+
+## Requirement: The commands borrow their arguments
+
+The methods of `SmtpClient` and `SmtpClientAsync` SHALL accept their paths, domains, parameters and raw command line with any lifetime, not only `'static`: a command runs to completion within the call, so a caller SHALL be able to send with values borrowed from its own strings, without copying them.
+
+### Scenario: Paths parsed from the caller's strings
+- GIVEN a reverse path and forward paths parsed from strings the caller owns
+- WHEN it calls `send` with them, then drops the strings
+- THEN the code compiles and the server receives `MAIL FROM`, `RCPT TO` and `DATA`

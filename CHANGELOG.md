@@ -38,6 +38,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Changed `SmtpResponse::parse` to read well-formed replies without the parser combinators: a `NOOP` costs about half as many instructions and a 103-line `EHLO` response about a quarter. The errors of a malformed reply are unchanged.
 
+- Relaxed the arguments of the `SmtpClient` and `SmtpClientAsync` commands from `'static` to any lifetime: `send`, `mail`, `rcpt`, `ehlo`, `helo`, `raw` and the `auth_*` methods accept paths, domains and parameters borrowed from the caller's own strings, as 0.10.0's `SmtpMessageSend::new` did. Existing calls compile unchanged.
+
 ### Removed
 
 - **BREAKING**: Removed `rfc3207::starttls::SmtpStartTlsCommand`, `rfc5321::data::SmtpDataCommand`, `rfc5321::data::SmtpDataBody`, `rfc5321::quit::SmtpQuitCommand` and `rfc5321::rset::SmtpRsetCommand`: since the coroutines moved to the flat core they write their command bytes as literals, and these types no longer said what goes on the wire.

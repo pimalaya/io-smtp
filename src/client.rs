@@ -261,7 +261,7 @@ smtp_client_commands! {
 
     /// `EHLO <domain>` (RFC 5321 §4.1.1.1), returning the raw
     /// capability lines the server reports.
-    fn ehlo(domain: SmtpEhloDomain<'static>) -> Vec<Cow<'static, str>> {
+    fn ehlo(domain: SmtpEhloDomain<'_>) -> Vec<Cow<'static, str>> {
         smtp_ehlo(IO, HANDLE, &domain)
     }
 
@@ -270,7 +270,7 @@ smtp_client_commands! {
     /// Use [`ehlo`](Self::ehlo) on any modern server; fall back to HELO
     /// only when the server rejects EHLO with 500/502, which
     /// [`SmtpEhloError::Rejected`] reports.
-    fn helo(domain: SmtpDomain<'static>) -> () {
+    fn helo(domain: SmtpDomain<'_>) -> () {
         smtp_helo(IO, HANDLE, &domain)
     }
 
@@ -295,7 +295,7 @@ smtp_client_commands! {
     ///
     /// The optional trace token is sent in cleartext for server-side
     /// logging; do not put credentials in it.
-    fn auth_anonymous(trace: Option<&str>, domain: SmtpEhloDomain<'static>) -> () {
+    fn auth_anonymous(trace: Option<&str>, domain: SmtpEhloDomain<'_>) -> () {
         smtp_auth_anonymous(IO, HANDLE, trace, &domain, &SmtpAuthAnonymousOptions::default())
     }
 
@@ -307,7 +307,7 @@ smtp_client_commands! {
     fn auth_login(
         login: &str,
         password: &SecretString,
-        domain: SmtpEhloDomain<'static>,
+        domain: SmtpEhloDomain<'_>,
     ) -> () {
         smtp_auth_login(IO, HANDLE, login, password, &domain, &SmtpAuthLoginOptions::default())
     }
@@ -317,7 +317,7 @@ smtp_client_commands! {
         authzid: Option<&str>,
         authcid: &str,
         password: &SecretString,
-        domain: SmtpEhloDomain<'static>,
+        domain: SmtpEhloDomain<'_>,
     ) -> () {
         smtp_auth_plain(
             IO,
@@ -340,7 +340,7 @@ smtp_client_commands! {
         host: &str,
         port: u16,
         token: &SecretString,
-        domain: SmtpEhloDomain<'static>,
+        domain: SmtpEhloDomain<'_>,
     ) -> () {
         smtp_auth_oauthbearer(
             IO,
@@ -362,7 +362,7 @@ smtp_client_commands! {
     fn auth_xoauth2(
         username: &str,
         token: &SecretString,
-        domain: SmtpEhloDomain<'static>,
+        domain: SmtpEhloDomain<'_>,
     ) -> () {
         smtp_auth_xoauth2(IO, HANDLE, username, token, &domain, &SmtpAuthXoauth2Options::default())
     }
@@ -377,7 +377,7 @@ smtp_client_commands! {
     #[cfg(feature = "scram")]
     fn auth_scram_sha256(
         creds: SaslScramCreds,
-        domain: SmtpEhloDomain<'static>,
+        domain: SmtpEhloDomain<'_>,
         opts: SaslScramOptions,
     ) -> () {
         smtp_auth_scram_sha256(
@@ -397,8 +397,8 @@ smtp_client_commands! {
     /// Pass an empty `parameters` vector for the bare form, non-empty
     /// entries for ESMTP parameters (`SIZE=`, `BODY=`, DSN).
     fn mail(
-        reverse_path: SmtpReversePath<'static>,
-        parameters: Vec<SmtpParameter<'static>>,
+        reverse_path: SmtpReversePath<'_>,
+        parameters: Vec<SmtpParameter<'_>>,
     ) -> () {
         smtp_mail(IO, HANDLE, &reverse_path, &parameters)
     }
@@ -408,8 +408,8 @@ smtp_client_commands! {
     /// Pass an empty `parameters` vector for the bare form, non-empty
     /// entries for ESMTP parameters (DSN `NOTIFY=`, `ORCPT=`).
     fn rcpt(
-        forward_path: SmtpForwardPath<'static>,
-        parameters: Vec<SmtpParameter<'static>>,
+        forward_path: SmtpForwardPath<'_>,
+        parameters: Vec<SmtpParameter<'_>>,
     ) -> () {
         smtp_rcpt(IO, HANDLE, &forward_path, &parameters)
     }
@@ -439,7 +439,7 @@ smtp_client_commands! {
     /// switch the stream into a different mode and have their own
     /// methods. The line is sent unchecked: a CR or LF in it starts
     /// another command.
-    fn raw(command: Cow<'static, str>) -> String {
+    fn raw(command: Cow<'_, str>) -> String {
         smtp_raw(IO, HANDLE, &command)
     }
 
@@ -451,8 +451,8 @@ smtp_client_commands! {
     /// an error naming a refused command, `RSET` was sent and the
     /// client can send again.
     fn send(
-        reverse_path: SmtpReversePath<'static>,
-        forward_paths: Vec<SmtpForwardPath<'static>>,
+        reverse_path: SmtpReversePath<'_>,
+        forward_paths: Vec<SmtpForwardPath<'_>>,
         message: &[u8],
         options: SmtpMessageSendOptions,
     ) -> Vec<SmtpMessageSendRefusal> {
