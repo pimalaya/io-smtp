@@ -64,3 +64,7 @@ The greeting and the `EHLO` response SHALL take the first word of their first li
 - GIVEN a server greeting with `220 [192.0.2.1] ESMTP ready\r\n`
 - WHEN the greeting is read
 - THEN it completes with the name `[192.0.2.1]` and the text `ESMTP ready`
+
+## Requirement: Well-formed replies skip the parser
+
+`SmtpResponse::parse`, which every reading coroutine calls, SHALL read a well-formed reply without the parser combinators and SHALL return for it what the chumsky parser returns. Any other input SHALL go to the chumsky parser, so that the errors of a malformed reply stay its own. A unit test SHALL check that both agree on every input one byte away from a set of replies.

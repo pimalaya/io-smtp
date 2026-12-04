@@ -32,6 +32,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Changed the `DATA` body rewrite to skip the CRLF line endings it leaves as they are in one tight loop, one iterator round per rewritten ending only: 10 MiB of 75-byte CRLF lines sent through `smtp_message_send` to an in-memory host cost 11.74 M instructions, against 13.22 M in 0.10.0.
 
+- Changed `SmtpResponse::parse` to read well-formed replies without the parser combinators: a `NOOP` costs about half as many instructions and a 103-line `EHLO` response about a quarter. The errors of a malformed reply are unchanged.
+
 ### Fixed
 
 - Fixed the server message buffer growing past the size cap: it doubled as `Vec` does, so a peer choosing its read lengths could end a message just under the cap in a buffer of almost twice the cap (50 MiB under the default 25 MiB). It now grows up to the cap at most.
