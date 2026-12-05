@@ -21,6 +21,7 @@ default = ["client", "scram", "std"]
 client = ["io-sasl/client"]
 server = ["io-sasl/server"]
 std = ["client", "url", "dep:pimalaya-stream", "pimalaya-stream/net", "dep:rand"]
+pim = ["client", "dep:io-pim"]
 scram = ["io-sasl/scram"]
 url = ["dep:url"]
 
@@ -58,10 +59,11 @@ required-features = ["std"]
 bounded-static = { version = "0.8", default-features = false, features = ["alloc"] }
 env_logger = "0.11"
 hmac = "0.13"
+io-pim = { version = "0.1", features = ["std"] }
 io-oauth = { version = "0.7", default-features = false, features = ["jwt-bearer", "rustls-ring"] }
 io-sasl = { version = "0.3", default-features = false }
 pbkdf2 = { version = "0.13", features = ["hmac"] }
-pimalaya-stream = { version = "0.4", default-features = false, features = ["net", "rustls-ring"] }
+pimalaya-stream = { version = "0.4", default-features = false, features = ["net", "process", "rustls-ring"] }
 rustls = { version = "0.23", features = ["ring"] }
 rustls-platform-verifier = "0.7"
 serde = { version = "1", features = ["derive"] }
@@ -77,6 +79,7 @@ bounded-static = { version = "0.8", default-features = false, features = ["alloc
 bounded-static-derive = { version = "0.8", default-features = false }
 chumsky = { version = "0.13", default-features = false }
 io-free = { version = "0.1", default-features = false }
+io-pim = { version = "0.1", optional = true, default-features = false }
 io-sasl = { version = "0.3", default-features = false }
 log = { version = "0.4", default-features = false }
 pimalaya-stream = { version = "0.4", default-features = false, optional = true }
@@ -86,4 +89,5 @@ url = { version = "2", default-features = false, optional = true }
 
 [patch.crates-io]
 io-free.git = "https://github.com/pimalaya/io-free"
-pimalaya-stream.git = "https://github.com/pimalaya/stream"
+io-pim.git = "https://github.com/pimalaya/io-pim"
+pimalaya-stream.path = "../stream"

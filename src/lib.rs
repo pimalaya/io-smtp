@@ -114,6 +114,9 @@ pub mod coroutine;
 #[cfg(feature = "client")]
 #[cfg_attr(docsrs, doc(cfg(feature = "client")))]
 pub mod message;
+#[cfg(feature = "pim")]
+#[cfg_attr(docsrs, doc(cfg(feature = "pim")))]
+pub mod pim;
 pub mod rfc1870;
 pub mod rfc3207;
 pub mod rfc3461;

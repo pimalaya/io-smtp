@@ -647,6 +647,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "io-pim"
+version = "0.1.0"
+source = "git+https://github.com/pimalaya/io-pim#d46e376ae00a20f104eef69f8649eedf92402a19"
+dependencies = [
+ "io-free",
+ "log",
+ "secrecy",
+]
+
+[[package]]
 name = "io-proxy"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -686,6 +696,7 @@ dependencies = [
  "hmac",
  "io-free",
  "io-oauth",
+ "io-pim",
  "io-sasl",
  "log",
  "pbkdf2",
@@ -967,7 +978,6 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 [[package]]
 name = "pimalaya-stream"
 version = "0.4.1"
-source = "git+https://github.com/pimalaya/stream#25ded9c5b63de6a8c9cabdec5d64f0e39c379d32"
 dependencies = [
  "anyhow",
  "io-free",
