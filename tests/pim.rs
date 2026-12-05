@@ -11,6 +11,7 @@ use std::{
     io::{BufRead, BufReader, Write},
     net::{SocketAddr, TcpListener},
     pin::pin,
+    slice,
     sync::{Arc, Mutex},
     thread,
 };
@@ -246,7 +247,7 @@ impl Host {
     }
 
     fn send(&mut self, backend: &mut AppBackend, n: usize) -> Result<PimMailSendOutput, PimError> {
-        self.run(pim_mail_send(backend, &mut (), &message(n)))
+        self.run(pim_mail_send(slice::from_mut(backend), &message(n)))
     }
 }
 
@@ -269,8 +270,7 @@ fn two_submissions_share_one_session_and_one_password_run() {
     let mut host = Host::new();
 
     let sent = host.run(assert_send(pim_mail_send(
-        &mut backend,
-        &mut (),
+        slice::from_mut(&mut backend),
         &message(1),
     )));
     assert!(matches!(sent, Ok(PimMailSendOutput::Sent)));
