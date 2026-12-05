@@ -388,17 +388,9 @@ pub struct SmtpSessionOpenData {
 /// greeting, sends EHLO, upgrades with STARTTLS and sends EHLO again
 /// when `opts.starttls`, then authenticates with `sasl`.
 ///
-/// The connect and the upgrade are requests like reads and writes: the
-/// host answers them with its own sockets and inherits the ordering.
-/// Both ask the TLS session to offer `opts.alpn`, and the upgrade names
-/// the transport host as the one the certificate must carry, so a host
-/// shared by several protocols and accounts needs no settings of its own
-/// per session. A unix socket refuses STARTTLS, having no such name.
-/// EHLO is sent again over TLS because RFC 3207 §4.2 invalidates the
-/// capabilities learnt before, and the upgrade is refused when the
-/// server sent bytes past its 220 reply. `sasl` of `None` stops after
-/// EHLO, which is what a pre-authenticated socket proxy wants. A SCRAM
-/// exchange draws nothing: its nonce travels with the credentials.
+/// It runs [`smtp_session_connect`] then [`smtp_session_start`]. A
+/// failure after the connection leaves its handle with the host: a host
+/// kept alive after the failure runs the two itself and closes it.
 pub async fn smtp_session_open<V: SmtpSessionIo>(
     io: Io<V>,
     transport: &SmtpSessionTransport,
@@ -406,16 +398,25 @@ pub async fn smtp_session_open<V: SmtpSessionIo>(
     sasl: Option<impl Into<Sasl>>,
     opts: &SmtpSessionOpenOptions,
 ) -> Result<(Handle, SmtpSessionOpenData), SmtpSessionOpenError> {
-    let starttls = match transport {
-        SmtpSessionTransport::Tcp { host, .. } if opts.starttls => Some(host),
-        SmtpSessionTransport::Tls { .. } if opts.starttls => {
-            return Err(SmtpSessionOpenError::StartTlsOverTls);
-        }
-        SmtpSessionTransport::Unix(_) if opts.starttls => {
-            return Err(SmtpSessionOpenError::StartTlsOverUnix);
-        }
-        _ => None,
-    };
+    let handle = smtp_session_connect(io, transport, opts).await?;
+    let data = smtp_session_start(io, handle, transport, domain, sasl, opts).await?;
+
+    Ok((handle, data))
+}
+
+/// Connects as `transport` says and returns the handle of the
+/// connection.
+///
+/// The connect is a request like reads and writes: the host answers it
+/// with its own sockets and inherits the ordering. An implicit TLS
+/// session offers `opts.alpn`. STARTTLS asked of a transport that cannot
+/// take it is refused before connecting.
+pub async fn smtp_session_connect<V: SmtpSessionIo>(
+    io: Io<V>,
+    transport: &SmtpSessionTransport,
+    opts: &SmtpSessionOpenOptions,
+) -> Result<Handle, SmtpSessionOpenError> {
+    starttls_host(transport, opts)?;
 
     let endpoint = match transport {
         SmtpSessionTransport::Tcp { host, port } => NetEndpoint::Tcp {
@@ -431,7 +432,31 @@ pub async fn smtp_session_open<V: SmtpSessionIo>(
     };
 
     debug!("open connection");
-    let handle = io.connect(endpoint).await?;
+    Ok(io.connect(endpoint).await?)
+}
+
+/// Starts a session on the connection `handle` to `transport`: reads the
+/// greeting, sends EHLO, upgrades with STARTTLS and sends EHLO again
+/// when `opts.starttls`, then authenticates with `sasl`.
+///
+/// The upgrade offers `opts.alpn` and names the transport host as the
+/// one the certificate must carry, so a host shared by several protocols
+/// and accounts needs no settings of its own per session. A unix socket
+/// refuses STARTTLS, having no such name. EHLO is sent again over TLS
+/// because RFC 3207 §4.2 invalidates the capabilities learnt before, and
+/// the upgrade is refused when the server sent bytes past its 220 reply.
+/// `sasl` of `None` stops after EHLO, which is what a pre-authenticated
+/// socket proxy wants. A SCRAM exchange draws nothing: its nonce travels
+/// with the credentials.
+pub async fn smtp_session_start<V: SmtpSessionIo>(
+    io: Io<V>,
+    handle: Handle,
+    transport: &SmtpSessionTransport,
+    domain: &SmtpEhloDomain<'_>,
+    sasl: Option<impl Into<Sasl>>,
+    opts: &SmtpSessionOpenOptions,
+) -> Result<SmtpSessionOpenData, SmtpSessionOpenError> {
+    let starttls = starttls_host(transport, opts)?;
 
     debug!("read greeting");
     smtp_greeting_get(io, handle).await?;
@@ -460,7 +485,25 @@ pub async fn smtp_session_open<V: SmtpSessionIo>(
         auth(io, handle, sasl.into(), domain, opts).await?;
     }
 
-    Ok((handle, SmtpSessionOpenData { capabilities }))
+    Ok(SmtpSessionOpenData { capabilities })
+}
+
+/// The host STARTTLS upgrades to, when `opts.starttls`, refusing a
+/// transport that cannot take it.
+fn starttls_host<'a>(
+    transport: &'a SmtpSessionTransport,
+    opts: &SmtpSessionOpenOptions,
+) -> Result<Option<&'a String>, SmtpSessionOpenError> {
+    match transport {
+        SmtpSessionTransport::Tcp { host, .. } if opts.starttls => Ok(Some(host)),
+        SmtpSessionTransport::Tls { .. } if opts.starttls => {
+            Err(SmtpSessionOpenError::StartTlsOverTls)
+        }
+        SmtpSessionTransport::Unix(_) if opts.starttls => {
+            Err(SmtpSessionOpenError::StartTlsOverUnix)
+        }
+        _ => Ok(None),
+    }
 }
 
 /// Runs the exchange of the mechanism the credentials name.
