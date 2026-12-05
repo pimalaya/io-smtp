@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Added `SmtpSessionOpenOptions::alpn`, the ALPN protocols the session asks on its TLS connect and its STARTTLS upgrade, empty by default (`default_alpn()` is `["smtp"]`).
+- Added `SmtpSessionOpenOptions::profile`, the io-free `NetProfile` the session connects with, `NetProfile(0)` by default: an application host maps it to the TLS and proxy of this session's own configuration.
 - Added `SmtpSessionOpenError::StartTlsOverUnix`: STARTTLS on a unix socket fails before connecting, having no host name to verify.
 - Added `SmtpClientError::AlpnConflict`: `SmtpClientStd::connect` fails before connecting when `tls.rustls.alpn` and `session.alpn` are both set and differ.
 - Added `SmtpClient::handle` and `SmtpClientAsync::handle`, the handle the commands run on, `HANDLE` by default.

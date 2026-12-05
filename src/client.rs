@@ -707,10 +707,12 @@ impl SmtpClientStd {
                     request: ask,
                     mut answer,
                 } => match ask {
-                    SmtpYield::Connect(endpoint) => match host.connect(endpoint) {
-                        Ok(handle) => answer.reply(SmtpOutput::Connect(Ok(handle))),
-                        Err(err) => answer.fail::<NetConnect>(err),
-                    },
+                    SmtpYield::Connect((endpoint, profile)) => {
+                        match host.connect(endpoint, profile) {
+                            Ok(handle) => answer.reply(SmtpOutput::Connect(Ok(handle))),
+                            Err(err) => answer.fail::<NetConnect>(err),
+                        }
+                    }
                     SmtpYield::TlsUpgrade((handle, name, alpn)) => {
                         match host.tls_upgrade(handle, &name, alpn) {
                             Ok(()) => answer.reply(SmtpOutput::TlsUpgrade(Ok(()))),

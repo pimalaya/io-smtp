@@ -8,7 +8,9 @@ use alloc::{format, string::String, vec::Vec};
 
 use io_free::{
     buffer::ReadBuffer,
-    net::{Handle, NetConnect, NetEndpoint, NetError, NetRead, NetTlsUpgrade, NetWrite},
+    net::{
+        Handle, NetConnect, NetEndpoint, NetError, NetProfile, NetRead, NetTlsUpgrade, NetWrite,
+    },
     pump::{Pump, PumpState},
 };
 
@@ -28,9 +30,12 @@ pub(crate) enum Step<'a> {
     /// The coroutine reads, every time from now on; the host hands these
     /// bytes each time. Ends the script.
     ReadForever(&'a [u8]),
-    /// The coroutine connects to this endpoint; the host replies with
-    /// [`HANDLE`].
+    /// The coroutine connects to this endpoint with the default profile;
+    /// the host replies with [`HANDLE`].
     Connect(NetEndpoint),
+    /// The coroutine connects to this endpoint with this profile; the
+    /// host replies with [`HANDLE`].
+    ConnectWith(NetEndpoint, NetProfile),
     /// The coroutine upgrades its stream to TLS, naming this certificate
     /// host and offering these ALPN protocols.
     TlsUpgrade(&'a str, &'a [&'a str]),
@@ -84,8 +89,17 @@ pub(crate) fn script<F: Future>(coroutine: F, steps: &[Step<'_>]) -> F::Output {
                         spare[..bytes.len()].copy_from_slice(bytes);
                         answer.filled(handle, bytes.len());
                     }
-                    (SmtpYield::Connect(endpoint), Some(Step::Connect(expected))) => {
+                    (SmtpYield::Connect((endpoint, profile)), Some(Step::Connect(expected))) => {
                         assert_eq!(endpoint, expected, "unexpected endpoint");
+                        assert_eq!(profile, NetProfile::default(), "unexpected profile");
+                        answer.reply(SmtpOutput::Connect(Ok(HANDLE)));
+                    }
+                    (
+                        SmtpYield::Connect((endpoint, profile)),
+                        Some(Step::ConnectWith(expected, expected_profile)),
+                    ) => {
+                        assert_eq!(endpoint, expected, "unexpected endpoint");
+                        assert_eq!(profile, expected_profile, "unexpected profile");
                         answer.reply(SmtpOutput::Connect(Ok(HANDLE)));
                     }
                     (
@@ -115,7 +129,7 @@ fn describe(ask: SmtpYield) -> String {
     match ask {
         SmtpYield::Write((_, pieces)) => format!("Write({:?})", escape(&pieces)),
         SmtpYield::Read(_) => String::from("Read"),
-        SmtpYield::Connect(endpoint) => format!("Connect({endpoint:?})"),
+        SmtpYield::Connect((endpoint, profile)) => format!("Connect({endpoint:?}, {profile:?})"),
         SmtpYield::TlsUpgrade((_, host, alpn)) => format!("TlsUpgrade({host:?}, {alpn:?})"),
     }
 }

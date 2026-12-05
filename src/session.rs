@@ -65,7 +65,7 @@
 //!     match pump.resume() {
 //!         PumpState::Yielded { request: ask, mut answer } => {
 //!             match ask {
-//!                 SmtpYield::Connect(NetEndpoint::Tcp { host, port }) => {
+//!                 SmtpYield::Connect((NetEndpoint::Tcp { host, port }, _)) => {
 //!                     stream = Some(TcpStream::connect((host.as_str(), port)).unwrap());
 //!                     answer.reply(SmtpOutput::Connect(Ok(Handle(0))));
 //!                 }
@@ -119,7 +119,7 @@ use crate::{
 };
 use io_free::{
     io::Io,
-    net::{Handle, NetEndpoint, NetError},
+    net::{Handle, NetEndpoint, NetError, NetProfile},
 };
 
 /// Failure causes while opening an SMTP session.
@@ -378,6 +378,9 @@ pub struct SmtpSessionOpenOptions {
     /// session, implicit or after STARTTLS, none skipping ALPN (see
     /// [`default_alpn`] for the SMTP one).
     pub alpn: Vec<String>,
+    /// The network settings the connection opens with, as the
+    /// application numbers them; the host maps it to its TLS and proxy.
+    pub profile: NetProfile,
 }
 
 /// An opened SMTP session.
@@ -413,8 +416,8 @@ pub async fn smtp_session_open<V: SmtpSessionIo>(
 /// connection.
 ///
 /// The connect is a request like reads and writes: the host answers it
-/// with its own sockets and inherits the ordering. An implicit TLS
-/// session offers `opts.alpn`. STARTTLS asked of a transport that cannot
+/// with its own sockets and inherits the ordering, with the settings of
+/// `opts.profile`. An implicit TLS session offers `opts.alpn`. STARTTLS asked of a transport that cannot
 /// take it is refused before connecting.
 pub async fn smtp_session_connect<V: SmtpSessionIo>(
     io: Io<V>,
@@ -437,7 +440,7 @@ pub async fn smtp_session_connect<V: SmtpSessionIo>(
     };
 
     debug!("open connection");
-    Ok(io.connect(endpoint).await?)
+    Ok(io.connect(endpoint, opts.profile).await?)
 }
 
 /// Starts a session on the connection `handle` to `transport`: reads the
@@ -606,7 +609,7 @@ mod tests {
     };
     use io_free::{
         io::Io,
-        net::{NetEndpoint, NetError},
+        net::{NetEndpoint, NetError, NetProfile},
     };
 
     fn domain() -> SmtpEhloDomain<'static> {
@@ -632,6 +635,26 @@ mod tests {
 
         let (_, data) = open(&transport, None::<Sasl>, &Default::default(), &steps).unwrap();
         assert_eq!(data.capabilities, vec![Cow::Borrowed("STARTTLS")]);
+    }
+
+    /// The connection asks the profile of the options, so the host opens
+    /// it with the network settings of this session's own configuration.
+    #[test]
+    fn the_connect_names_the_profile_of_the_options() {
+        let transport = SmtpSessionTransport::Unix("/run/sirup.sock".to_string());
+        let opts = SmtpSessionOpenOptions {
+            profile: NetProfile(3),
+            ..Default::default()
+        };
+
+        let steps = [
+            ConnectWith(NetEndpoint::Unix("/run/sirup.sock".into()), NetProfile(3)),
+            Read(b"220 server.example.org ready\r\n"),
+            Write(b"EHLO client.example.org\r\n"),
+            Read(b"250 server.example.org\r\n"),
+        ];
+
+        open(&transport, None::<Sasl>, &opts, &steps).unwrap();
     }
 
     #[test]

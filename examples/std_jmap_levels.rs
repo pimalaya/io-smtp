@@ -140,7 +140,10 @@ where
     };
 
     let net = |err: NetError| err.to_string();
-    let handle = io.connect(endpoint).await.map_err(net)?;
+    let handle = io
+        .connect(endpoint, NetProfile::default())
+        .await
+        .map_err(net)?;
 
     let mut head = format!(
         "{} {} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nContent-Length: {}\r\n",
@@ -268,10 +271,10 @@ fn run_bytes<F: Future>(coroutine: F) -> F::Output {
                 request: ask,
                 mut answer,
             } => match ask {
-                BytesYield::Net(NetYield::Connect(endpoint)) => {
+                BytesYield::Net(NetYield::Connect((endpoint, profile))) => {
                     counts[0] += 1;
 
-                    match net.connect(endpoint) {
+                    match net.connect(endpoint, profile) {
                         Ok(handle) => {
                             answer.reply(<Bytes as Yields<NetConnect>>::reply(Ok(handle)))
                         }
