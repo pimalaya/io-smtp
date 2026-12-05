@@ -1,0 +1,71 @@
+//! A client answering each read with the next scripted reply, then
+//! failing it as a reset connection, so that the commands run over the
+//! client's trait as they do over the std client, with no socket.
+
+#![allow(dead_code)]
+
+use std::{collections::VecDeque, future::Future, io, pin::pin};
+
+use io_free::{
+    buffer::ReadBuffer,
+    net::{NetConnect, NetError, NetRead, NetTlsUpgrade},
+    pump::Pump,
+};
+use io_smtp::{
+    client::{SmtpClient, SmtpClientError},
+    coroutine::{Smtp, SmtpReply, SmtpYield},
+    send::SMTP_MAX_REPLY_LEN,
+};
+
+/// A client reading its replies from a script, its buffer sized as the
+/// std client's.
+pub struct Scripted {
+    replies: VecDeque<Vec<u8>>,
+    buffer: ReadBuffer,
+}
+
+impl Scripted {
+    /// A client answering each read with the next of `replies`.
+    pub fn new<'a>(replies: impl IntoIterator<Item = &'a [u8]>) -> Self {
+        Self {
+            replies: replies.into_iter().map(<[u8]>::to_vec).collect(),
+            buffer: ReadBuffer::new(16 * 1024, 2 * SMTP_MAX_REPLY_LEN),
+        }
+    }
+}
+
+impl SmtpClient for Scripted {
+    fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, SmtpClientError>
+    where
+        F: Future<Output = Result<T, E>>,
+        SmtpClientError: From<E>,
+    {
+        let coroutine = pin!(coroutine);
+        let mut pump = Pump::<Smtp, F, _>::new(coroutine, &mut self.buffer);
+
+        while let Some((ask, mut answer)) = pump.resume() {
+            match ask {
+                SmtpYield::Read((handle, _)) => match self.replies.pop_front() {
+                    Some(reply) => {
+                        let spare = answer.spare(handle).unwrap();
+                        spare[..reply.len()].copy_from_slice(&reply);
+                        answer.filled(handle, reply.len());
+                    }
+                    None => {
+                        let reset = io::Error::new(io::ErrorKind::ConnectionReset, "peer reset");
+                        answer.fail::<NetRead>(NetError::failed(reset));
+                    }
+                },
+                SmtpYield::Write(_) => answer.reply(SmtpReply::Write(Ok(()))),
+                SmtpYield::Connect(_) => answer.fail::<NetConnect>(no_transport()),
+                SmtpYield::TlsUpgrade(_) => answer.fail::<NetTlsUpgrade>(no_transport()),
+            }
+        }
+
+        Ok(pump.output()?)
+    }
+}
+
+fn no_transport() -> NetError {
+    NetError::failed(io::Error::other("A script has no transport to open"))
+}

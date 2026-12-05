@@ -6,11 +6,9 @@
 #![cfg(feature = "std")]
 
 use core::error::Error;
-use std::{
-    borrow::Cow,
-    collections::VecDeque,
-    io::{self, Read, Write},
-};
+mod scripted;
+
+use std::borrow::Cow;
 
 use io_smtp::{
     client::{SmtpClient, SmtpClientError, SmtpClientStd},
@@ -19,30 +17,7 @@ use io_smtp::{
 };
 use secrecy::SecretString;
 
-/// A stream answering each read with the next reply, then failing as a
-/// reset connection.
-struct Script(VecDeque<&'static [u8]>);
-
-impl Read for Script {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let Some(reply) = self.0.pop_front() else {
-            return Err(io::Error::new(io::ErrorKind::ConnectionReset, "peer reset"));
-        };
-
-        buf[..reply.len()].copy_from_slice(reply);
-        Ok(reply.len())
-    }
-}
-
-impl Write for Script {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
+use crate::scripted::Scripted;
 
 /// Every message of the chain, outermost first.
 fn chain(err: &(dyn Error + 'static)) -> Vec<String> {
@@ -77,7 +52,7 @@ fn password() -> SecretString {
     SecretString::from("pencil".to_owned())
 }
 
-type Command = fn(&mut SmtpClientStd) -> Result<(), SmtpClientError>;
+type Command = fn(&mut Scripted) -> Result<(), SmtpClientError>;
 
 /// Every client command, its result dropped.
 fn commands() -> Vec<(&'static str, Command)> {
@@ -134,7 +109,7 @@ fn commands() -> Vec<(&'static str, Command)> {
 }
 
 #[cfg(feature = "scram")]
-fn auth_scram_sha256(client: &mut SmtpClientStd) -> Result<(), SmtpClientError> {
+fn auth_scram_sha256(client: &mut Scripted) -> Result<(), SmtpClientError> {
     use io_sasl::{
         rfc5801::SaslGs2ChannelBinding,
         rfc5802::{SaslScramCreds, SaslScramOptions},
@@ -156,8 +131,7 @@ fn run_every_command(replies: &[&'static [u8]]) {
     let mut repeats = Vec::new();
 
     for (name, command) in commands() {
-        let script = Script(replies.iter().copied().collect());
-        let mut client = SmtpClientStd::new(script);
+        let mut client = Scripted::new(replies.iter().copied());
         let Err(err) = command(&mut client) else {
             continue;
         };
@@ -180,7 +154,7 @@ fn a_failed_read_names_each_cause_once() {
 /// A read failing under NOOP reads as four links, each its own level.
 #[test]
 fn a_failed_read_under_a_command_reads_link_by_link() {
-    let mut client = SmtpClientStd::new(Script(VecDeque::new()));
+    let mut client = Scripted::new([]);
     let err = client.noop().unwrap_err();
 
     let expected = [
@@ -197,7 +171,7 @@ fn a_failed_read_under_a_command_reads_link_by_link() {
 /// its step coming next as its source.
 #[test]
 fn a_failed_recipient_gives_its_step_as_source() {
-    let mut client = SmtpClientStd::new(Script(VecDeque::from([&b"250 OK\r\n"[..]])));
+    let mut client = Scripted::new([&b"250 OK\r\n"[..]]);
 
     let err = client
         .send(

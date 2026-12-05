@@ -11,9 +11,8 @@
 //! returned by [`greeting`] / [`ehlo`] and consumed by the caller, and
 //! each coroutine is otherwise stateless.
 //!
-//! The bare [`new`] constructor takes a pre-connected stream, which the
-//! host adopts; callers handle TCP and TLS themselves. [`connect`]
-//! produces a ready-to-use authenticated client end-to-end. It owns no
+//! [`connect`] produces a ready-to-use authenticated client end-to-end,
+//! its host opening the stream itself. It owns no
 //! protocol logic of its own: the ordering, the scheme table and the SASL
 //! dispatch all live in [`smtp_session_open`], and the client only answers
 //! its transport, read and write requests with the host.
@@ -25,7 +24,6 @@
 //!
 //! [`smtp_session_open`]: crate::session::smtp_session_open
 //! [`NetHost`]: pimalaya_stream::net::NetHost
-//! [`new`]: SmtpClientStd::new
 //! [`connect`]: SmtpClientStd::connect
 //! [`greeting`]: SmtpClient::greeting
 //! [`ehlo`]: SmtpClient::ehlo
@@ -38,8 +36,6 @@ use core::{
 };
 
 use alloc::{borrow::Cow, boxed::Box, string::String, vec::Vec};
-
-use std::io::{Read, Write};
 
 #[cfg(feature = "scram")]
 use io_sasl::rfc5802::{SaslScramCreds, SaslScramOptions};
@@ -663,21 +659,6 @@ impl SmtpClient for SmtpClientStd {
 }
 
 impl SmtpClientStd {
-    /// Builds a client around `stream`, which its host adopts. The caller is
-    /// responsible for opening the connection (TCP, TLS handshake if
-    /// needed).
-    ///
-    /// The stream stays as it is: an upgrade of it to TLS is refused, so
-    /// STARTTLS needs [`connect`], and the read timeouts the coroutines ask
-    /// are not enforced on it, the stream keeping its own.
-    ///
-    /// [`connect`]: SmtpClientStd::connect
-    pub fn new<S: Read + Write + Send + 'static>(stream: S) -> Self {
-        let mut host = NetHost::default();
-        let handle = host.adopt(stream);
-        Self::with_host(host, handle)
-    }
-
     /// Builds a client running its commands on `handle` of `host`.
     fn with_host(host: NetHost, handle: Handle) -> Self {
         Self {

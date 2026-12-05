@@ -1,41 +1,17 @@
-//! How the std client reads replies over a real `Read` stream, whatever
-//! the server's bytes are cut into.
+//! How a client reads replies, whatever the server's bytes are cut
+//! into.
 
 #![cfg(feature = "std")]
 
-use std::io::{self, Read, Write};
+mod scripted;
 
-use io_smtp::client::{SmtpClient, SmtpClientStd};
+use io_smtp::client::SmtpClient;
 
-/// A stream handing one canned chunk per read, then EOF, and accepting
-/// every write.
-struct Chunks(Vec<&'static [u8]>);
-
-impl Read for Chunks {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.0.is_empty() {
-            return Ok(0);
-        }
-
-        let chunk = self.0.remove(0);
-        buf[..chunk.len()].copy_from_slice(chunk);
-        Ok(chunk.len())
-    }
-}
-
-impl Write for Chunks {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
+use crate::scripted::Scripted;
 
 /// Reads the greeting then sends NOOP, returning how each ended.
 fn greeting_then_noop(chunks: Vec<&'static [u8]>) -> (Result<String, String>, Result<(), String>) {
-    let mut client = SmtpClientStd::new(Chunks(chunks));
+    let mut client = Scripted::new(chunks);
     let greeting = client.greeting();
     let greeting = greeting.map(|greeting| greeting.domain.to_string());
     let noop = client.noop();

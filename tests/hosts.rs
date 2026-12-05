@@ -5,6 +5,8 @@
 
 #![cfg(feature = "std")]
 
+mod scripted;
+
 use std::{
     borrow::Cow,
     error::Error,
@@ -20,7 +22,9 @@ use io_free::{
     pump::Pump,
 };
 use io_smtp::{
-    client::{SmtpClient, SmtpClientAsync, SmtpClientError, SmtpClientStd},
+    client::{
+        SmtpClient, SmtpClientAsync, SmtpClientError, SmtpClientStd, SmtpClientStdConnectOptions,
+    },
     coroutine::{Smtp, SmtpReply, SmtpYield},
     message::SmtpMessageSendOptions,
     rfc3207::starttls::SmtpStartTlsError,
@@ -31,6 +35,9 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
 };
+use url::Url;
+
+use crate::scripted::Scripted;
 
 const MESSAGE: &[u8] = b"Subject: hi\r\n\r\nHello.\r\n";
 
@@ -86,6 +93,45 @@ fn serve() -> (SocketAddr, thread::JoinHandle<Vec<String>>) {
     (addr, server)
 }
 
+/// Serves one connection on the loopback: the greeting, a reply to EHLO,
+/// then `then` with the stream, its reader and its writer, the
+/// connection kept open until the client closes it.
+fn serve_then<F>(then: F) -> SocketAddr
+where
+    F: FnOnce(&std::net::TcpStream, &mut BufReader<std::net::TcpStream>, &mut std::net::TcpStream)
+        + Send
+        + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut writer = stream.try_clone().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+
+        writer.write_all(b"220 localhost ESMTP\r\n").unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        writer.write_all(b"250 localhost\r\n").unwrap();
+
+        then(&stream, &mut reader, &mut writer);
+
+        let mut rest = Vec::new();
+        let _ = io::Read::read_to_end(&mut reader, &mut rest);
+    });
+
+    addr
+}
+
+/// Connects the std client to the server at `addr`, greeting it with
+/// `domain`.
+fn connect(addr: SocketAddr, domain: SmtpEhloDomain<'_>) -> SmtpClientStd {
+    let url = Url::parse(&format!("smtp://{addr}")).unwrap();
+    let opts = SmtpClientStdConnectOptions::default();
+    SmtpClientStd::connect(&url, domain, opts).unwrap().0
+}
+
 fn domain() -> SmtpEhloDomain<'static> {
     SmtpEhloDomain::try_from("localhost").unwrap()
 }
@@ -115,11 +161,8 @@ fn expected() -> Vec<String> {
 #[test]
 fn blocking_std_host() {
     let (addr, server) = serve();
-    let stream = std::net::TcpStream::connect(addr).unwrap();
-    let mut client = SmtpClientStd::new(stream);
+    let mut client = connect(addr, domain());
 
-    client.greeting().unwrap();
-    client.ehlo(domain()).unwrap();
     let options = SmtpMessageSendOptions::default();
     let refused = client.send(from(), to(), MESSAGE, options).unwrap();
     assert!(refused.is_empty());
@@ -165,12 +208,9 @@ impl Envelope {
 #[test]
 fn blocking_std_host_with_borrowed_paths() {
     let (addr, server) = serve();
-    let stream = std::net::TcpStream::connect(addr).unwrap();
-    let mut client = SmtpClientStd::new(stream);
     let envelope = Envelope::new();
+    let mut client = connect(addr, envelope.domain());
 
-    client.greeting().unwrap();
-    client.ehlo(envelope.domain()).unwrap();
     let options = SmtpMessageSendOptions::default();
     let refused = client.send(envelope.from(), envelope.to(), MESSAGE, options);
     assert!(refused.unwrap().is_empty());
@@ -418,30 +458,11 @@ async fn async_commands_run_on_the_handle_the_client_tracks() {
     assert_eq!(client.asked, [Handle(3), Handle(3)]);
 }
 
-/// A stream whose writes succeed and whose reads fail.
-struct Reset;
-
-impl io::Read for Reset {
-    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
-        Err(io::Error::new(io::ErrorKind::ConnectionReset, "peer reset"))
-    }
-}
-
-impl Write for Reset {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
 /// The host answers the failed read to the coroutine, which returns it
 /// in its own error, the stream's error whole.
 #[test]
 fn a_failed_read_comes_back_in_the_command_error() {
-    let mut client = SmtpClientStd::new(Reset);
+    let mut client = Scripted::new([]);
     let err = client.noop().unwrap_err();
 
     let SmtpClientError::Noop(SmtpNoopError::Send(SmtpCommandSendError::Net(net))) = &err else {
@@ -542,31 +563,6 @@ fn conflicting_alpn_lists_fail_before_connecting() {
     assert_eq!((tls, session), (vec!["smtp".into()], vec!["lmtp".into()]));
 }
 
-/// A stream reading canned bytes, swallowing writes.
-struct Canned(io::Cursor<Vec<u8>>);
-
-impl Canned {
-    fn new(bytes: &[u8]) -> Self {
-        Self(io::Cursor::new(bytes.to_vec()))
-    }
-}
-
-impl io::Read for Canned {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        io::Read::read(&mut self.0, buf)
-    }
-}
-
-impl Write for Canned {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
 /// Plaintext sent past the 220 reply to STARTTLS fails the command and
 /// stays in the client's buffer, which outlives the command: an upgrade
 /// asked next on the client's stream is refused for those bytes before its
@@ -576,7 +572,12 @@ fn starttls_plaintext_blocks_the_upgrade_after_it() {
     use io_free::net::TlsUpgradeUnread;
     use io_smtp::{client::IO, session::SmtpSessionOpenError};
 
-    let mut client = SmtpClientStd::new(Canned::new(b"220 ready\r\n500 injected\r\n"));
+    let addr = serve_then(|_, reader, writer| {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        writer.write_all(b"220 ready\r\n500 injected\r\n").unwrap();
+    });
+    let mut client = connect(addr, domain());
     let err = client.starttls().unwrap_err();
 
     assert!(
@@ -607,7 +608,10 @@ fn unconsumed_bytes_past_the_buffer_limit_fail_the_read() {
     use io_smtp::{client::IO, send::SMTP_MAX_REPLY_LEN, session::SmtpSessionOpenError};
 
     let flood = vec![b'x'; 4 * SMTP_MAX_REPLY_LEN];
-    let mut client = SmtpClientStd::new(Canned(io::Cursor::new(flood)));
+    let addr = serve_then(move |_, _, writer| {
+        let _ = writer.write_all(&flood);
+    });
+    let mut client = connect(addr, domain());
     let handle = client.handle();
     let fill = async move {
         loop {
@@ -622,75 +626,6 @@ fn unconsumed_bytes_past_the_buffer_limit_fail_the_read() {
         matches!(
             err,
             SmtpClientError::SessionOpen(SmtpSessionOpenError::Net(NetError::BufferFull(_)))
-        ),
-        "{err:?}"
-    );
-}
-
-/// A loopback socket whose writes wait in a buffer until flushed, as
-/// they do in a TLS session or behind a `BufWriter`.
-struct Buffered {
-    reader: std::net::TcpStream,
-    writer: io::BufWriter<std::net::TcpStream>,
-}
-
-impl io::Read for Buffered {
-    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        self.reader.read(bytes)
-    }
-}
-
-impl Write for Buffered {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.writer.write(bytes)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.writer.flush()
-    }
-}
-
-/// A write the host answers has reached the peer: the reply read next
-/// comes, instead of the read waiting for a command still buffered.
-#[test]
-fn a_write_answered_has_reached_the_peer() {
-    let (addr, server) = serve();
-    let stream = std::net::TcpStream::connect(addr).unwrap();
-    let timeout = Some(std::time::Duration::from_secs(2));
-    stream.set_read_timeout(timeout).unwrap();
-    let writer = io::BufWriter::new(stream.try_clone().unwrap());
-    let reader = stream;
-    let mut client = SmtpClientStd::new(Buffered { reader, writer });
-
-    client.greeting().unwrap();
-    client.ehlo(domain()).unwrap();
-    let options = SmtpMessageSendOptions::default();
-    let refused = client.send(from(), to(), MESSAGE, options).unwrap();
-    assert!(refused.is_empty());
-    client.quit().unwrap();
-
-    assert_eq!(server.join().unwrap(), expected());
-}
-
-/// A client built around the caller's own stream never secures it: a
-/// coroutine asking to upgrade it gets a failure, the stream staying as
-/// the caller opened it.
-#[test]
-fn an_adopted_stream_is_never_upgraded() {
-    use io_smtp::{client::IO, session::SmtpSessionOpenError};
-
-    let mut client = SmtpClientStd::new(Reset);
-    let handle = client.handle();
-    let upgrade = async move {
-        let upgraded = IO.tls_upgrade(handle, "localhost".into(), Vec::new()).await;
-        upgraded.map_err(SmtpSessionOpenError::from)
-    };
-
-    let err = client.run(upgrade).unwrap_err();
-    assert!(
-        matches!(
-            err,
-            SmtpClientError::SessionOpen(SmtpSessionOpenError::Net(NetError::Failed(_)))
         ),
         "{err:?}"
     );

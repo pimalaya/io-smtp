@@ -46,11 +46,6 @@ path = "examples/std_jmap_levels.rs"
 required-features = ["std"]
 
 [[example]]
-name = "std_client_light"
-path = "examples/std_client_light.rs"
-required-features = ["std"]
-
-[[example]]
 name = "std_client_full"
 path = "examples/std_client_full.rs"
 required-features = ["std"]
