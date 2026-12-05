@@ -9,7 +9,8 @@ use alloc::{format, string::String, vec::Vec};
 use io_free::{
     buffer::ReadBuffer,
     net::{
-        Handle, NetConnect, NetEndpoint, NetError, NetProfile, NetRead, NetTlsUpgrade, NetWrite,
+        Handle, NetConnect, NetConnectTo, NetEndpoint, NetError, NetProfile, NetRead,
+        NetTlsUpgrade, NetWrite,
     },
     pump::{Pump, PumpState},
 };
@@ -89,13 +90,16 @@ pub(crate) fn script<F: Future>(coroutine: F, steps: &[Step<'_>]) -> F::Output {
                         spare[..bytes.len()].copy_from_slice(bytes);
                         answer.filled(handle, bytes.len());
                     }
-                    (SmtpYield::Connect((endpoint, profile)), Some(Step::Connect(expected))) => {
+                    (
+                        SmtpYield::Connect(NetConnectTo { endpoint, profile }),
+                        Some(Step::Connect(expected)),
+                    ) => {
                         assert_eq!(endpoint, expected, "unexpected endpoint");
                         assert_eq!(profile, NetProfile::default(), "unexpected profile");
                         answer.reply(SmtpOutput::Connect(Ok(HANDLE)));
                     }
                     (
-                        SmtpYield::Connect((endpoint, profile)),
+                        SmtpYield::Connect(NetConnectTo { endpoint, profile }),
                         Some(Step::ConnectWith(expected, expected_profile)),
                     ) => {
                         assert_eq!(endpoint, expected, "unexpected endpoint");
@@ -129,7 +133,9 @@ fn describe(ask: SmtpYield) -> String {
     match ask {
         SmtpYield::Write((_, pieces)) => format!("Write({:?})", escape(&pieces)),
         SmtpYield::Read(_) => String::from("Read"),
-        SmtpYield::Connect((endpoint, profile)) => format!("Connect({endpoint:?}, {profile:?})"),
+        SmtpYield::Connect(NetConnectTo { endpoint, profile }) => {
+            format!("Connect({endpoint:?}, {profile:?})")
+        }
         SmtpYield::TlsUpgrade((_, host, alpn)) => format!("TlsUpgrade({host:?}, {alpn:?})"),
     }
 }

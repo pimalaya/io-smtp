@@ -271,7 +271,7 @@ fn run_bytes<F: Future>(coroutine: F) -> F::Output {
                 request: ask,
                 mut answer,
             } => match ask {
-                BytesYield::Net(NetYield::Connect((endpoint, profile))) => {
+                BytesYield::Net(NetYield::Connect(NetConnectTo { endpoint, profile })) => {
                     counts[0] += 1;
 
                     match net.connect(endpoint, profile) {

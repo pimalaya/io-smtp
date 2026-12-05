@@ -7,7 +7,7 @@ change: connect-profiles
 
 ### Requirement: The session connects with its network profile
 
-`smtp_session_connect` SHALL ask the connection with the endpoint of its transport and the `NetProfile` of its options, `NetProfile(0)` by default.
+`smtp_session_connect` SHALL ask the connection with a `NetConnectTo` holding the endpoint of its transport and the `NetProfile` of its options, `NetProfile(0)` by default.
 
 #### Scenario: A profile of its own
 - GIVEN session options naming profile 3

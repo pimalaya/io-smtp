@@ -38,7 +38,7 @@
 //! use io_free::{
 //!     buffer::ReadBuffer,
 //!     io::Io,
-//!     net::{Handle, NetEndpoint},
+//!     net::{Handle, NetConnectTo, NetEndpoint},
 //!     pump::{Pump, PumpState},
 //! };
 //!
@@ -65,7 +65,7 @@
 //!     match pump.resume() {
 //!         PumpState::Yielded { request: ask, mut answer } => {
 //!             match ask {
-//!                 SmtpYield::Connect((NetEndpoint::Tcp { host, port }, _)) => {
+//!                 SmtpYield::Connect(NetConnectTo { endpoint: NetEndpoint::Tcp { host, port }, .. }) => {
 //!                     stream = Some(TcpStream::connect((host.as_str(), port)).unwrap());
 //!                     answer.reply(SmtpOutput::Connect(Ok(Handle(0))));
 //!                 }

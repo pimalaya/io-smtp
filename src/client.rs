@@ -707,7 +707,7 @@ impl SmtpClientStd {
                     request: ask,
                     mut answer,
                 } => match ask {
-                    SmtpYield::Connect((endpoint, profile)) => {
+                    SmtpYield::Connect(NetConnectTo { endpoint, profile }) => {
                         match host.connect(endpoint, profile) {
                             Ok(handle) => answer.reply(SmtpOutput::Connect(Ok(handle))),
                             Err(err) => answer.fail::<NetConnect>(err),
