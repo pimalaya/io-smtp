@@ -115,52 +115,58 @@ impl SmtpClientTokio {
 
         let missing = || String::from("SMTP session yielded I/O before connecting");
 
-        while let Some((ask, mut answer)) = pump.resume() {
-            match ask {
-                SmtpYield::Connect(NetEndpoint::Tcp { host, port }) => {
-                    let sock = TcpStream::connect((host.as_str(), port)).await?;
-                    stream = Some(TokioStream::Tcp(sock));
-                    answer.reply(SmtpReply::Connect(Ok(HANDLE)));
-                }
-                SmtpYield::Connect(NetEndpoint::Tls { host, port, alpn }) => {
-                    let mut config = config.clone();
-                    config.alpn_protocols = alpn.into_iter().map(String::into_bytes).collect();
-                    let connector = TlsConnector::from(Arc::new(config));
-                    let name = ServerName::try_from(host.clone())?;
-                    let sock = TcpStream::connect((host.as_str(), port)).await?;
-                    let tls = connector.connect(name, sock).await?;
-                    stream = Some(TokioStream::Tls(Box::new(tls)));
-                    answer.reply(SmtpReply::Connect(Ok(HANDLE)));
-                }
-                SmtpYield::Connect(NetEndpoint::Unix(path)) => {
-                    let sock = UnixStream::connect(path).await?;
-                    stream = Some(TokioStream::Unix(sock));
-                    answer.reply(SmtpReply::Connect(Ok(HANDLE)));
-                }
-                SmtpYield::TlsUpgrade((_, host, alpn)) => {
-                    let mut config = config.clone();
-                    config.alpn_protocols = alpn.into_iter().map(String::into_bytes).collect();
-                    let connector = TlsConnector::from(Arc::new(config));
-                    let plain = stream.take().ok_or_else(missing)?;
-                    stream = Some(plain.upgrade_tls(&connector, host).await?);
-                    answer.reply(SmtpReply::TlsUpgrade(Ok(())));
-                }
-                SmtpYield::Read((handle, _)) => {
-                    let stream = stream.as_mut().ok_or_else(missing)?;
-                    let n = stream.read(answer.spare(handle)?).await?;
-                    answer.filled(handle, n);
-                }
-                SmtpYield::Write((_, pieces)) => {
-                    let stream = stream.as_mut().ok_or_else(missing)?;
+        let output = loop {
+            match pump.resume() {
+                PumpState::Yielded {
+                    request: ask,
+                    mut answer,
+                } => match ask {
+                    SmtpYield::Connect(NetEndpoint::Tcp { host, port }) => {
+                        let sock = TcpStream::connect((host.as_str(), port)).await?;
+                        stream = Some(TokioStream::Tcp(sock));
+                        answer.reply(SmtpOutput::Connect(Ok(HANDLE)));
+                    }
+                    SmtpYield::Connect(NetEndpoint::Tls { host, port, alpn }) => {
+                        let mut config = config.clone();
+                        config.alpn_protocols = alpn.into_iter().map(String::into_bytes).collect();
+                        let connector = TlsConnector::from(Arc::new(config));
+                        let name = ServerName::try_from(host.clone())?;
+                        let sock = TcpStream::connect((host.as_str(), port)).await?;
+                        let tls = connector.connect(name, sock).await?;
+                        stream = Some(TokioStream::Tls(Box::new(tls)));
+                        answer.reply(SmtpOutput::Connect(Ok(HANDLE)));
+                    }
+                    SmtpYield::Connect(NetEndpoint::Unix(path)) => {
+                        let sock = UnixStream::connect(path).await?;
+                        stream = Some(TokioStream::Unix(sock));
+                        answer.reply(SmtpOutput::Connect(Ok(HANDLE)));
+                    }
+                    SmtpYield::TlsUpgrade((_, host, alpn)) => {
+                        let mut config = config.clone();
+                        config.alpn_protocols = alpn.into_iter().map(String::into_bytes).collect();
+                        let connector = TlsConnector::from(Arc::new(config));
+                        let plain = stream.take().ok_or_else(missing)?;
+                        stream = Some(plain.upgrade_tls(&connector, host).await?);
+                        answer.reply(SmtpOutput::TlsUpgrade(Ok(())));
+                    }
+                    SmtpYield::Read((handle, _)) => {
+                        let stream = stream.as_mut().ok_or_else(missing)?;
+                        let n = stream.read(answer.spare(handle)?).await?;
+                        answer.filled(handle, n);
+                    }
+                    SmtpYield::Write((_, pieces)) => {
+                        let stream = stream.as_mut().ok_or_else(missing)?;
 
-                    stream.write_all(&pieces).await?;
+                        stream.write_all(&pieces).await?;
 
-                    answer.reply(SmtpReply::Write(Ok(())));
-                }
+                        answer.reply(SmtpOutput::Write(Ok(())));
+                    }
+                },
+                PumpState::Complete(output) => break output,
             }
-        }
+        };
 
-        let (_, data) = pump.output()?;
+        let (_, data) = output?;
         let stream = stream.ok_or_else(missing)?;
         Ok((Self { stream, buffer }, data.capabilities))
     }
@@ -185,32 +191,38 @@ impl SmtpClientAsync for SmtpClientTokio {
             let coroutine = pin!(coroutine);
             let mut pump = Pump::<Smtp, F, _>::new(coroutine, &mut self.buffer);
 
-            while let Some((ask, mut answer)) = pump.resume() {
-                match ask {
-                    SmtpYield::Read((handle, _)) => {
-                        let spare = match answer.spare(handle) {
-                            Ok(spare) => spare,
-                            Err(err) => {
-                                answer.fail::<NetRead>(err.into());
-                                continue;
+            let output = loop {
+                match pump.resume() {
+                    PumpState::Yielded {
+                        request: ask,
+                        mut answer,
+                    } => match ask {
+                        SmtpYield::Read((handle, _)) => {
+                            let spare = match answer.spare(handle) {
+                                Ok(spare) => spare,
+                                Err(err) => {
+                                    answer.fail::<NetRead>(err.into());
+                                    continue;
+                                }
+                            };
+
+                            match self.stream.read(spare).await {
+                                Ok(n) => answer.filled(handle, n),
+                                Err(err) => answer.fail::<NetRead>(NetError::failed(err)),
                             }
-                        };
-
-                        match self.stream.read(spare).await {
-                            Ok(n) => answer.filled(handle, n),
-                            Err(err) => answer.fail::<NetRead>(NetError::failed(err)),
                         }
-                    }
-                    SmtpYield::Write((_, bytes)) => {
-                        let written = self.stream.write_all(&bytes).await;
-                        answer.reply(SmtpReply::Write(written.map_err(NetError::failed)));
-                    }
-                    SmtpYield::Connect(_) => answer.fail::<NetConnect>(other_transport()),
-                    SmtpYield::TlsUpgrade(_) => answer.fail::<NetTlsUpgrade>(other_transport()),
+                        SmtpYield::Write((_, bytes)) => {
+                            let written = self.stream.write_all(&bytes).await;
+                            answer.reply(SmtpOutput::Write(written.map_err(NetError::failed)));
+                        }
+                        SmtpYield::Connect(_) => answer.fail::<NetConnect>(other_transport()),
+                        SmtpYield::TlsUpgrade(_) => answer.fail::<NetTlsUpgrade>(other_transport()),
+                    },
+                    PumpState::Complete(output) => break output,
                 }
-            }
+            };
 
-            Ok(pump.output()?)
+            Ok(output?)
         }
     }
 }

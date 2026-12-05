@@ -24,12 +24,12 @@
 //!     buffer::ReadBuffer,
 //!     io::Io,
 //!     net::{NetClose, NetConnect, NetRead, NetTlsUpgrade, NetWrite},
-//!     pump::Pump,
+//!     pump::{Pump, PumpState},
 //!     vocab,
 //! };
 //!
 //! vocab! {
-//!     App, AppYield, AppReply {
+//!     App, AppYield, AppOutput {
 //!         Read(NetRead),
 //!         Write(NetWrite),
 //!         Connect(NetConnect),
@@ -50,11 +50,16 @@
 //! {
 //!     let mut pump = Pump::<Smtp, _, _>::new(smtp, buffer);
 //!
-//!     while let Some((ask, answer)) = pump.resume() {
-//!         ask.forward(io, answer).await;
-//!     }
+//!     let output = loop {
+//!         match pump.resume() {
+//!             PumpState::Yielded { request: ask, answer } => {
+//!                 ask.forward(io, answer).await;
+//!             }
+//!             PumpState::Complete(output) => break output,
+//!         }
+//!     };
 //!
-//!     pump.output()
+//!     output
 //! }
 //! # fn main() {}
 //! ```
@@ -95,7 +100,7 @@ pub trait SmtpSessionIo: SmtpIo + Yields<NetConnect> + Yields<NetTlsUpgrade> {}
 impl<V: SmtpIo + Yields<NetConnect> + Yields<NetTlsUpgrade>> SmtpSessionIo for V {}
 
 vocab! {
-    Smtp, SmtpYield, SmtpReply {
+    Smtp, SmtpYield, SmtpOutput {
         Read(NetRead),
         Write(NetWrite),
         Connect(NetConnect),

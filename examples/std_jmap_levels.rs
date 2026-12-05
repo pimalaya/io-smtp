@@ -48,8 +48,8 @@ struct HttpResponse {
 }
 
 impl Request for HttpSend {
-    type Ask = HttpRequest;
-    type Reply<'a> = Result<HttpResponse, String>;
+    type Params = HttpRequest;
+    type Output<'a> = Result<HttpResponse, String>;
 }
 
 /// The business coroutine: the names of the mailboxes of the primary
@@ -107,7 +107,7 @@ async fn exchange<V: Yields<HttpSend>>(
         body: body.to_vec(),
     };
 
-    let response = io.ask::<HttpSend, _, _>(request, |reply| reply).await?;
+    let response = io.r#yield::<HttpSend, _, _>(request, |reply| reply).await?;
 
     if response.status != 200 {
         return Err(format!("{method} {url}: HTTP {}", response.status).into());
@@ -192,13 +192,13 @@ fn parse_response(data: &[u8]) -> Result<HttpResponse, String> {
 }
 
 vocab! {
-    Exchanges, ExchangeYield, ExchangeReply {
+    Exchanges, ExchangeYield, ExchangeOutput {
         Http(HttpSend),
     }
 }
 
 vocab! {
-    Bytes, BytesYield, BytesReply {
+    Bytes, BytesYield, BytesOutput {
         Net(group io_free::net_group),
     }
 }
@@ -210,16 +210,20 @@ vocab! {
 async fn http_over_net<V: NetIo, F: Future>(io: Io<V>, inner: Pin<&mut F>) -> F::Output {
     let mut pump = Pump::<Exchanges, _, _>::new(inner, ReadBuffers::new(0, 0));
 
-    while let Some((ask, answer)) = pump.resume() {
-        match ask {
-            ExchangeYield::Http(request) => {
-                let response = http_send_over_net(io, request).await;
-                answer.reply(ExchangeReply::Http(response));
-            }
+    loop {
+        match pump.resume() {
+            PumpState::Yielded {
+                request: ask,
+                answer,
+            } => match ask {
+                ExchangeYield::Http(request) => {
+                    let response = http_send_over_net(io, request).await;
+                    answer.reply(ExchangeOutput::Http(response));
+                }
+            },
+            PumpState::Complete(output) => break output,
         }
     }
-
-    pump.output()
 }
 
 /// The host of an application answering whole exchanges.
@@ -228,18 +232,24 @@ fn run_exchanges<F: Future>(coroutine: F) -> F::Output {
     let mut pump = Pump::<Exchanges, _, _>::new(coroutine, ReadBuffers::new(0, 0));
     let mut exchanges = 0;
 
-    while let Some((ask, answer)) = pump.resume() {
-        match ask {
-            ExchangeYield::Http(request) => {
-                exchanges += 1;
-                let response = curl(&request);
-                answer.reply(ExchangeReply::Http(response));
-            }
+    let output = loop {
+        match pump.resume() {
+            PumpState::Yielded {
+                request: ask,
+                answer,
+            } => match ask {
+                ExchangeYield::Http(request) => {
+                    exchanges += 1;
+                    let response = curl(&request);
+                    answer.reply(ExchangeOutput::Http(response));
+                }
+            },
+            PumpState::Complete(output) => break output,
         }
-    }
+    };
 
     println!("exchanges host answered {exchanges} HTTP exchanges");
-    pump.output()
+    output
 }
 
 /// The host of an application moving bytes only: every network request
@@ -252,56 +262,64 @@ fn run_bytes<F: Future>(coroutine: F) -> F::Output {
     let mut net = NetHost::new(Tls::default(), Proxy::System);
     let mut counts = [0; 5];
 
-    while let Some((ask, mut answer)) = pump.resume() {
-        match ask {
-            BytesYield::Net(NetYield::Connect(endpoint)) => {
-                counts[0] += 1;
+    let output = loop {
+        match pump.resume() {
+            PumpState::Yielded {
+                request: ask,
+                mut answer,
+            } => match ask {
+                BytesYield::Net(NetYield::Connect(endpoint)) => {
+                    counts[0] += 1;
 
-                match net.connect(endpoint) {
-                    Ok(handle) => answer.reply(<Bytes as Yields<NetConnect>>::reply(Ok(handle))),
-                    Err(err) => answer.fail::<NetConnect>(err),
+                    match net.connect(endpoint) {
+                        Ok(handle) => {
+                            answer.reply(<Bytes as Yields<NetConnect>>::reply(Ok(handle)))
+                        }
+                        Err(err) => answer.fail::<NetConnect>(err),
+                    }
                 }
-            }
-            BytesYield::Net(NetYield::Read((handle, timeout))) => {
-                counts[1] += 1;
+                BytesYield::Net(NetYield::Read((handle, timeout))) => {
+                    counts[1] += 1;
 
-                let read = match answer.spare(handle) {
-                    Ok(spare) => net.read(handle, spare, timeout),
-                    Err(err) => Err(err.into()),
-                };
+                    let read = match answer.spare(handle) {
+                        Ok(spare) => net.read(handle, spare, timeout),
+                        Err(err) => Err(err.into()),
+                    };
 
-                match read {
-                    Ok(n) => answer.filled(handle, n),
-                    Err(err) => answer.fail::<NetRead>(err),
+                    match read {
+                        Ok(n) => answer.filled(handle, n),
+                        Err(err) => answer.fail::<NetRead>(err),
+                    }
                 }
-            }
-            BytesYield::Net(NetYield::Write((handle, bytes))) => {
-                counts[2] += 1;
-                let written = net.write(handle, &bytes);
-                answer.reply(<Bytes as Yields<NetWrite>>::reply(written));
-            }
-            BytesYield::Net(NetYield::TlsUpgrade((handle, host, alpn))) => {
-                counts[3] += 1;
-
-                match net.tls_upgrade(handle, &host, alpn) {
-                    Ok(()) => answer.reply(<Bytes as Yields<NetTlsUpgrade>>::reply(Ok(()))),
-                    Err(err) => answer.fail::<NetTlsUpgrade>(err),
+                BytesYield::Net(NetYield::Write((handle, bytes))) => {
+                    counts[2] += 1;
+                    let written = net.write(handle, &bytes);
+                    answer.reply(<Bytes as Yields<NetWrite>>::reply(written));
                 }
-            }
-            BytesYield::Net(NetYield::Close(handle)) => {
-                counts[4] += 1;
-                let closed = net.close(handle);
-                answer.buffers().remove(handle);
-                answer.reply(<Bytes as Yields<NetClose>>::reply(closed));
-            }
+                BytesYield::Net(NetYield::TlsUpgrade((handle, host, alpn))) => {
+                    counts[3] += 1;
+
+                    match net.tls_upgrade(handle, &host, alpn) {
+                        Ok(()) => answer.reply(<Bytes as Yields<NetTlsUpgrade>>::reply(Ok(()))),
+                        Err(err) => answer.fail::<NetTlsUpgrade>(err),
+                    }
+                }
+                BytesYield::Net(NetYield::Close(handle)) => {
+                    counts[4] += 1;
+                    let closed = net.close(handle);
+                    answer.buffers().remove(handle);
+                    answer.reply(<Bytes as Yields<NetClose>>::reply(closed));
+                }
+            },
+            PumpState::Complete(output) => break output,
         }
-    }
+    };
 
     let [connects, reads, writes, _, closes] = counts;
     println!(
         "bytes host answered {connects} connects, {reads} reads, {writes} writes, {closes} closes"
     );
-    pump.output()
+    output
 }
 
 /// One exchange through the `curl` program.

@@ -372,7 +372,10 @@ mod tests {
 
     use alloc::string::String;
 
-    use io_free::{buffer::ReadBuffer, pump::Pump};
+    use io_free::{
+        buffer::ReadBuffer,
+        pump::{Pump, PumpState},
+    };
     use io_pim::secret::raw::PimSecretRaw;
     use io_sasl::mechanism::Sasl;
 
@@ -396,9 +399,11 @@ mod tests {
             &sasl
         ));
         let mut pump = Pump::<Smtp, _, _>::new(resolve, ReadBuffer::new(1, 1));
-        assert!(pump.resume().is_none());
+        let PumpState::Complete(output) = pump.resume() else {
+            panic!("coroutine still running");
+        };
 
-        let Ok(Sasl::ScramSha256(creds)) = pump.output() else {
+        let Ok(Sasl::ScramSha256(creds)) = output else {
             panic!("expected SCRAM credentials");
         };
         assert!(creds.nonce.len() >= 18, "{:?}", creds.nonce);

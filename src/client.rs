@@ -701,37 +701,41 @@ impl SmtpClientStd {
         let Self { host, buffer, .. } = self;
         let mut pump = Pump::<Smtp, _, _>::new(coroutine, buffer);
 
-        while let Some((ask, mut answer)) = pump.resume() {
-            match ask {
-                SmtpYield::Connect(endpoint) => match host.connect(endpoint) {
-                    Ok(handle) => answer.reply(SmtpReply::Connect(Ok(handle))),
-                    Err(err) => answer.fail::<NetConnect>(err),
-                },
-                SmtpYield::TlsUpgrade((handle, name, alpn)) => {
-                    match host.tls_upgrade(handle, &name, alpn) {
-                        Ok(()) => answer.reply(SmtpReply::TlsUpgrade(Ok(()))),
-                        Err(err) => answer.fail::<NetTlsUpgrade>(err),
+        loop {
+            match pump.resume() {
+                PumpState::Yielded {
+                    request: ask,
+                    mut answer,
+                } => match ask {
+                    SmtpYield::Connect(endpoint) => match host.connect(endpoint) {
+                        Ok(handle) => answer.reply(SmtpOutput::Connect(Ok(handle))),
+                        Err(err) => answer.fail::<NetConnect>(err),
+                    },
+                    SmtpYield::TlsUpgrade((handle, name, alpn)) => {
+                        match host.tls_upgrade(handle, &name, alpn) {
+                            Ok(()) => answer.reply(SmtpOutput::TlsUpgrade(Ok(()))),
+                            Err(err) => answer.fail::<NetTlsUpgrade>(err),
+                        }
                     }
-                }
-                SmtpYield::Read((handle, timeout)) => {
-                    let read = match answer.spare(handle) {
-                        Ok(spare) => host.read(handle, spare, timeout),
-                        Err(err) => Err(err.into()),
-                    };
+                    SmtpYield::Read((handle, timeout)) => {
+                        let read = match answer.spare(handle) {
+                            Ok(spare) => host.read(handle, spare, timeout),
+                            Err(err) => Err(err.into()),
+                        };
 
-                    match read {
-                        Ok(n) => answer.filled(handle, n),
-                        Err(err) => answer.fail::<NetRead>(err),
+                        match read {
+                            Ok(n) => answer.filled(handle, n),
+                            Err(err) => answer.fail::<NetRead>(err),
+                        }
                     }
-                }
-                SmtpYield::Write((handle, bytes)) => {
-                    let written = host.write(handle, &bytes);
-                    answer.reply(SmtpReply::Write(written));
-                }
+                    SmtpYield::Write((handle, bytes)) => {
+                        let written = host.write(handle, &bytes);
+                        answer.reply(SmtpOutput::Write(written));
+                    }
+                },
+                PumpState::Complete(output) => break output,
             }
         }
-
-        pump.output()
     }
 }
 

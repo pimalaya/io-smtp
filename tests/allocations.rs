@@ -15,10 +15,10 @@ use io_free::{
     buffer::{HostBuffers, ReadBuffer},
     io::{Io, WRITE_CHUNK},
     net::Handle,
-    pump::Pump,
+    pump::{Pump, PumpState},
 };
 use io_smtp::{
-    coroutine::{Smtp, SmtpReply, SmtpYield},
+    coroutine::{Smtp, SmtpOutput, SmtpYield},
     rfc5321::{
         SmtpDomain, SmtpEhloDomain, SmtpForwardPath, SmtpMailbox, SmtpReversePath, data::smtp_data,
         ehlo::smtp_ehlo, helo::smtp_helo, mail::smtp_mail, raw::smtp_raw, rcpt::smtp_rcpt,
@@ -127,29 +127,35 @@ fn host<F: Future>(coroutine: F, replies: &[&[u8]]) -> (F::Output, usize) {
     let mut reply: &[u8] = b"";
     let mut written = 0;
 
-    while let Some((ask, mut answer)) = pump.resume() {
-        match ask {
-            SmtpYield::Write((_, bytes)) => {
-                written += bytes.len();
-                drop(bytes);
+    let output = loop {
+        match pump.resume() {
+            PumpState::Yielded {
+                request: ask,
+                mut answer,
+            } => match ask {
+                SmtpYield::Write((_, bytes)) => {
+                    written += bytes.len();
+                    drop(bytes);
 
-                if reply.is_empty() {
-                    reply = replies.next().expect("a reply per command");
+                    if reply.is_empty() {
+                        reply = replies.next().expect("a reply per command");
+                    }
+
+                    answer.reply(SmtpOutput::Write(Ok(())));
                 }
-
-                answer.reply(SmtpReply::Write(Ok(())));
-            }
-            SmtpYield::Read((handle, _)) => {
-                let n = reply.len();
-                answer.spare(handle).unwrap()[..n].copy_from_slice(reply);
-                reply = b"";
-                answer.filled(handle, n);
-            }
-            _ => unreachable!("commands only read and write"),
+                SmtpYield::Read((handle, _)) => {
+                    let n = reply.len();
+                    answer.spare(handle).unwrap()[..n].copy_from_slice(reply);
+                    reply = b"";
+                    answer.filled(handle, n);
+                }
+                _ => unreachable!("commands only read and write"),
+            },
+            PumpState::Complete(output) => break output,
         }
-    }
+    };
 
-    (pump.output(), written)
+    (output, written)
 }
 
 /// The bytes of a command reach the host in the buffer they were built

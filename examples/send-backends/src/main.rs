@@ -134,7 +134,7 @@ where
 }
 
 vocab! {
-    App, AppYield, AppReply {
+    App, AppYield, AppOutput {
         #[cfg(feature = "smtp")]
         Net(group io_free::net_group),
         #[cfg(any(feature = "smtp", feature = "sendmail"))]
@@ -149,16 +149,21 @@ fn run<F: Future>(coroutine: F) -> F::Output {
     #[cfg(feature = "smtp")]
     let mut net = NetHost::new(Tls::default(), Proxy::System);
 
-    while let Some((ask, answer)) = pump.resume() {
-        match ask {
-            #[cfg(feature = "smtp")]
-            AppYield::Net(ask) => answer_net(&mut net, ask, answer),
-            #[cfg(any(feature = "smtp", feature = "sendmail"))]
-            AppYield::Exec(command) => answer.reply(AppReply::Exec(exec(command))),
+    let output = loop {
+        match pump.resume() {
+            PumpState::Yielded { request: ask, answer } => {
+            match ask {
+                #[cfg(feature = "smtp")]
+                AppYield::Net(ask) => answer_net(&mut net, ask, answer),
+                #[cfg(any(feature = "smtp", feature = "sendmail"))]
+                AppYield::Exec(command) => answer.reply(AppOutput::Exec(exec(command))),
+            }
         }
-    }
+            PumpState::Complete(output) => break output,
+        }
+    };
 
-    pump.output()
+    output
 }
 
 /// Answers one network request with the [`NetHost`] method matching it.

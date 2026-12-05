@@ -9,10 +9,10 @@ use alloc::{format, string::String, vec::Vec};
 use io_free::{
     buffer::ReadBuffer,
     net::{Handle, NetConnect, NetEndpoint, NetError, NetRead, NetTlsUpgrade, NetWrite},
-    pump::Pump,
+    pump::{Pump, PumpState},
 };
 
-use crate::coroutine::{Smtp, SmtpReply, SmtpYield};
+use crate::coroutine::{Smtp, SmtpOutput, SmtpYield};
 
 /// The handle every scripted connection gets.
 pub(crate) const HANDLE: Handle = Handle(0);
@@ -46,51 +46,69 @@ pub(crate) fn script<F: Future>(coroutine: F, steps: &[Step<'_>]) -> F::Output {
     let mut steps = steps.iter();
     let mut forever: Option<Step<'_>> = None;
 
-    while let Some((ask, mut answer)) = pump.resume() {
-        let step = forever.clone().or_else(|| steps.next().cloned());
-        let endless = matches!(step, Some(Step::ReadForever(_)));
+    let output = loop {
+        match pump.resume() {
+            PumpState::Yielded {
+                request: ask,
+                mut answer,
+            } => {
+                let step = forever.clone().or_else(|| steps.next().cloned());
+                let endless = matches!(step, Some(Step::ReadForever(_)));
 
-        match (ask, step) {
-            (SmtpYield::Write(_), Some(Step::Fail(err))) => answer.fail::<NetWrite>(err),
-            (SmtpYield::Read(_), Some(Step::Fail(err))) => answer.fail::<NetRead>(err),
-            (SmtpYield::Connect(_), Some(Step::Fail(err))) => answer.fail::<NetConnect>(err),
-            (SmtpYield::TlsUpgrade(_), Some(Step::Fail(err))) => answer.fail::<NetTlsUpgrade>(err),
-            (SmtpYield::Write((_, written)), Some(Step::Write(expected))) => {
-                assert_eq!(escape(&written), escape(expected), "unexpected write");
-                answer.reply(SmtpReply::Write(Ok(())));
-            }
-            (SmtpYield::Read((handle, _)), Some(Step::Read(bytes) | Step::ReadForever(bytes))) => {
-                if endless {
-                    forever = Some(Step::ReadForever(bytes));
+                match (ask, step) {
+                    (SmtpYield::Write(_), Some(Step::Fail(err))) => answer.fail::<NetWrite>(err),
+                    (SmtpYield::Read(_), Some(Step::Fail(err))) => answer.fail::<NetRead>(err),
+                    (SmtpYield::Connect(_), Some(Step::Fail(err))) => {
+                        answer.fail::<NetConnect>(err)
+                    }
+                    (SmtpYield::TlsUpgrade(_), Some(Step::Fail(err))) => {
+                        answer.fail::<NetTlsUpgrade>(err)
+                    }
+                    (SmtpYield::Write((_, written)), Some(Step::Write(expected))) => {
+                        assert_eq!(escape(&written), escape(expected), "unexpected write");
+                        answer.reply(SmtpOutput::Write(Ok(())));
+                    }
+                    (
+                        SmtpYield::Read((handle, _)),
+                        Some(Step::Read(bytes) | Step::ReadForever(bytes)),
+                    ) => {
+                        if endless {
+                            forever = Some(Step::ReadForever(bytes));
+                        }
+
+                        let spare = answer.spare(handle).expect("read buffer full");
+                        assert!(
+                            bytes.len() <= spare.len(),
+                            "canned read larger than the buffer"
+                        );
+                        spare[..bytes.len()].copy_from_slice(bytes);
+                        answer.filled(handle, bytes.len());
+                    }
+                    (SmtpYield::Connect(endpoint), Some(Step::Connect(expected))) => {
+                        assert_eq!(endpoint, expected, "unexpected endpoint");
+                        answer.reply(SmtpOutput::Connect(Ok(HANDLE)));
+                    }
+                    (
+                        SmtpYield::TlsUpgrade((_, host, alpn)),
+                        Some(Step::TlsUpgrade(name, offered)),
+                    ) => {
+                        assert_eq!(host, name, "unexpected certificate host");
+                        assert_eq!(alpn, offered, "unexpected ALPN protocols");
+                        answer.reply(SmtpOutput::TlsUpgrade(Ok(())));
+                    }
+                    (ask, step) => panic!("expected {step:?}, got {}", describe(ask)),
                 }
-
-                let spare = answer.spare(handle).expect("read buffer full");
-                assert!(
-                    bytes.len() <= spare.len(),
-                    "canned read larger than the buffer"
-                );
-                spare[..bytes.len()].copy_from_slice(bytes);
-                answer.filled(handle, bytes.len());
             }
-            (SmtpYield::Connect(endpoint), Some(Step::Connect(expected))) => {
-                assert_eq!(endpoint, expected, "unexpected endpoint");
-                answer.reply(SmtpReply::Connect(Ok(HANDLE)));
-            }
-            (SmtpYield::TlsUpgrade((_, host, alpn)), Some(Step::TlsUpgrade(name, offered))) => {
-                assert_eq!(host, name, "unexpected certificate host");
-                assert_eq!(alpn, offered, "unexpected ALPN protocols");
-                answer.reply(SmtpReply::TlsUpgrade(Ok(())));
-            }
-            (ask, step) => panic!("expected {step:?}, got {}", describe(ask)),
+            PumpState::Complete(output) => break output,
         }
-    }
+    };
 
     if forever.is_none() {
         let left: Vec<_> = steps.collect();
         assert!(left.is_empty(), "steps never asked: {left:?}");
     }
 
-    pump.output()
+    output
 }
 
 fn describe(ask: SmtpYield) -> String {

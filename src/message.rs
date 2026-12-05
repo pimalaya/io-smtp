@@ -11,11 +11,11 @@
 //! };
 //!
 //! use io_smtp::{
-//!     coroutine::{Smtp, SmtpReply, SmtpYield},
+//!     coroutine::{Smtp, SmtpOutput, SmtpYield},
 //!     message::{SmtpMessageSendOptions, smtp_message_send},
 //!     rfc5321::{SmtpForwardPath, SmtpMailbox, SmtpReversePath},
 //! };
-//! use io_free::{buffer::ReadBuffer, io::Io, net::Handle, pump::Pump};
+//! use io_free::{buffer::ReadBuffer, io::Io, net::Handle, pump::{Pump, PumpState}};
 //!
 //! // Ready stream needed (TCP-connected, TLS-negociated, AUTH consumed)
 //! let mut stream = TcpStream::connect("localhost:25").unwrap();
@@ -39,22 +39,27 @@
 //! let buffer = ReadBuffer::new(4096, 128 * 1024);
 //! let mut pump = Pump::<Smtp, _, _>::new(coroutine, buffer);
 //!
-//! while let Some((ask, mut answer)) = pump.resume() {
-//!     match ask {
-//!         SmtpYield::Write((_, bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!             answer.reply(SmtpReply::Write(Ok(())));
+//! let output = loop {
+//!     match pump.resume() {
+//!         PumpState::Yielded { request: ask, mut answer } => {
+//!             match ask {
+//!                 SmtpYield::Write((_, bytes)) => {
+//!                     stream.write_all(&bytes).unwrap();
+//!                     answer.reply(SmtpOutput::Write(Ok(())));
+//!                 }
+//!                 SmtpYield::Read((handle, _)) => {
+//!                     let spare = answer.spare(handle).unwrap();
+//!                     let n = stream.read(spare).unwrap();
+//!                     answer.filled(handle, n);
+//!                 }
+//!                 _ => unreachable!("sending a message only reads and writes"),
+//!             }
 //!         }
-//!         SmtpYield::Read((handle, _)) => {
-//!             let spare = answer.spare(handle).unwrap();
-//!             let n = stream.read(spare).unwrap();
-//!             answer.filled(handle, n);
-//!         }
-//!         _ => unreachable!("sending a message only reads and writes"),
+//!         PumpState::Complete(output) => break output,
 //!     }
-//! }
+//! };
 //!
-//! let _refused = pump.output().unwrap();
+//! let _refused = output.unwrap();
 //! ```
 
 use core::{error::Error, fmt};
@@ -351,12 +356,16 @@ mod tests {
     use alloc::{vec, vec::Vec};
 
     use crate::{
-        coroutine::{Smtp, SmtpReply, SmtpYield, script::HANDLE},
+        coroutine::{Smtp, SmtpOutput, SmtpYield, script::HANDLE},
         message::*,
         rfc3461::parameter::{SmtpDsnNotify, SmtpDsnRet},
         rfc5321::{SmtpMailbox, data::SmtpDataPieces},
     };
-    use io_free::{buffer::ReadBuffer, io::Io, pump::Pump};
+    use io_free::{
+        buffer::ReadBuffer,
+        io::Io,
+        pump::{Pump, PumpState},
+    };
 
     #[test]
     fn removes_the_bcc_field_and_keeps_everything_else() {
@@ -692,22 +701,28 @@ mod tests {
         let mut replies = replies.iter().copied();
         let mut written = Vec::new();
 
-        while let Some((ask, mut answer)) = pump.resume() {
-            match ask {
-                SmtpYield::Write((_, pieces)) => {
-                    written.push(pieces);
-                    answer.reply(SmtpReply::Write(Ok(())));
-                }
-                SmtpYield::Read((handle, _)) => {
-                    let reply = replies.next().expect("no canned reply left");
-                    let spare = answer.spare(handle).unwrap();
-                    spare[..reply.len()].copy_from_slice(reply);
-                    answer.filled(handle, reply.len());
-                }
-                _ => panic!("expected a read or a write"),
+        let output = loop {
+            match pump.resume() {
+                PumpState::Yielded {
+                    request: ask,
+                    mut answer,
+                } => match ask {
+                    SmtpYield::Write((_, pieces)) => {
+                        written.push(pieces);
+                        answer.reply(SmtpOutput::Write(Ok(())));
+                    }
+                    SmtpYield::Read((handle, _)) => {
+                        let reply = replies.next().expect("no canned reply left");
+                        let spare = answer.spare(handle).unwrap();
+                        spare[..reply.len()].copy_from_slice(reply);
+                        answer.filled(handle, reply.len());
+                    }
+                    _ => panic!("expected a read or a write"),
+                },
+                PumpState::Complete(output) => break output,
             }
-        }
+        };
 
-        (written, pump.output())
+        (written, output)
     }
 }

@@ -10,7 +10,7 @@
 //!     coroutine::{Smtp, SmtpYield},
 //!     rfc5321::greeting::smtp_greeting_get,
 //! };
-//! use io_free::{buffer::ReadBuffer, io::Io, net::Handle, pump::Pump};
+//! use io_free::{buffer::ReadBuffer, io::Io, net::Handle, pump::{Pump, PumpState}};
 //!
 //! // Ready stream needed (TCP-connected, TLS-negociated if implicit)
 //! let mut stream = TcpStream::connect("localhost:25").unwrap();
@@ -19,18 +19,23 @@
 //! let buffer = ReadBuffer::new(4096, 128 * 1024);
 //! let mut pump = Pump::<Smtp, _, _>::new(coroutine, buffer);
 //!
-//! while let Some((ask, mut answer)) = pump.resume() {
-//!     match ask {
-//!         SmtpYield::Read((handle, _)) => {
-//!             let spare = answer.spare(handle).unwrap();
-//!             let n = stream.read(spare).unwrap();
-//!             answer.filled(handle, n);
+//! let output = loop {
+//!     match pump.resume() {
+//!         PumpState::Yielded { request: ask, mut answer } => {
+//!             match ask {
+//!                 SmtpYield::Read((handle, _)) => {
+//!                     let spare = answer.spare(handle).unwrap();
+//!                     let n = stream.read(spare).unwrap();
+//!                     answer.filled(handle, n);
+//!                 }
+//!                 _ => unreachable!("the greeting only reads"),
+//!             }
 //!         }
-//!         _ => unreachable!("the greeting only reads"),
+//!         PumpState::Complete(output) => break output,
 //!     }
-//! }
+//! };
 //!
-//! let greeting = pump.output().unwrap();
+//! let greeting = output.unwrap();
 //! println!("{greeting:?}");
 //! ```
 

@@ -10,9 +10,14 @@ use std::{
     sync::{Mutex, Once},
 };
 
-use io_free::{buffer::ReadBuffer, io::Io, net::Handle, pump::Pump};
+use io_free::{
+    buffer::ReadBuffer,
+    io::Io,
+    net::Handle,
+    pump::{Pump, PumpState},
+};
 use io_smtp::{
-    coroutine::{Smtp, SmtpReply, SmtpYield},
+    coroutine::{Smtp, SmtpOutput, SmtpYield},
     rfc3207::starttls::smtp_start_tls,
     rfc5321::noop::smtp_noop,
 };
@@ -59,20 +64,26 @@ fn traced<F: Future>(coroutine: F, reply: &[u8], piece: usize) -> String {
     let mut pump = Pump::<Smtp, _, _>::new(coroutine, ReadBuffer::new(4096, 64 * 1024));
     let mut rest = reply;
 
-    while let Some((ask, mut answer)) = pump.resume() {
-        match ask {
-            SmtpYield::Write(_) => answer.reply(SmtpReply::Write(Ok(()))),
-            SmtpYield::Read((handle, _)) => {
-                let n = piece.min(rest.len());
-                answer.spare(handle).unwrap()[..n].copy_from_slice(&rest[..n]);
-                rest = &rest[n..];
-                answer.filled(handle, n);
-            }
-            _ => unreachable!("reads and writes only"),
+    let output = loop {
+        match pump.resume() {
+            PumpState::Yielded {
+                request: ask,
+                mut answer,
+            } => match ask {
+                SmtpYield::Write(_) => answer.reply(SmtpOutput::Write(Ok(()))),
+                SmtpYield::Read((handle, _)) => {
+                    let n = piece.min(rest.len());
+                    answer.spare(handle).unwrap()[..n].copy_from_slice(&rest[..n]);
+                    rest = &rest[n..];
+                    answer.filled(handle, n);
+                }
+                _ => unreachable!("reads and writes only"),
+            },
+            PumpState::Complete(output) => break output,
         }
-    }
+    };
 
-    pump.output();
+    drop(output);
     CAPTURE.0.lock().unwrap().concat()
 }
 

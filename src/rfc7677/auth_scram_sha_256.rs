@@ -30,11 +30,11 @@
 //!
 //! use io_sasl::{rfc5801::SaslGs2ChannelBinding, rfc5802::SaslScramCreds};
 //! use io_smtp::{
-//!     coroutine::{Smtp, SmtpReply, SmtpYield},
+//!     coroutine::{Smtp, SmtpOutput, SmtpYield},
 //!     rfc5321::SmtpEhloDomain,
 //!     rfc7677::auth_scram_sha_256::{SmtpAuthScramSha256Options, smtp_auth_scram_sha256},
 //! };
-//! use io_free::{buffer::ReadBuffer, io::Io, net::Handle, pump::Pump};
+//! use io_free::{buffer::ReadBuffer, io::Io, net::Handle, pump::{Pump, PumpState}};
 //!
 //! // Ready stream needed (TCP-connected, TLS-negociated, EHLO consumed)
 //! let mut stream = TcpStream::connect("localhost:25").unwrap();
@@ -55,22 +55,27 @@
 //! let buffer = ReadBuffer::new(4096, 128 * 1024);
 //! let mut pump = Pump::<Smtp, _, _>::new(coroutine, buffer);
 //!
-//! while let Some((ask, mut answer)) = pump.resume() {
-//!     match ask {
-//!         SmtpYield::Write((_, bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!             answer.reply(SmtpReply::Write(Ok(())));
+//! let output = loop {
+//!     match pump.resume() {
+//!         PumpState::Yielded { request: ask, mut answer } => {
+//!             match ask {
+//!                 SmtpYield::Write((_, bytes)) => {
+//!                     stream.write_all(&bytes).unwrap();
+//!                     answer.reply(SmtpOutput::Write(Ok(())));
+//!                 }
+//!                 SmtpYield::Read((handle, _)) => {
+//!                     let spare = answer.spare(handle).unwrap();
+//!                     let n = stream.read(spare).unwrap();
+//!                     answer.filled(handle, n);
+//!                 }
+//!                 _ => unreachable!("AUTH SCRAM-SHA-256 only reads and writes"),
+//!             }
 //!         }
-//!         SmtpYield::Read((handle, _)) => {
-//!             let spare = answer.spare(handle).unwrap();
-//!             let n = stream.read(spare).unwrap();
-//!             answer.filled(handle, n);
-//!         }
-//!         _ => unreachable!("AUTH SCRAM-SHA-256 only reads and writes"),
+//!         PumpState::Complete(output) => break output,
 //!     }
-//! }
+//! };
 //!
-//! pump.output().unwrap();
+//! output.unwrap();
 //! ```
 
 use core::{error::Error, fmt};

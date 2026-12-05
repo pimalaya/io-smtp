@@ -23,20 +23,24 @@ fn run<F: Future>(coroutine: F, reads: &[&[u8]]) -> F::Output {
     let mut pump = Pump::<Smtp, _, _>::new(coroutine, ReadBuffer::new(4096, 128 * 1024));
     let mut reads = reads.iter();
 
-    while let Some((ask, mut answer)) = pump.resume() {
-        match ask {
-            SmtpYield::Read((handle, _)) => {
-                let chunk = reads.next().copied().unwrap_or_default();
-                let spare = answer.spare(handle).unwrap();
-                spare[..chunk.len()].copy_from_slice(chunk);
-                answer.filled(handle, chunk.len());
-            }
-            SmtpYield::Write(_) => answer.reply(SmtpReply::Write(Ok(()))),
-            _ => panic!("unexpected transport request"),
+    loop {
+        match pump.resume() {
+            PumpState::Yielded {
+                request: ask,
+                mut answer,
+            } => match ask {
+                SmtpYield::Read((handle, _)) => {
+                    let chunk = reads.next().copied().unwrap_or_default();
+                    let spare = answer.spare(handle).unwrap();
+                    spare[..chunk.len()].copy_from_slice(chunk);
+                    answer.filled(handle, chunk.len());
+                }
+                SmtpYield::Write(_) => answer.reply(SmtpOutput::Write(Ok(()))),
+                _ => panic!("unexpected transport request"),
+            },
+            PumpState::Complete(output) => break output,
         }
     }
-
-    pump.output()
 }
 
 #[test]

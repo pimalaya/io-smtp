@@ -13,10 +13,10 @@
 //! };
 //!
 //! use io_smtp::{
-//!     coroutine::{Smtp, SmtpReply, SmtpYield},
+//!     coroutine::{Smtp, SmtpOutput, SmtpYield},
 //!     rfc3207::starttls::smtp_start_tls,
 //! };
-//! use io_free::{buffer::ReadBuffer, io::Io, net::Handle, pump::Pump};
+//! use io_free::{buffer::ReadBuffer, io::Io, net::Handle, pump::{Pump, PumpState}};
 //!
 //! // Ready stream needed (TCP-connected, plain SMTP, greeting + EHLO done)
 //! let mut stream = TcpStream::connect("localhost:25").unwrap();
@@ -25,23 +25,28 @@
 //! let buffer = ReadBuffer::new(4096, 128 * 1024);
 //! let mut pump = Pump::<Smtp, _, _>::new(coroutine, buffer);
 //!
-//! while let Some((ask, mut answer)) = pump.resume() {
-//!     match ask {
-//!         SmtpYield::Write((_, bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!             answer.reply(SmtpReply::Write(Ok(())));
+//! let output = loop {
+//!     match pump.resume() {
+//!         PumpState::Yielded { request: ask, mut answer } => {
+//!             match ask {
+//!                 SmtpYield::Write((_, bytes)) => {
+//!                     stream.write_all(&bytes).unwrap();
+//!                     answer.reply(SmtpOutput::Write(Ok(())));
+//!                 }
+//!                 SmtpYield::Read((handle, _)) => {
+//!                     let spare = answer.spare(handle).unwrap();
+//!                     let n = stream.read(spare).unwrap();
+//!                     answer.filled(handle, n);
+//!                 }
+//!                 _ => unreachable!("STARTTLS only reads and writes"),
+//!             }
 //!         }
-//!         SmtpYield::Read((handle, _)) => {
-//!             let spare = answer.spare(handle).unwrap();
-//!             let n = stream.read(spare).unwrap();
-//!             answer.filled(handle, n);
-//!         }
-//!         _ => unreachable!("STARTTLS only reads and writes"),
+//!         PumpState::Complete(output) => break output,
 //!     }
-//! }
+//! };
 //!
 //! // An error, injection included, refuses the upgrade.
-//! pump.output().unwrap();
+//! output.unwrap();
 //! // Now upgrade `stream` to TLS before sending further SMTP commands.
 //! ```
 
@@ -147,7 +152,7 @@ mod tests {
 
     use crate::{
         coroutine::{
-            Smtp, SmtpReply, SmtpYield,
+            Smtp, SmtpOutput, SmtpYield,
             script::{HANDLE, Step::*, script},
         },
         rfc3207::starttls::*,
@@ -157,7 +162,7 @@ mod tests {
         buffer::{HostBuffers, ReadBuffer},
         io::Io,
         net::NetError,
-        pump::Pump,
+        pump::{Pump, PumpState},
     };
 
     #[test]
@@ -282,25 +287,31 @@ mod tests {
         let mut pump = Pump::<Smtp, _, _>::new(coroutine, ReadBuffer::new(64, 1024 * 1024));
         let mut reads = reads.iter();
 
-        while let Some((ask, mut answer)) = pump.resume() {
-            match ask {
-                SmtpYield::Write((_, pieces)) => {
-                    assert_eq!(pieces, b"STARTTLS\r\n");
-                    answer.reply(SmtpReply::Write(Ok(())));
-                }
-                SmtpYield::Read((handle, _)) => {
-                    let bytes = reads.next().expect("unexpected read");
-                    let spare = answer.spare(handle).expect("read buffer full");
-                    spare[..bytes.len()].copy_from_slice(bytes);
-                    answer.filled(handle, bytes.len());
-                }
-                _ => panic!("STARTTLS only reads and writes"),
+        let output = loop {
+            match pump.resume() {
+                PumpState::Yielded {
+                    request: ask,
+                    mut answer,
+                } => match ask {
+                    SmtpYield::Write((_, pieces)) => {
+                        assert_eq!(pieces, b"STARTTLS\r\n");
+                        answer.reply(SmtpOutput::Write(Ok(())));
+                    }
+                    SmtpYield::Read((handle, _)) => {
+                        let bytes = reads.next().expect("unexpected read");
+                        let spare = answer.spare(handle).expect("read buffer full");
+                        spare[..bytes.len()].copy_from_slice(bytes);
+                        answer.filled(handle, bytes.len());
+                    }
+                    _ => panic!("STARTTLS only reads and writes"),
+                },
+                PumpState::Complete(output) => break output,
             }
-        }
+        };
 
         assert!(reads.next().is_none(), "reads never asked");
 
-        let output = pump.output();
+        let output = output;
         let unread = pump.buffers().view(HANDLE).data().to_vec();
         (output, unread)
     }

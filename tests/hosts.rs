@@ -19,13 +19,13 @@ use std::{
 use io_free::{
     buffer::ReadBuffer,
     net::{Handle, NetConnect, NetError, NetRead, NetTlsUpgrade},
-    pump::Pump,
+    pump::{Pump, PumpState},
 };
 use io_smtp::{
     client::{
         SmtpClient, SmtpClientAsync, SmtpClientError, SmtpClientStd, SmtpClientStdConnectOptions,
     },
-    coroutine::{Smtp, SmtpReply, SmtpYield},
+    coroutine::{Smtp, SmtpOutput, SmtpYield},
     message::SmtpMessageSendOptions,
     rfc3207::starttls::SmtpStartTlsError,
     rfc5321::{SmtpEhloDomain, SmtpForwardPath, SmtpMailbox, SmtpReversePath, noop::SmtpNoopError},
@@ -251,32 +251,38 @@ impl SmtpClientAsync for SmtpClientTokio {
             let coroutine = pin!(coroutine);
             let mut pump = Pump::<Smtp, F, _>::new(coroutine, &mut self.buffer);
 
-            while let Some((ask, mut answer)) = pump.resume() {
-                match ask {
-                    SmtpYield::Read((handle, _)) => {
-                        let spare = match answer.spare(handle) {
-                            Ok(spare) => spare,
-                            Err(err) => {
-                                answer.fail::<NetRead>(err.into());
-                                continue;
+            let output = loop {
+                match pump.resume() {
+                    PumpState::Yielded {
+                        request: ask,
+                        mut answer,
+                    } => match ask {
+                        SmtpYield::Read((handle, _)) => {
+                            let spare = match answer.spare(handle) {
+                                Ok(spare) => spare,
+                                Err(err) => {
+                                    answer.fail::<NetRead>(err.into());
+                                    continue;
+                                }
+                            };
+
+                            match self.stream.read(spare).await {
+                                Ok(n) => answer.filled(handle, n),
+                                Err(err) => answer.fail::<NetRead>(NetError::failed(err)),
                             }
-                        };
-
-                        match self.stream.read(spare).await {
-                            Ok(n) => answer.filled(handle, n),
-                            Err(err) => answer.fail::<NetRead>(NetError::failed(err)),
                         }
-                    }
-                    SmtpYield::Write((_, bytes)) => {
-                        let written = self.stream.write_all(&bytes).await;
-                        answer.reply(SmtpReply::Write(written.map_err(NetError::failed)));
-                    }
-                    SmtpYield::Connect(_) => answer.fail::<NetConnect>(other_transport()),
-                    SmtpYield::TlsUpgrade(_) => answer.fail::<NetTlsUpgrade>(other_transport()),
+                        SmtpYield::Write((_, bytes)) => {
+                            let written = self.stream.write_all(&bytes).await;
+                            answer.reply(SmtpOutput::Write(written.map_err(NetError::failed)));
+                        }
+                        SmtpYield::Connect(_) => answer.fail::<NetConnect>(other_transport()),
+                        SmtpYield::TlsUpgrade(_) => answer.fail::<NetTlsUpgrade>(other_transport()),
+                    },
+                    PumpState::Complete(output) => break output,
                 }
-            }
+            };
 
-            Ok(pump.output()?)
+            Ok(output?)
         }
     }
 }
@@ -386,25 +392,31 @@ impl Tracked {
         let coroutine = pin!(coroutine);
         let mut pump = Pump::<Smtp, F, _>::new(coroutine, &mut self.buffer);
 
-        while let Some((ask, mut answer)) = pump.resume() {
-            match ask {
-                SmtpYield::Read((handle, _)) => {
-                    self.asked.push(handle);
-                    let reply = b"250 ok\r\n";
-                    let spare = answer.spare(handle).unwrap();
-                    spare[..reply.len()].copy_from_slice(reply);
-                    answer.filled(handle, reply.len());
-                }
-                SmtpYield::Write((handle, _)) => {
-                    self.asked.push(handle);
-                    answer.reply(SmtpReply::Write(Ok(())));
-                }
-                SmtpYield::Connect(_) => answer.fail::<NetConnect>(other_transport()),
-                SmtpYield::TlsUpgrade(_) => answer.fail::<NetTlsUpgrade>(other_transport()),
+        let output = loop {
+            match pump.resume() {
+                PumpState::Yielded {
+                    request: ask,
+                    mut answer,
+                } => match ask {
+                    SmtpYield::Read((handle, _)) => {
+                        self.asked.push(handle);
+                        let reply = b"250 ok\r\n";
+                        let spare = answer.spare(handle).unwrap();
+                        spare[..reply.len()].copy_from_slice(reply);
+                        answer.filled(handle, reply.len());
+                    }
+                    SmtpYield::Write((handle, _)) => {
+                        self.asked.push(handle);
+                        answer.reply(SmtpOutput::Write(Ok(())));
+                    }
+                    SmtpYield::Connect(_) => answer.fail::<NetConnect>(other_transport()),
+                    SmtpYield::TlsUpgrade(_) => answer.fail::<NetTlsUpgrade>(other_transport()),
+                },
+                PumpState::Complete(output) => break output,
             }
-        }
+        };
 
-        Ok(pump.output()?)
+        Ok(output?)
     }
 }
 

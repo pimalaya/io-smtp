@@ -13,11 +13,11 @@ use io_free::{
     buffer::{HostBuffers, ReadBuffer, ReadBufferFull},
     io::Io,
     net::*,
-    pump::Pump,
+    pump::{Pump, PumpState},
 };
 use io_sasl::mechanism::Sasl;
 use io_smtp::{
-    coroutine::{Smtp, SmtpReply, SmtpSessionIo, SmtpYield},
+    coroutine::{Smtp, SmtpOutput, SmtpSessionIo, SmtpYield},
     message::{SmtpMessageSendOptions, smtp_message_send},
     rfc5321::{SmtpEhloDomain, SmtpForwardPath, SmtpMailbox, SmtpReversePath, quit::smtp_quit},
     session::{
@@ -32,11 +32,17 @@ const IO: Io<Smtp> = Io::new();
 async fn relay<F: Future, B: HostBuffers>(inner: Pin<&mut F>, buffer: B) -> F::Output {
     let mut pump = Pump::<Smtp, _, _>::new(inner, buffer);
 
-    while let Some((ask, answer)) = pump.resume() {
-        ask.forward(IO, answer).await;
+    loop {
+        match pump.resume() {
+            PumpState::Yielded {
+                request: ask,
+                answer,
+            } => {
+                ask.forward(IO, answer).await;
+            }
+            PumpState::Complete(output) => break output,
+        }
     }
-
-    pump.output()
 }
 
 /// A layer ciphering what `inner` writes and deciphering what it reads
@@ -44,47 +50,51 @@ async fn relay<F: Future, B: HostBuffers>(inner: Pin<&mut F>, buffer: B) -> F::O
 async fn xor<F: Future>(inner: Pin<&mut F>, key: u8) -> F::Output {
     let mut pump = Pump::<Smtp, _, _>::new(inner, ReadBuffer::new(64, 1024));
 
-    while let Some((ask, mut answer)) = pump.resume() {
-        match ask {
-            SmtpYield::Write((handle, bytes)) => {
-                let bytes: Vec<u8> = bytes.iter().map(|byte| byte ^ key).collect();
-                let written = IO.write(handle, &[&bytes]).await;
-                answer.reply(SmtpReply::Write(written));
-            }
-            SmtpYield::Read((handle, timeout)) => {
-                let decipher = |mut view: ReadView<'_>| {
-                    let data = view.data();
-                    let spare = answer.spare(handle)?;
-                    let n = data.len().min(spare.len());
-
-                    for (to, from) in spare.iter_mut().zip(&data[..n]) {
-                        *to = from ^ key;
-                    }
-
-                    view.consume(n);
-                    Ok::<_, ReadBufferFull>(n)
-                };
-
-                let unread = IO.peek(handle, |view| !view.data().is_empty()).await;
-                let n = match unread {
-                    true => Ok(IO.peek(handle, decipher).await),
-                    false => {
-                        let then = |reply: Result<ReadView<'_>, NetError>| reply.map(decipher);
-                        IO.ask::<NetRead, _, _>((handle, timeout), then).await
-                    }
-                };
-
-                match n {
-                    Ok(Ok(n)) => answer.filled(handle, n),
-                    Ok(Err(full)) => answer.fail::<NetRead>(full.into()),
-                    Err(err) => answer.fail::<NetRead>(err),
+    loop {
+        match pump.resume() {
+            PumpState::Yielded {
+                request: ask,
+                mut answer,
+            } => match ask {
+                SmtpYield::Write((handle, bytes)) => {
+                    let bytes: Vec<u8> = bytes.iter().map(|byte| byte ^ key).collect();
+                    let written = IO.write(handle, &[&bytes]).await;
+                    answer.reply(SmtpOutput::Write(written));
                 }
-            }
-            ask => ask.forward(IO, answer).await,
+                SmtpYield::Read((handle, timeout)) => {
+                    let decipher = |mut view: ReadView<'_>| {
+                        let data = view.data();
+                        let spare = answer.spare(handle)?;
+                        let n = data.len().min(spare.len());
+
+                        for (to, from) in spare.iter_mut().zip(&data[..n]) {
+                            *to = from ^ key;
+                        }
+
+                        view.consume(n);
+                        Ok::<_, ReadBufferFull>(n)
+                    };
+
+                    let unread = IO.peek(handle, |view| !view.data().is_empty()).await;
+                    let n = match unread {
+                        true => Ok(IO.peek(handle, decipher).await),
+                        false => {
+                            let then = |reply: Result<ReadView<'_>, NetError>| reply.map(decipher);
+                            IO.r#yield::<NetRead, _, _>((handle, timeout), then).await
+                        }
+                    };
+
+                    match n {
+                        Ok(Ok(n)) => answer.filled(handle, n),
+                        Ok(Err(full)) => answer.fail::<NetRead>(full.into()),
+                        Err(err) => answer.fail::<NetRead>(err),
+                    }
+                }
+                ask => ask.forward(IO, answer).await,
+            },
+            PumpState::Complete(output) => break output,
         }
     }
-
-    pump.output()
 }
 
 /// Opens a session upgrading with STARTTLS, returning the capabilities of
@@ -154,69 +164,75 @@ fn serve<F: Future>(
     let (mut inbox, mut outbox, mut data) = (Vec::new(), Vec::new(), false);
     let mut seen = Seen::default();
 
-    while let Some((ask, mut answer)) = pump.resume() {
-        match ask {
-            SmtpYield::Connect(_) => {
-                outbox.extend_from_slice(b"220 localhost ESMTP\r\n");
-                answer.reply(SmtpReply::Connect(Ok(Handle(0))));
-            }
-            SmtpYield::TlsUpgrade(_) if outbox.is_empty() => {
-                seen.upgrades += 1;
-                answer.reply(SmtpReply::TlsUpgrade(Ok(())));
-            }
-            SmtpYield::TlsUpgrade(_) => {
-                let err = std::io::Error::other("plaintext read as a TLS record");
-                answer.fail::<NetTlsUpgrade>(NetError::failed(err));
-            }
-            SmtpYield::Read(_) if outbox.is_empty() => {
-                seen.stalled += 1;
-                answer.fail::<NetRead>(NetError::Interrupted);
-            }
-            SmtpYield::Read((handle, _)) => {
-                let spare = answer.spare(handle).unwrap();
-                let n = chunk.min(outbox.len()).min(spare.len());
-
-                for (to, from) in spare.iter_mut().zip(outbox.drain(..n)) {
-                    *to = from ^ key;
+    let output = loop {
+        match pump.resume() {
+            PumpState::Yielded {
+                request: ask,
+                mut answer,
+            } => match ask {
+                SmtpYield::Connect(_) => {
+                    outbox.extend_from_slice(b"220 localhost ESMTP\r\n");
+                    answer.reply(SmtpOutput::Connect(Ok(Handle(0))));
                 }
+                SmtpYield::TlsUpgrade(_) if outbox.is_empty() => {
+                    seen.upgrades += 1;
+                    answer.reply(SmtpOutput::TlsUpgrade(Ok(())));
+                }
+                SmtpYield::TlsUpgrade(_) => {
+                    let err = std::io::Error::other("plaintext read as a TLS record");
+                    answer.fail::<NetTlsUpgrade>(NetError::failed(err));
+                }
+                SmtpYield::Read(_) if outbox.is_empty() => {
+                    seen.stalled += 1;
+                    answer.fail::<NetRead>(NetError::Interrupted);
+                }
+                SmtpYield::Read((handle, _)) => {
+                    let spare = answer.spare(handle).unwrap();
+                    let n = chunk.min(outbox.len()).min(spare.len());
 
-                answer.filled(handle, n);
-            }
-            SmtpYield::Write((_, bytes)) => {
-                inbox.extend(bytes.iter().map(|byte| byte ^ key));
-
-                while let Some(end) = inbox.windows(2).position(|w| w == b"\r\n") {
-                    let line: Vec<u8> = inbox.drain(..end + 2).collect();
-                    seen.lines.push(String::from_utf8_lossy(&line).into_owned());
-
-                    if data {
-                        if line == b".\r\n" {
-                            data = false;
-                            outbox.extend_from_slice(b"250 queued\r\n");
-                        }
-
-                        continue;
+                    for (to, from) in spare.iter_mut().zip(outbox.drain(..n)) {
+                        *to = from ^ key;
                     }
 
-                    data = line.starts_with(b"DATA");
-                    let reply: &[u8] = match line.get(..4).unwrap_or_default() {
-                        b"EHLO" if seen.upgrades > 0 => b"250-localhost\r\n250 SIZE\r\n",
-                        b"EHLO" => ehlo,
-                        b"STAR" => starttls,
-                        b"MAIL" | b"RCPT" => b"250 ok\r\n",
-                        b"DATA" => b"354 go\r\n",
-                        b"QUIT" => b"221 bye\r\n",
-                        _ => b"500 what\r\n",
-                    };
-                    outbox.extend_from_slice(reply);
+                    answer.filled(handle, n);
                 }
+                SmtpYield::Write((_, bytes)) => {
+                    inbox.extend(bytes.iter().map(|byte| byte ^ key));
 
-                answer.reply(SmtpReply::Write(Ok(())));
-            }
+                    while let Some(end) = inbox.windows(2).position(|w| w == b"\r\n") {
+                        let line: Vec<u8> = inbox.drain(..end + 2).collect();
+                        seen.lines.push(String::from_utf8_lossy(&line).into_owned());
+
+                        if data {
+                            if line == b".\r\n" {
+                                data = false;
+                                outbox.extend_from_slice(b"250 queued\r\n");
+                            }
+
+                            continue;
+                        }
+
+                        data = line.starts_with(b"DATA");
+                        let reply: &[u8] = match line.get(..4).unwrap_or_default() {
+                            b"EHLO" if seen.upgrades > 0 => b"250-localhost\r\n250 SIZE\r\n",
+                            b"EHLO" => ehlo,
+                            b"STAR" => starttls,
+                            b"MAIL" | b"RCPT" => b"250 ok\r\n",
+                            b"DATA" => b"354 go\r\n",
+                            b"QUIT" => b"221 bye\r\n",
+                            _ => b"500 what\r\n",
+                        };
+                        outbox.extend_from_slice(reply);
+                    }
+
+                    answer.reply(SmtpOutput::Write(Ok(())));
+                }
+            },
+            PumpState::Complete(output) => break output,
         }
-    }
+    };
 
-    (pump.output(), seen)
+    (output, seen)
 }
 
 const STARTTLS: &[u8] = b"220 go ahead\r\n";

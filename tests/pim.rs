@@ -19,7 +19,7 @@ use io_free::{
     buffer::ReadBuffers,
     net::NetYield,
     process::{ProcessExec, ProcessOutput},
-    pump::Pump,
+    pump::{Pump, PumpState},
     vocab,
 };
 use io_pim::{
@@ -43,7 +43,7 @@ use io_smtp::{
 use pimalaya_stream::{net::NetHost, proxy::Proxy, tls::Tls};
 
 vocab! {
-    App, AppYield, AppReply {
+    App, AppYield, AppOutput {
         Net(group io_free::net_group),
         Exec(ProcessExec),
     }
@@ -219,26 +219,30 @@ impl Host {
         let coroutine = pin!(coroutine);
         let mut pump = Pump::<App, _, _>::new(coroutine, &mut self.buffers);
 
-        while let Some((ask, answer)) = pump.resume() {
-            match ask {
-                AppYield::Net(ask) => {
-                    if matches!(ask, NetYield::Close(_)) {
-                        self.closed += 1;
+        loop {
+            match pump.resume() {
+                PumpState::Yielded {
+                    request: ask,
+                    answer,
+                } => match ask {
+                    AppYield::Net(ask) => {
+                        if matches!(ask, NetYield::Close(_)) {
+                            self.closed += 1;
+                        }
+                        self.net.answer(ask, answer);
                     }
-                    self.net.answer(ask, answer);
-                }
-                AppYield::Exec(_) => {
-                    self.runs += 1;
-                    answer.reply(AppReply::Exec(ProcessOutput {
-                        status: Some(0),
-                        stdout: format!("{PASSWORD}\n").into_bytes(),
-                        stderr: Vec::new(),
-                    }));
-                }
+                    AppYield::Exec(_) => {
+                        self.runs += 1;
+                        answer.reply(AppOutput::Exec(ProcessOutput {
+                            status: Some(0),
+                            stdout: format!("{PASSWORD}\n").into_bytes(),
+                            stderr: Vec::new(),
+                        }));
+                    }
+                },
+                PumpState::Complete(output) => break output,
             }
         }
-
-        pump.output()
     }
 
     fn send(&mut self, backend: &mut AppBackend, n: usize) -> Result<PimMailSendOutput, PimError> {

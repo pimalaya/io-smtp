@@ -31,7 +31,7 @@
 //!
 //! use io_sasl::rfc4616::plain::SaslPlainCreds;
 //! use io_smtp::{
-//!     coroutine::{Smtp, SmtpReply, SmtpYield},
+//!     coroutine::{Smtp, SmtpOutput, SmtpYield},
 //!     rfc5321::SmtpEhloDomain,
 //!     session::{SmtpSessionOpenOptions, SmtpSessionTransport, smtp_session_open},
 //! };
@@ -39,7 +39,7 @@
 //!     buffer::ReadBuffer,
 //!     io::Io,
 //!     net::{Handle, NetEndpoint},
-//!     pump::Pump,
+//!     pump::{Pump, PumpState},
 //! };
 //!
 //! let transport = SmtpSessionTransport::Tcp {
@@ -61,25 +61,30 @@
 //! let mut pump = Pump::<Smtp, _, _>::new(coroutine, buffer);
 //! let mut stream: Option<TcpStream> = None;
 //!
-//! while let Some((ask, mut answer)) = pump.resume() {
-//!     match ask {
-//!         SmtpYield::Connect(NetEndpoint::Tcp { host, port }) => {
-//!             stream = Some(TcpStream::connect((host.as_str(), port)).unwrap());
-//!             answer.reply(SmtpReply::Connect(Ok(Handle(0))));
+//! let output = loop {
+//!     match pump.resume() {
+//!         PumpState::Yielded { request: ask, mut answer } => {
+//!             match ask {
+//!                 SmtpYield::Connect(NetEndpoint::Tcp { host, port }) => {
+//!                     stream = Some(TcpStream::connect((host.as_str(), port)).unwrap());
+//!                     answer.reply(SmtpOutput::Connect(Ok(Handle(0))));
+//!                 }
+//!                 SmtpYield::Write((_, bytes)) => {
+//!                     stream.as_mut().unwrap().write_all(&bytes).unwrap();
+//!                     answer.reply(SmtpOutput::Write(Ok(())));
+//!                 }
+//!                 SmtpYield::Read((handle, _)) => {
+//!                     let n = stream.as_mut().unwrap().read(answer.spare(handle).unwrap()).unwrap();
+//!                     answer.filled(handle, n);
+//!                 }
+//!                 _ => unreachable!("plain TCP without STARTTLS"),
+//!             }
 //!         }
-//!         SmtpYield::Write((_, bytes)) => {
-//!             stream.as_mut().unwrap().write_all(&bytes).unwrap();
-//!             answer.reply(SmtpReply::Write(Ok(())));
-//!         }
-//!         SmtpYield::Read((handle, _)) => {
-//!             let n = stream.as_mut().unwrap().read(answer.spare(handle).unwrap()).unwrap();
-//!             answer.filled(handle, n);
-//!         }
-//!         _ => unreachable!("plain TCP without STARTTLS"),
+//!         PumpState::Complete(output) => break output,
 //!     }
-//! }
+//! };
 //!
-//! let (_handle, session) = pump.output().unwrap();
+//! let (_handle, session) = output.unwrap();
 //! println!("{:?}", session.capabilities);
 //! ```
 

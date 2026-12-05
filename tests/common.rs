@@ -103,24 +103,28 @@ fn drive<S: Read + Write, F: Future>(
     let coroutine = pin!(coroutine);
     let mut pump = Pump::<Smtp, _, _>::new(coroutine, buffer);
 
-    while let Some((ask, mut answer)) = pump.resume() {
-        match ask {
-            SmtpYield::Read((handle, _)) => {
-                let spare = answer.spare(handle).expect("read buffer");
-                let n = stream.read(spare).expect("read");
-                answer.filled(handle, n);
-            }
-            SmtpYield::Write((_, pieces)) => {
-                stream.write_all(&pieces).expect("write");
-                stream.flush().expect("flush");
+    loop {
+        match pump.resume() {
+            PumpState::Yielded {
+                request: ask,
+                mut answer,
+            } => match ask {
+                SmtpYield::Read((handle, _)) => {
+                    let spare = answer.spare(handle).expect("read buffer");
+                    let n = stream.read(spare).expect("read");
+                    answer.filled(handle, n);
+                }
+                SmtpYield::Write((_, pieces)) => {
+                    stream.write_all(&pieces).expect("write");
+                    stream.flush().expect("flush");
 
-                answer.reply(SmtpReply::Write(Ok(())));
-            }
-            _ => panic!("unexpected transport request"),
+                    answer.reply(SmtpOutput::Write(Ok(())));
+                }
+                _ => panic!("unexpected transport request"),
+            },
+            PumpState::Complete(output) => break output,
         }
     }
-
-    pump.output()
 }
 
 fn run(mut stream: impl Read + Write, auth: Auth, email: &str) {

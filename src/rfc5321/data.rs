@@ -11,10 +11,10 @@
 //! };
 //!
 //! use io_smtp::{
-//!     coroutine::{Smtp, SmtpReply, SmtpYield},
+//!     coroutine::{Smtp, SmtpOutput, SmtpYield},
 //!     rfc5321::data::smtp_data,
 //! };
-//! use io_free::{buffer::ReadBuffer, io::Io, net::Handle, pump::Pump};
+//! use io_free::{buffer::ReadBuffer, io::Io, net::Handle, pump::{Pump, PumpState}};
 //!
 //! // Ready stream needed (TCP-connected, TLS-negociated, MAIL/RCPT done)
 //! let mut stream = TcpStream::connect("localhost:25").unwrap();
@@ -24,22 +24,27 @@
 //! let buffer = ReadBuffer::new(4096, 128 * 1024);
 //! let mut pump = Pump::<Smtp, _, _>::new(coroutine, buffer);
 //!
-//! while let Some((ask, mut answer)) = pump.resume() {
-//!     match ask {
-//!         SmtpYield::Write((_, bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!             answer.reply(SmtpReply::Write(Ok(())));
+//! let output = loop {
+//!     match pump.resume() {
+//!         PumpState::Yielded { request: ask, mut answer } => {
+//!             match ask {
+//!                 SmtpYield::Write((_, bytes)) => {
+//!                     stream.write_all(&bytes).unwrap();
+//!                     answer.reply(SmtpOutput::Write(Ok(())));
+//!                 }
+//!                 SmtpYield::Read((handle, _)) => {
+//!                     let spare = answer.spare(handle).unwrap();
+//!                     let n = stream.read(spare).unwrap();
+//!                     answer.filled(handle, n);
+//!                 }
+//!                 _ => unreachable!("DATA only reads and writes"),
+//!             }
 //!         }
-//!         SmtpYield::Read((handle, _)) => {
-//!             let spare = answer.spare(handle).unwrap();
-//!             let n = stream.read(spare).unwrap();
-//!             answer.filled(handle, n);
-//!         }
-//!         _ => unreachable!("DATA only reads and writes"),
+//!         PumpState::Complete(output) => break output,
 //!     }
-//! }
+//! };
 //!
-//! pump.output().unwrap();
+//! output.unwrap();
 //! ```
 
 use alloc::{string::String, vec::Vec};
@@ -314,7 +319,7 @@ mod tests {
 
     use crate::{
         coroutine::{
-            Smtp, SmtpReply, SmtpYield,
+            Smtp, SmtpOutput, SmtpYield,
             script::{HANDLE, Step::*, script},
         },
         rfc5321::data::*,
@@ -324,7 +329,7 @@ mod tests {
         buffer::ReadBuffer,
         io::{Io, WRITE_CHUNK},
         net::{NetError, NetWrite},
-        pump::Pump,
+        pump::{Pump, PumpState},
     };
 
     #[test]
@@ -529,36 +534,42 @@ mod tests {
         let mut writes = 0;
         let mut accepted = false;
 
-        while let Some((ask, mut answer)) = pump.resume() {
-            match ask {
-                SmtpYield::Write((_, bytes)) if !accepted => {
-                    assert_eq!(bytes, b"DATA\r\n");
-                    answer.reply(SmtpReply::Write(Ok(())));
-                }
-                SmtpYield::Write(_) if writes == at => {
-                    writes += 1;
-                    answer.fail::<NetWrite>(NetError::Interrupted);
-                }
-                SmtpYield::Write((_, bytes)) => {
-                    writes += 1;
-                    written.extend_from_slice(&bytes);
-                    answer.reply(SmtpReply::Write(Ok(())));
-                }
-                SmtpYield::Read((handle, _)) if !accepted => {
-                    accepted = true;
-                    let reply = b"354 go\r\n";
-                    answer.spare(handle).unwrap()[..reply.len()].copy_from_slice(reply);
-                    answer.filled(handle, reply.len());
-                }
-                SmtpYield::Read((handle, _)) => {
-                    assert_eq!(written, prepare_body(message));
-                    answer.filled(handle, 0);
-                }
-                _ => panic!("expected a read or a write"),
+        let output = loop {
+            match pump.resume() {
+                PumpState::Yielded {
+                    request: ask,
+                    mut answer,
+                } => match ask {
+                    SmtpYield::Write((_, bytes)) if !accepted => {
+                        assert_eq!(bytes, b"DATA\r\n");
+                        answer.reply(SmtpOutput::Write(Ok(())));
+                    }
+                    SmtpYield::Write(_) if writes == at => {
+                        writes += 1;
+                        answer.fail::<NetWrite>(NetError::Interrupted);
+                    }
+                    SmtpYield::Write((_, bytes)) => {
+                        writes += 1;
+                        written.extend_from_slice(&bytes);
+                        answer.reply(SmtpOutput::Write(Ok(())));
+                    }
+                    SmtpYield::Read((handle, _)) if !accepted => {
+                        accepted = true;
+                        let reply = b"354 go\r\n";
+                        answer.spare(handle).unwrap()[..reply.len()].copy_from_slice(reply);
+                        answer.filled(handle, reply.len());
+                    }
+                    SmtpYield::Read((handle, _)) => {
+                        assert_eq!(written, prepare_body(message));
+                        answer.filled(handle, 0);
+                    }
+                    _ => panic!("expected a read or a write"),
+                },
+                PumpState::Complete(output) => break output,
             }
-        }
+        };
 
-        (writes, pump.output().unwrap_err())
+        (writes, output.unwrap_err())
     }
 
     #[test]
@@ -584,23 +595,29 @@ mod tests {
         let mut reads = [&b"354 send body\r\n"[..], b"250 queued\r\n"].into_iter();
         let mut writes = Vec::new();
 
-        while let Some((ask, mut answer)) = pump.resume() {
-            match ask {
-                SmtpYield::Write((_, bytes)) => {
-                    writes.push(bytes);
-                    answer.reply(SmtpReply::Write(Ok(())));
-                }
-                SmtpYield::Read((handle, _)) => {
-                    let bytes = reads.next().expect("unexpected read");
-                    let spare = answer.spare(handle).expect("read buffer full");
-                    spare[..bytes.len()].copy_from_slice(bytes);
-                    answer.filled(handle, bytes.len());
-                }
-                _ => panic!("DATA only reads and writes"),
+        let output = loop {
+            match pump.resume() {
+                PumpState::Yielded {
+                    request: ask,
+                    mut answer,
+                } => match ask {
+                    SmtpYield::Write((_, bytes)) => {
+                        writes.push(bytes);
+                        answer.reply(SmtpOutput::Write(Ok(())));
+                    }
+                    SmtpYield::Read((handle, _)) => {
+                        let bytes = reads.next().expect("unexpected read");
+                        let spare = answer.spare(handle).expect("read buffer full");
+                        spare[..bytes.len()].copy_from_slice(bytes);
+                        answer.filled(handle, bytes.len());
+                    }
+                    _ => panic!("DATA only reads and writes"),
+                },
+                PumpState::Complete(output) => break output,
             }
-        }
+        };
 
-        pump.output().unwrap();
+        output.unwrap();
         assert!(reads.next().is_none(), "reads never asked");
 
         let lens: Vec<usize> = writes.iter().map(Vec::len).collect();

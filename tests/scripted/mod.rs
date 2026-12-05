@@ -9,11 +9,11 @@ use std::{collections::VecDeque, future::Future, io, pin::pin};
 use io_free::{
     buffer::ReadBuffer,
     net::{NetConnect, NetError, NetRead, NetTlsUpgrade},
-    pump::Pump,
+    pump::{Pump, PumpState},
 };
 use io_smtp::{
     client::{SmtpClient, SmtpClientError},
-    coroutine::{Smtp, SmtpReply, SmtpYield},
+    coroutine::{Smtp, SmtpOutput, SmtpYield},
     send::SMTP_MAX_REPLY_LEN,
 };
 
@@ -43,26 +43,33 @@ impl SmtpClient for Scripted {
         let coroutine = pin!(coroutine);
         let mut pump = Pump::<Smtp, F, _>::new(coroutine, &mut self.buffer);
 
-        while let Some((ask, mut answer)) = pump.resume() {
-            match ask {
-                SmtpYield::Read((handle, _)) => match self.replies.pop_front() {
-                    Some(reply) => {
-                        let spare = answer.spare(handle).unwrap();
-                        spare[..reply.len()].copy_from_slice(&reply);
-                        answer.filled(handle, reply.len());
-                    }
-                    None => {
-                        let reset = io::Error::new(io::ErrorKind::ConnectionReset, "peer reset");
-                        answer.fail::<NetRead>(NetError::failed(reset));
-                    }
+        let output = loop {
+            match pump.resume() {
+                PumpState::Yielded {
+                    request: ask,
+                    mut answer,
+                } => match ask {
+                    SmtpYield::Read((handle, _)) => match self.replies.pop_front() {
+                        Some(reply) => {
+                            let spare = answer.spare(handle).unwrap();
+                            spare[..reply.len()].copy_from_slice(&reply);
+                            answer.filled(handle, reply.len());
+                        }
+                        None => {
+                            let reset =
+                                io::Error::new(io::ErrorKind::ConnectionReset, "peer reset");
+                            answer.fail::<NetRead>(NetError::failed(reset));
+                        }
+                    },
+                    SmtpYield::Write(_) => answer.reply(SmtpOutput::Write(Ok(()))),
+                    SmtpYield::Connect(_) => answer.fail::<NetConnect>(no_transport()),
+                    SmtpYield::TlsUpgrade(_) => answer.fail::<NetTlsUpgrade>(no_transport()),
                 },
-                SmtpYield::Write(_) => answer.reply(SmtpReply::Write(Ok(()))),
-                SmtpYield::Connect(_) => answer.fail::<NetConnect>(no_transport()),
-                SmtpYield::TlsUpgrade(_) => answer.fail::<NetTlsUpgrade>(no_transport()),
+                PumpState::Complete(output) => break output,
             }
-        }
+        };
 
-        Ok(pump.output()?)
+        Ok(output?)
     }
 }
 

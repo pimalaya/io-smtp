@@ -772,29 +772,33 @@ mod client {
             let coroutine = pin!(coroutine);
             let mut pump = Pump::<Smtp, _, _>::new(coroutine, &mut self.buffer);
 
-            while let Some((ask, mut answer)) = pump.resume() {
-                match ask {
-                    SmtpYield::Connect(_) => answer.reply(SmtpReply::Connect(Ok(Handle(0)))),
-                    SmtpYield::Write((_, pieces)) => {
-                        to_server(server, &pieces);
-                        answer.reply(SmtpReply::Write(Ok(())));
-                    }
-                    SmtpYield::Read((handle, _)) => {
-                        if self.pending.is_empty() {
-                            self.pending = to_client(server);
+            loop {
+                match pump.resume() {
+                    PumpState::Yielded {
+                        request: ask,
+                        mut answer,
+                    } => match ask {
+                        SmtpYield::Connect(_) => answer.reply(SmtpOutput::Connect(Ok(Handle(0)))),
+                        SmtpYield::Write((_, pieces)) => {
+                            to_server(server, &pieces);
+                            answer.reply(SmtpOutput::Write(Ok(())));
                         }
+                        SmtpYield::Read((handle, _)) => {
+                            if self.pending.is_empty() {
+                                self.pending = to_client(server);
+                            }
 
-                        let spare = answer.spare(handle).unwrap();
-                        let n = spare.len().min(self.pending.len());
-                        spare[..n].copy_from_slice(&self.pending[..n]);
-                        self.pending.drain(..n);
-                        answer.filled(handle, n);
-                    }
-                    SmtpYield::TlsUpgrade(_) => panic!("unexpected TLS upgrade"),
+                            let spare = answer.spare(handle).unwrap();
+                            let n = spare.len().min(self.pending.len());
+                            spare[..n].copy_from_slice(&self.pending[..n]);
+                            self.pending.drain(..n);
+                            answer.filled(handle, n);
+                        }
+                        SmtpYield::TlsUpgrade(_) => panic!("unexpected TLS upgrade"),
+                    },
+                    PumpState::Complete(output) => break output,
                 }
             }
-
-            pump.output()
         }
     }
 

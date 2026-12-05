@@ -11,16 +11,29 @@
 use std::{future::Future, pin::pin};
 
 use arbitrary::Arbitrary;
+use io_free::{
+    buffer::ReadBuffer,
+    io::Io,
+    net::Handle,
+    pump::{Pump, PumpState},
+};
 use io_sasl::{
     rfc5801::SaslGs2ChannelBinding,
     rfc5802::{SaslScramCreds, SaslScramOptions},
 };
-use io_free::{buffer::ReadBuffer, io::Io, net::Handle, pump::Pump};
-use io_smtp::{coroutine::{Smtp, SmtpReply, SmtpYield}, rfc3207::starttls::smtp_start_tls, rfc4954::auth_data::{SmtpAuthData, parse_challenge}, rfc5321::{
+use io_smtp::{
+    coroutine::{Smtp, SmtpOutput, SmtpYield},
+    rfc3207::starttls::smtp_start_tls,
+    rfc4954::auth_data::{SmtpAuthData, parse_challenge},
+    rfc5321::{
         SmtpEhloDomain, SmtpEhloResponse, SmtpGreeting, SmtpResponse,
         ehlo::{SmtpEhloError, smtp_ehlo},
         greeting::{SmtpGreetingGetError, smtp_greeting_get},
-    }, rfc7677::auth_scram_sha_256::{SmtpAuthScramSha256Options, smtp_auth_scram_sha256}, sasl::auth_login::{SmtpAuthLoginOptions, smtp_auth_login}, send::{SMTP_MAX_REPLY_LEN, SmtpCommandSendError, smtp_command_send}};
+    },
+    rfc7677::auth_scram_sha_256::{SmtpAuthScramSha256Options, smtp_auth_scram_sha256},
+    sasl::auth_login::{SmtpAuthLoginOptions, smtp_auth_login},
+    send::{SMTP_MAX_REPLY_LEN, SmtpCommandSendError, smtp_command_send},
+};
 use libfuzzer_sys::fuzz_target;
 use secrecy::SecretString;
 
@@ -112,34 +125,40 @@ fn check<F: Future>(coroutine: F, reads: &[Vec<u8>]) -> (usize, F::Output) {
     let mut reads_after_eof = 0;
     let mut fed = 0;
 
-    while let Some((ask, answer)) = pump.resume() {
-        match ask {
-            SmtpYield::Write(_) => answer.reply(SmtpReply::Write(Ok(()))),
-            SmtpYield::Connect(_) => answer.reply(SmtpReply::Connect(Ok(HANDLE))),
-            SmtpYield::TlsUpgrade(_) => answer.reply(SmtpReply::TlsUpgrade(Ok(()))),
-            SmtpYield::Read((handle, _)) => {
-                if pending.is_empty() {
-                    pending = reads.next().map(Vec::as_slice).unwrap_or_default();
+    let output = loop {
+        match pump.resume() {
+            PumpState::Yielded {
+                request: ask,
+                answer,
+            } => match ask {
+                SmtpYield::Write(_) => answer.reply(SmtpOutput::Write(Ok(()))),
+                SmtpYield::Connect(_) => answer.reply(SmtpOutput::Connect(Ok(HANDLE))),
+                SmtpYield::TlsUpgrade(_) => answer.reply(SmtpOutput::TlsUpgrade(Ok(()))),
+                SmtpYield::Read((handle, _)) => {
+                    if pending.is_empty() {
+                        pending = reads.next().map(Vec::as_slice).unwrap_or_default();
+                    }
+
+                    let mut answer = answer;
+                    let spare = answer
+                        .spare(handle)
+                        .expect("read buffer full before the reply limit");
+                    let n = pending.len().min(spare.len());
+
+                    if n == 0 {
+                        reads_after_eof += 1;
+                        assert!(reads_after_eof <= MAX_READS_AFTER_EOF, "spins on EOF");
+                    }
+
+                    spare[..n].copy_from_slice(&pending[..n]);
+                    pending = &pending[n..];
+                    fed += n;
+                    answer.filled(handle, n);
                 }
-
-                let mut answer = answer;
-                let spare = answer
-                    .spare(handle)
-                    .expect("read buffer full before the reply limit");
-                let n = pending.len().min(spare.len());
-
-                if n == 0 {
-                    reads_after_eof += 1;
-                    assert!(reads_after_eof <= MAX_READS_AFTER_EOF, "spins on EOF");
-                }
-
-                spare[..n].copy_from_slice(&pending[..n]);
-                pending = &pending[n..];
-                fed += n;
-                answer.filled(handle, n);
-            }
+            },
+            PumpState::Complete(output) => break output,
         }
-    }
+    };
 
-    (fed, pump.output())
+    (fed, output)
 }

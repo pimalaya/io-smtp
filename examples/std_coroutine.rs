@@ -41,23 +41,29 @@ fn main() -> Result<(), Box<dyn Error>> {
     let coroutine = pin!(smtp_greeting_get(Io::<Smtp>::new(), Handle(0)));
     let mut pump = Pump::<Smtp, _, _>::new(coroutine, ReadBuffer::new(4096, 128 * 1024));
 
-    while let Some((ask, mut answer)) = pump.resume() {
-        match ask {
-            SmtpYield::Read((handle, _)) => {
-                let n = stream.read(answer.spare(handle)?)?;
-                answer.filled(handle, n);
-            }
-            SmtpYield::Write((_, pieces)) => {
-                stream.write_all(&pieces)?;
-                stream.flush()?;
+    let output = loop {
+        match pump.resume() {
+            PumpState::Yielded {
+                request: ask,
+                mut answer,
+            } => match ask {
+                SmtpYield::Read((handle, _)) => {
+                    let n = stream.read(answer.spare(handle)?)?;
+                    answer.filled(handle, n);
+                }
+                SmtpYield::Write((_, pieces)) => {
+                    stream.write_all(&pieces)?;
+                    stream.flush()?;
 
-                answer.reply(SmtpReply::Write(Ok(())));
-            }
-            _ => return Err("unexpected transport request".into()),
+                    answer.reply(SmtpOutput::Write(Ok(())));
+                }
+                _ => return Err("unexpected transport request".into()),
+            },
+            PumpState::Complete(output) => break output,
         }
-    }
+    };
 
-    println!("{:?}", pump.output()?);
+    println!("{:?}", output?);
 
     Ok(())
 }
