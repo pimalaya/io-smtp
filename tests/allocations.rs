@@ -14,7 +14,7 @@ use std::{
 use io_free::{
     buffer::{HostBuffers, ReadBuffer},
     io::{Io, WRITE_CHUNK},
-    net::Handle,
+    net::{Handle, NetOutput, NetYield},
     pump::{Pump, PumpState},
 };
 use io_smtp::{
@@ -133,7 +133,7 @@ fn host<F: Future>(coroutine: F, replies: &[&[u8]]) -> (F::Output, usize) {
                 request: ask,
                 mut answer,
             } => match ask {
-                SmtpYield::Write((_, bytes)) => {
+                SmtpYield::Net(NetYield::Write((_, bytes))) => {
                     written += bytes.len();
                     drop(bytes);
 
@@ -141,9 +141,9 @@ fn host<F: Future>(coroutine: F, replies: &[&[u8]]) -> (F::Output, usize) {
                         reply = replies.next().expect("a reply per command");
                     }
 
-                    answer.reply(SmtpOutput::Write(Ok(())));
+                    answer.reply(SmtpOutput::Net(NetOutput::Write(Ok(()))));
                 }
-                SmtpYield::Read((handle, _)) => {
+                SmtpYield::Net(NetYield::Read((handle, _))) => {
                     let n = reply.len();
                     answer.spare(handle).unwrap()[..n].copy_from_slice(reply);
                     reply = b"";

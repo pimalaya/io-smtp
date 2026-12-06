@@ -1,11 +1,12 @@
 //! # SMTP client surfaces
 //!
 //! Two traits and one implementation of them. [`SmtpClient`] and
-//! [`SmtpClientAsync`] carry the command surface: implement one `run`
-//! method that pumps a coroutine against your transport, and inherit
-//! every command. [`SmtpClientStd`] is the opinionated blocking
-//! implementation, answering every request with pimalaya-stream's
-//! [`NetHost`] on the stream its session opened.
+//! [`SmtpClientAsync`] carry the command surface (`client` feature):
+//! implement one `run` method that pumps a coroutine against your
+//! transport, and inherit every command. [`SmtpClientStd`] (`std`
+//! feature) is the opinionated blocking implementation, answering every
+//! request with pimalaya-stream's [`NetHost`] on the stream its session
+//! opened.
 //!
 //! SMTP has no long-lived session context like IMAP: capabilities are
 //! returned by [`greeting`] / [`ehlo`] and consumed by the caller, and
@@ -28,27 +29,42 @@
 //! [`greeting`]: SmtpClient::greeting
 //! [`ehlo`]: SmtpClient::ehlo
 
+#[cfg(feature = "std")]
+mod connect;
+
+use core::{error::Error, future::Future};
+#[cfg(feature = "std")]
 use core::{
-    error::Error,
     fmt,
-    future::Future,
     pin::{Pin, pin},
     time::Duration,
 };
 
 use alloc::{borrow::Cow, boxed::Box, string::String, vec::Vec};
 
-#[cfg(feature = "scram")]
-use io_sasl::rfc5802::{SaslScramCreds, SaslScramOptions};
+#[cfg(feature = "std")]
+use io_free::{
+    buffer::ReadBuffer,
+    pump::{Pump, PumpState},
+};
+use io_free::{
+    io::Io,
+    net::{Handle, NetProfile},
+};
+use io_sasl::mechanism::Sasl;
+#[cfg(feature = "std")]
 use pimalaya_stream::net::NetHost;
-use secrecy::SecretString;
+use thiserror::Error;
 
 #[cfg(feature = "scram")]
 use crate::rfc7677::auth_scram_sha_256::*;
+#[cfg(feature = "std")]
+use crate::send::SMTP_MAX_REPLY_LEN;
 use crate::{
     coroutine::*,
     message::*,
     rfc3207::starttls::*,
+    rfc4954::authenticate::*,
     rfc5321::{
         SmtpDomain, SmtpEhloDomain, SmtpForwardPath, SmtpGreeting, SmtpParameter, SmtpReversePath,
         data::*, ehlo::*, greeting::*, helo::*, mail::*, noop::*, quit::*, raw::*, rcpt::*,
@@ -56,144 +72,88 @@ use crate::{
     },
     rfc7628::auth_oauthbearer::*,
     sasl::{auth_anonymous::*, auth_login::*, auth_plain::*, auth_xoauth2::*},
-    send::SMTP_MAX_REPLY_LEN,
     session::*,
 };
-use io_free::{buffer::*, io::*, net::*, pump::*};
 
-mod connect;
-
+#[cfg(feature = "std")]
 #[doc(inline)]
 pub use connect::SmtpClientStdConnectOptions;
 
 /// Errors returned by the client surfaces.
-#[derive(Debug)]
+#[derive(Debug, Error)]
 pub enum SmtpClientError {
     /// The greeting coroutine failed.
-    SmtpGreeting(SmtpGreetingGetError),
+    #[error(transparent)]
+    Greeting(#[from] SmtpGreetingGetError),
     /// The EHLO coroutine failed.
-    Ehlo(SmtpEhloError),
+    #[error(transparent)]
+    Ehlo(#[from] SmtpEhloError),
     /// The HELO coroutine failed.
-    Helo(SmtpHeloError),
+    #[error(transparent)]
+    Helo(#[from] SmtpHeloError),
     /// The STARTTLS coroutine failed.
-    StartTls(SmtpStartTlsError),
-    /// The AUTH ANONYMOUS coroutine failed.
-    AuthAnonymous(SmtpAuthAnonymousError),
-    /// The AUTH LOGIN coroutine failed.
-    AuthLogin(SmtpAuthLoginError),
-    /// The AUTH PLAIN coroutine failed.
-    AuthPlain(SmtpAuthPlainError),
-    /// The AUTH OAUTHBEARER coroutine failed.
-    AuthOAuthBearer(SmtpAuthOauthbearerError),
-    /// The AUTH XOAUTH2 coroutine failed.
-    AuthXOAuth2(SmtpAuthXoauth2Error),
-    /// The AUTH SCRAM-SHA-256 coroutine failed.
-    #[cfg(feature = "scram")]
-    AuthScramSha256(SmtpAuthScramSha256Error),
+    #[error(transparent)]
+    StartTls(#[from] SmtpStartTlsError),
+    /// The AUTH coroutine failed.
+    #[error(transparent)]
+    Authenticate(#[from] SmtpAuthenticateError),
     /// The session-opening coroutine failed.
-    SessionOpen(SmtpSessionOpenError),
+    #[error(transparent)]
+    SessionOpen(#[from] SmtpSessionOpenError),
     /// The MAIL FROM coroutine failed.
-    Mail(SmtpMailError),
+    #[error(transparent)]
+    Mail(#[from] SmtpMailError),
     /// The RCPT TO coroutine failed.
-    Rcpt(SmtpRcptError),
+    #[error(transparent)]
+    Rcpt(#[from] SmtpRcptError),
     /// The DATA coroutine failed.
-    Data(SmtpDataError),
+    #[error(transparent)]
+    Data(#[from] SmtpDataError),
     /// The NOOP coroutine failed.
-    Noop(SmtpNoopError),
+    #[error(transparent)]
+    Noop(#[from] SmtpNoopError),
     /// The raw passthrough coroutine failed.
-    Raw(SmtpRawError),
+    #[error(transparent)]
+    Raw(#[from] SmtpRawError),
     /// The RSET coroutine failed.
-    Rset(SmtpRsetError),
+    #[error(transparent)]
+    Rset(#[from] SmtpRsetError),
     /// The QUIT coroutine failed.
-    Quit(SmtpQuitError),
+    #[error(transparent)]
+    Quit(#[from] SmtpQuitError),
     /// The composite message send coroutine failed.
-    MessageSend(SmtpMessageSendError),
+    #[error(transparent)]
+    MessageSend(#[from] SmtpMessageSendError),
     /// The ALPN protocols were set both in the TLS options and in the
     /// session options of `SmtpClientStd::connect`, and differ: which
     /// to offer is ambiguous, so the connect fails before opening a
     /// socket.
+    #[error("ALPN set in the TLS options as {tls:?} and in the session options as {session:?}")]
     AlpnConflict {
         /// The protocols of `tls.rustls.alpn`.
         tls: Vec<String>,
         /// The protocols of `session.alpn`.
         session: Vec<String>,
     },
+    /// The session options name a network profile other than the
+    /// default, while [`SmtpClientStd`] holds the settings of profile 0
+    /// only: [`SmtpClientStd::connect`] fails with it before opening a
+    /// socket.
+    #[error("SMTP network profile {} unsupported: the std client connects with profile 0 only", .0.0)]
+    ProfileUnsupported(NetProfile),
     /// The implementor's own transport failed.
     ///
     /// [`SmtpClientStd`] answers its I/O failures to the coroutine, so they
     /// come back in its error; this variant is for failures outside any
     /// coroutine, such as a JNI upcall or a runtime-specific socket error.
+    #[error(transparent)]
     Transport(Box<dyn Error + Send + Sync>),
     /// An earlier command lost the connection (see
     /// [`is_connection_lost`](Self::is_connection_lost)), so this one was
     /// refused unwritten: what is left of a reply on the stream would
     /// answer it.
+    #[error("SMTP connection lost: reconnect before sending a command")]
     ConnectionLost,
-}
-
-impl fmt::Display for SmtpClientError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::SmtpGreeting(err) => fmt::Display::fmt(err, f),
-            Self::Ehlo(err) => fmt::Display::fmt(err, f),
-            Self::Helo(err) => fmt::Display::fmt(err, f),
-            Self::StartTls(err) => fmt::Display::fmt(err, f),
-            Self::AuthAnonymous(err) => fmt::Display::fmt(err, f),
-            Self::AuthLogin(err) => fmt::Display::fmt(err, f),
-            Self::AuthPlain(err) => fmt::Display::fmt(err, f),
-            Self::AuthOAuthBearer(err) => fmt::Display::fmt(err, f),
-            Self::AuthXOAuth2(err) => fmt::Display::fmt(err, f),
-            #[cfg(feature = "scram")]
-            Self::AuthScramSha256(err) => fmt::Display::fmt(err, f),
-            Self::SessionOpen(err) => fmt::Display::fmt(err, f),
-            Self::Mail(err) => fmt::Display::fmt(err, f),
-            Self::Rcpt(err) => fmt::Display::fmt(err, f),
-            Self::Data(err) => fmt::Display::fmt(err, f),
-            Self::Noop(err) => fmt::Display::fmt(err, f),
-            Self::Raw(err) => fmt::Display::fmt(err, f),
-            Self::Rset(err) => fmt::Display::fmt(err, f),
-            Self::Quit(err) => fmt::Display::fmt(err, f),
-            Self::MessageSend(err) => fmt::Display::fmt(err, f),
-            Self::AlpnConflict { tls, session } => write!(
-                f,
-                "ALPN set in the TLS options as {tls:?} and in the session options as {session:?}"
-            ),
-            Self::Transport(err) => fmt::Display::fmt(err, f),
-            Self::ConnectionLost => {
-                f.write_str("SMTP connection lost: reconnect before sending a command")
-            }
-        }
-    }
-}
-
-impl Error for SmtpClientError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::SmtpGreeting(err) => err.source(),
-            Self::Ehlo(err) => err.source(),
-            Self::Helo(err) => err.source(),
-            Self::StartTls(err) => err.source(),
-            Self::AuthAnonymous(err) => err.source(),
-            Self::AuthLogin(err) => err.source(),
-            Self::AuthPlain(err) => err.source(),
-            Self::AuthOAuthBearer(err) => err.source(),
-            Self::AuthXOAuth2(err) => err.source(),
-            #[cfg(feature = "scram")]
-            Self::AuthScramSha256(err) => err.source(),
-            Self::SessionOpen(err) => err.source(),
-            Self::Mail(err) => err.source(),
-            Self::Rcpt(err) => err.source(),
-            Self::Data(err) => err.source(),
-            Self::Noop(err) => err.source(),
-            Self::Raw(err) => err.source(),
-            Self::Rset(err) => err.source(),
-            Self::Quit(err) => err.source(),
-            Self::MessageSend(err) => err.source(),
-            Self::AlpnConflict { .. } => None,
-            Self::Transport(err) => err.source(),
-            Self::ConnectionLost => None,
-        }
-    }
 }
 
 impl SmtpClientError {
@@ -217,19 +177,15 @@ impl SmtpClientError {
     /// sends itself (the `*` cancelling an AUTH LOGIN prompt, the RSET of
     /// a message send) comes back as is even when that recovery failed,
     /// so it is not seen here.
+    ///
+    /// [`SMTP_MAX_REPLY_LEN`]: crate::send::SMTP_MAX_REPLY_LEN
     pub fn is_connection_lost(&self) -> bool {
         match self {
-            Self::SmtpGreeting(err) => !matches!(err, SmtpGreetingGetError::Rejected { .. }),
+            Self::Greeting(err) => !matches!(err, SmtpGreetingGetError::Rejected { .. }),
             Self::Ehlo(err) => ehlo_lost(err),
             Self::Helo(err) => matches!(err, SmtpHeloError::Send(_)),
             Self::StartTls(err) => start_tls_lost(err),
-            Self::AuthAnonymous(err) => err.lost(),
-            Self::AuthLogin(err) => err.lost(),
-            Self::AuthPlain(err) => err.lost(),
-            Self::AuthOAuthBearer(err) => err.lost(),
-            Self::AuthXOAuth2(err) => err.lost(),
-            #[cfg(feature = "scram")]
-            Self::AuthScramSha256(err) => err.lost(),
+            Self::Authenticate(err) => authenticate_lost(err),
             Self::SessionOpen(err) => session_open_lost(err),
             Self::Mail(err) => matches!(err, SmtpMailError::Send(_)),
             Self::Rcpt(err) => matches!(err, SmtpRcptError::Send(_)),
@@ -239,7 +195,7 @@ impl SmtpClientError {
             Self::Rset(err) => matches!(err, SmtpRsetError::Send(_)),
             Self::Quit(err) => matches!(err, SmtpQuitError::Send(_)),
             Self::MessageSend(err) => message_send_lost(err),
-            Self::AlpnConflict { .. } => false,
+            Self::AlpnConflict { .. } | Self::ProfileUnsupported(_) => false,
             Self::Transport(_) | Self::ConnectionLost => true,
         }
     }
@@ -270,6 +226,21 @@ fn message_send_lost(err: &SmtpMessageSendError) -> bool {
         SmtpMessageSendError::RcptTo { error, .. } => matches!(error, SmtpRcptError::Send(_)),
         SmtpMessageSendError::NoRecipient(_) => false,
         SmtpMessageSendError::Data(err) => data_lost(err),
+    }
+}
+
+/// Whether an AUTH exchange lost the connection, by the rule of its
+/// mechanism; a mechanism refused before any write loses nothing.
+fn authenticate_lost(err: &SmtpAuthenticateError) -> bool {
+    match err {
+        SmtpAuthenticateError::UnsupportedMechanism(_) => false,
+        SmtpAuthenticateError::Anonymous(err) => err.lost(),
+        SmtpAuthenticateError::Login(err) => err.lost(),
+        SmtpAuthenticateError::Plain(err) => err.lost(),
+        SmtpAuthenticateError::Oauthbearer(err) => err.lost(),
+        SmtpAuthenticateError::Xoauth2(err) => err.lost(),
+        #[cfg(feature = "scram")]
+        SmtpAuthenticateError::ScramSha256(err) => err.lost(),
     }
 }
 
@@ -337,121 +308,6 @@ smtp_auth_lost! {
     SmtpAuthScramSha256Error => Rejected;
 }
 
-impl From<SmtpGreetingGetError> for SmtpClientError {
-    fn from(err: SmtpGreetingGetError) -> Self {
-        Self::SmtpGreeting(err)
-    }
-}
-
-impl From<SmtpEhloError> for SmtpClientError {
-    fn from(err: SmtpEhloError) -> Self {
-        Self::Ehlo(err)
-    }
-}
-
-impl From<SmtpHeloError> for SmtpClientError {
-    fn from(err: SmtpHeloError) -> Self {
-        Self::Helo(err)
-    }
-}
-
-impl From<SmtpStartTlsError> for SmtpClientError {
-    fn from(err: SmtpStartTlsError) -> Self {
-        Self::StartTls(err)
-    }
-}
-
-impl From<SmtpAuthAnonymousError> for SmtpClientError {
-    fn from(err: SmtpAuthAnonymousError) -> Self {
-        Self::AuthAnonymous(err)
-    }
-}
-
-impl From<SmtpAuthLoginError> for SmtpClientError {
-    fn from(err: SmtpAuthLoginError) -> Self {
-        Self::AuthLogin(err)
-    }
-}
-
-impl From<SmtpAuthPlainError> for SmtpClientError {
-    fn from(err: SmtpAuthPlainError) -> Self {
-        Self::AuthPlain(err)
-    }
-}
-
-impl From<SmtpAuthOauthbearerError> for SmtpClientError {
-    fn from(err: SmtpAuthOauthbearerError) -> Self {
-        Self::AuthOAuthBearer(err)
-    }
-}
-
-impl From<SmtpAuthXoauth2Error> for SmtpClientError {
-    fn from(err: SmtpAuthXoauth2Error) -> Self {
-        Self::AuthXOAuth2(err)
-    }
-}
-
-#[cfg(feature = "scram")]
-impl From<SmtpAuthScramSha256Error> for SmtpClientError {
-    fn from(err: SmtpAuthScramSha256Error) -> Self {
-        Self::AuthScramSha256(err)
-    }
-}
-
-impl From<SmtpSessionOpenError> for SmtpClientError {
-    fn from(err: SmtpSessionOpenError) -> Self {
-        Self::SessionOpen(err)
-    }
-}
-
-impl From<SmtpMailError> for SmtpClientError {
-    fn from(err: SmtpMailError) -> Self {
-        Self::Mail(err)
-    }
-}
-
-impl From<SmtpRcptError> for SmtpClientError {
-    fn from(err: SmtpRcptError) -> Self {
-        Self::Rcpt(err)
-    }
-}
-
-impl From<SmtpDataError> for SmtpClientError {
-    fn from(err: SmtpDataError) -> Self {
-        Self::Data(err)
-    }
-}
-
-impl From<SmtpNoopError> for SmtpClientError {
-    fn from(err: SmtpNoopError) -> Self {
-        Self::Noop(err)
-    }
-}
-
-impl From<SmtpRawError> for SmtpClientError {
-    fn from(err: SmtpRawError) -> Self {
-        Self::Raw(err)
-    }
-}
-
-impl From<SmtpRsetError> for SmtpClientError {
-    fn from(err: SmtpRsetError) -> Self {
-        Self::Rset(err)
-    }
-}
-
-impl From<SmtpQuitError> for SmtpClientError {
-    fn from(err: SmtpQuitError) -> Self {
-        Self::Quit(err)
-    }
-}
-
-impl From<SmtpMessageSendError> for SmtpClientError {
-    fn from(err: SmtpMessageSendError) -> Self {
-        Self::MessageSend(err)
-    }
-}
-
 /// Emits the [`SmtpClient`] and [`SmtpClientAsync`] command surfaces
 /// from a single list of delegations.
 ///
@@ -477,15 +333,18 @@ macro_rules! smtp_client_commands {
         /// Blocking SMTP command surface: implement [`run`] and inherit
         /// every command.
         ///
-        /// [`SmtpClientStd`] implements it over pimalaya-stream's
-        /// `NetHost`; a caller whose transport is its own (a JNI upcall
-        /// bridge, a pre-authenticated proxy socket, an in-memory test
-        /// double) implements the same one method and gets the rest.
+        /// [`SmtpClientStd`] implements it over pimalaya-stream's `NetHost`
+        /// (`std` feature); a caller whose transport is its own (a JNI
+        /// upcall bridge, a pre-authenticated proxy socket, an in-memory
+        /// test double) implements the same one method and gets the rest.
         ///
         /// The commands are coroutines over the [`Smtp`] vocabulary on
-        /// the stream [`handle`] names, [`HANDLE`] by default. They read
-        /// with no timeout, leaving the deadline to the implementation,
-        /// as [`SmtpClientStd`] does with its read timeout.
+        /// the stream [`handle`] names, [`HANDLE`] by default.
+        ///
+        /// [`run`] takes any future, as io-free pumps them: a coroutine of
+        /// another vocabulary, or a future that is no coroutine at all,
+        /// compiles and panics at its first resume. The commands below run
+        /// over [`Smtp`] only.
         ///
         /// SMTP has no tags, so a command failing after its write can
         /// leave the rest of its reply on the stream, where it would
@@ -495,12 +354,19 @@ macro_rules! smtp_client_commands {
         /// refuse every command on that stream, with
         /// [`SmtpClientError::ConnectionLost`], until it is reconnected.
         ///
+        /// The trait is not dyn-compatible, because [`run`] is generic.
+        ///
         /// [`run`]: Self::run
         /// [`handle`]: Self::handle
         /// [`is_connection_lost`]: SmtpClientError::is_connection_lost
         pub trait SmtpClient {
             /// Runs a coroutine to completion, answering its reads and
             /// writes against the transport.
+            ///
+            /// The coroutines read with no deadline of their own: a host
+            /// sets its own, as [`SmtpClientStd`] does with the read timeout
+            /// of its `NetHost`, or a silent server holds a command for
+            /// ever.
             fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, SmtpClientError>
             where
                 F: Future<Output = Result<T, E>>,
@@ -526,16 +392,26 @@ macro_rules! smtp_client_commands {
         ///
         /// The coroutines know nothing of the runtime: [`run`] answers
         /// their requests with the transport's own futures between two
-        /// resumes. The `Send` bounds keep every command spawnable.
+        /// resumes. The `Send` bounds keep every command spawnable: a plain
+        /// `async fn` in a trait cannot promise that the future it returns
+        /// is `Send`, so the return types are spelled out as
+        /// `impl Future<..> + Send`, with `Send` as a supertrait so
+        /// `&mut Self` carries through. [`SmtpClient`] carries no such
+        /// bound: a blocking call returns a value, and requiring `Send`
+        /// there would exclude a client built on a thread-affine handle.
         ///
-        /// An implementation of [`run`] bounds the reads asking no
-        /// timeout and refuses every command once one lost the
-        /// connection, as [`SmtpClient`] says.
+        /// An implementation of [`run`] refuses every command once one
+        /// lost the connection, as [`SmtpClient`] says.
         ///
         /// [`run`]: Self::run
         pub trait SmtpClientAsync: Send {
             /// Runs a coroutine to completion, answering its reads and
             /// writes against the transport.
+            ///
+            /// The coroutines read with no deadline of their own: a host
+            /// sets its own, as [`SmtpClientStd`] does with the read timeout
+            /// of its `NetHost`, or a silent server holds a command for
+            /// ever.
             fn run<F, T, E>(
                 &mut self,
                 coroutine: F,
@@ -614,105 +490,21 @@ smtp_client_commands! {
         smtp_quit(IO, handle)
     }
 
-    /// SASL `AUTH ANONYMOUS` (RFC 4505).
+    /// SASL `AUTH` (RFC 4954) with the mechanism the credentials name:
+    /// ANONYMOUS, LOGIN, PLAIN, OAUTHBEARER, XOAUTH2 or SCRAM-SHA-256.
     ///
-    /// The optional trace token is sent in cleartext for server-side
-    /// logging; do not put credentials in it.
-    fn auth_anonymous(trace: Option<&str>, domain: SmtpEhloDomain<'_>) -> () {
-        smtp_auth_anonymous(IO, handle, trace, &domain, &SmtpAuthAnonymousOptions::default())
-    }
-
-    /// SASL `AUTH LOGIN` (legacy mechanism).
-    ///
-    /// Prefer [`auth_plain`](Self::auth_plain) or
-    /// [`auth_scram_sha256`](Self::auth_scram_sha256) when the server
-    /// supports them.
-    fn auth_login(
-        login: &str,
-        password: &SecretString,
+    /// `domain` is the one an EHLO refreshing the capabilities sends, when
+    /// `opts.ensure_capabilities` asks for it. SCRAM credentials carry the
+    /// client nonce, which RFC 5802 wants drawn from at least 18 bytes of
+    /// cryptographic randomness. A mechanism this crate does not frame
+    /// fails with [`SmtpAuthenticateError::UnsupportedMechanism`] before
+    /// anything is written.
+    fn authenticate(
+        sasl: Sasl,
         domain: SmtpEhloDomain<'_>,
+        opts: SmtpAuthenticateOptions,
     ) -> () {
-        smtp_auth_login(IO, handle, login, password, &domain, &SmtpAuthLoginOptions::default())
-    }
-
-    /// SASL `AUTH PLAIN` (RFC 4616).
-    fn auth_plain(
-        authzid: Option<&str>,
-        authcid: &str,
-        password: &SecretString,
-        domain: SmtpEhloDomain<'_>,
-    ) -> () {
-        smtp_auth_plain(
-            IO,
-            handle,
-            authzid,
-            authcid,
-            password,
-            &domain,
-            &SmtpAuthPlainOptions::default(),
-        )
-    }
-
-    /// SASL `AUTH OAUTHBEARER` (RFC 7628). Channel must be
-    /// TLS-protected.
-    ///
-    /// `host` and `port` travel verbatim in the GS2 header and should
-    /// match the server the stream is connected to.
-    fn auth_oauthbearer(
-        username: &str,
-        host: &str,
-        port: u16,
-        token: &SecretString,
-        domain: SmtpEhloDomain<'_>,
-    ) -> () {
-        smtp_auth_oauthbearer(
-            IO,
-            handle,
-            username,
-            host,
-            port,
-            token,
-            &domain,
-            &SmtpAuthOauthbearerOptions::default(),
-        )
-    }
-
-    /// SASL `AUTH XOAUTH2` (Google's pre-standard OAuth 2.0 mechanism).
-    /// Channel must be TLS-protected.
-    ///
-    /// Prefer [`auth_oauthbearer`](Self::auth_oauthbearer) on servers
-    /// supporting both.
-    fn auth_xoauth2(
-        username: &str,
-        token: &SecretString,
-        domain: SmtpEhloDomain<'_>,
-    ) -> () {
-        smtp_auth_xoauth2(IO, handle, username, token, &domain, &SmtpAuthXoauth2Options::default())
-    }
-
-    /// SASL `AUTH SCRAM-SHA-256` (RFC 7677).
-    ///
-    /// The credentials carry the client nonce, which RFC 5802 wants
-    /// drawn from at least 18 bytes of cryptographic randomness, and the
-    /// channel binding deciding whether the exchange announces
-    /// `SCRAM-SHA-256` or `SCRAM-SHA-256-PLUS`. The options bound the
-    /// iteration count the server may announce.
-    #[cfg(feature = "scram")]
-    fn auth_scram_sha256(
-        creds: SaslScramCreds,
-        domain: SmtpEhloDomain<'_>,
-        opts: SaslScramOptions,
-    ) -> () {
-        smtp_auth_scram_sha256(
-            IO,
-            handle,
-            creds,
-            &domain,
-            &SmtpAuthScramSha256Options {
-                scram: opts,
-                ..Default::default()
-            },
-        )
+        smtp_authenticate(IO, handle, sasl, &domain, &opts)
     }
 
     /// `MAIL FROM:<reverse-path>` (RFC 5321 §4.1.1.2).
@@ -787,14 +579,17 @@ smtp_client_commands! {
 /// 60 s, what the streams of pimalaya-stream waited before.
 ///
 /// It bounds the connect, the TLS handshake of a connect or an upgrade,
-/// and each write to a server not reading as well, as the connect and
-/// write timeouts of pimalaya-stream's [`NetHost`].
+/// and each write to a server not reading as well, as the read, connect
+/// and write timeouts of pimalaya-stream's [`NetHost`].
+#[cfg(feature = "std")]
 pub const SMTP_READ_TIMEOUT: Duration = Duration::from_secs(60);
 
+#[cfg(feature = "std")]
 const READ_BUFFER_SIZE: usize = 16 * 1024;
 
 /// Twice the longest reply, so that a reply too long fails in its
 /// coroutine, past [`SMTP_MAX_REPLY_LEN`], before the buffer is full.
+#[cfg(feature = "std")]
 const READ_BUFFER_LIMIT: usize = 2 * SMTP_MAX_REPLY_LEN;
 
 // NOTE: both are protocol constants rather than client state, so they
@@ -818,6 +613,7 @@ pub use crate::session::{default_alpn, default_port};
 /// [`SmtpClientError::ConnectionLost`]: what is left of a reply on the
 /// stream would answer it. A new client from
 /// [`connect`](Self::connect) reconnects.
+#[cfg(feature = "std")]
 pub struct SmtpClientStd {
     host: NetHost,
     handle: Handle,
@@ -825,6 +621,7 @@ pub struct SmtpClientStd {
     lost: bool,
 }
 
+#[cfg(feature = "std")]
 impl SmtpClient for SmtpClientStd {
     fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, SmtpClientError>
     where
@@ -853,6 +650,7 @@ impl SmtpClient for SmtpClientStd {
     }
 }
 
+#[cfg(feature = "std")]
 impl SmtpClientStd {
     /// Builds a client running its commands on `handle` of `host`.
     fn with_host(host: NetHost, handle: Handle) -> Self {
@@ -888,8 +686,8 @@ impl SmtpClientStd {
         default_port(scheme)
     }
 
-    /// Runs a coroutine to completion, each arm of the [`Smtp`]
-    /// vocabulary answered by its [`NetHost`] method, a read asking no
+    /// Runs a coroutine to completion, each network request of the
+    /// [`Smtp`] vocabulary answered by its [`NetHost`], a read asking no
     /// timeout waiting the host's read timeout at most.
     ///
     /// The coroutine comes behind a trait object, so this loop compiles
@@ -901,45 +699,70 @@ impl SmtpClientStd {
         loop {
             match pump.resume() {
                 PumpState::Yielded {
-                    request: ask,
-                    mut answer,
-                } => match ask {
-                    SmtpYield::Connect(NetConnectTo { endpoint, profile }) => {
-                        match host.connect(endpoint, profile) {
-                            Ok(handle) => answer.reply(SmtpOutput::Connect(Ok(handle))),
-                            Err(err) => answer.fail::<NetConnect>(err),
-                        }
-                    }
-                    SmtpYield::TlsUpgrade((handle, name, alpn)) => {
-                        match host.tls_upgrade(handle, &name, alpn) {
-                            Ok(()) => answer.reply(SmtpOutput::TlsUpgrade(Ok(()))),
-                            Err(err) => answer.fail::<NetTlsUpgrade>(err),
-                        }
-                    }
-                    SmtpYield::Read((handle, timeout)) => {
-                        let read = match answer.spare(handle) {
-                            Ok(spare) => host.read(handle, spare, timeout),
-                            Err(err) => Err(err.into()),
-                        };
-
-                        match read {
-                            Ok(n) => answer.filled(handle, n),
-                            Err(err) => answer.fail::<NetRead>(err),
-                        }
-                    }
-                    SmtpYield::Write((handle, bytes)) => {
-                        let written = host.write(handle, &bytes);
-                        answer.reply(SmtpOutput::Write(written));
-                    }
-                },
+                    request: SmtpYield::Net(ask),
+                    answer,
+                } => host.answer(ask, answer),
                 PumpState::Complete(output) => break output,
             }
         }
     }
 }
 
+#[cfg(feature = "std")]
 impl fmt::Debug for SmtpClientStd {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SmtpClientStd").finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::future::Future;
+
+    use alloc::string::String;
+
+    use io_sasl::{mechanism::Sasl, rfc4616::plain::SaslPlainCreds};
+
+    use crate::{
+        client::*,
+        coroutine::script::{Scripted, Step::*},
+        rfc5321::SmtpEhloDomain,
+    };
+
+    impl SmtpClient for Scripted<'_> {
+        fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, SmtpClientError>
+        where
+            F: Future<Output = Result<T, E>>,
+            SmtpClientError: From<E>,
+        {
+            Ok(self.pump(coroutine)?)
+        }
+    }
+
+    /// `authenticate` runs the mechanism the credentials name, its options
+    /// reaching the coroutine of the mechanism: the EHLO refreshing the
+    /// capabilities follows the exchange when asked.
+    #[test]
+    fn authenticate_runs_the_mechanism_of_the_credentials() {
+        let steps = [
+            Write(b"AUTH PLAIN AGFsaWNlAHNlY3JldA==\r\n"),
+            Read(b"235 2.7.0 Authentication successful\r\n"),
+            Write(b"EHLO example.com\r\n"),
+            Read(b"250 example.com\r\n"),
+        ];
+        let mut client = Scripted::new(&steps);
+        let sasl = Sasl::Plain(SaslPlainCreds {
+            authzid: None,
+            authcid: String::from("alice"),
+            passwd: String::from("secret").into(),
+        });
+        let domain = SmtpEhloDomain::try_from("example.com").unwrap();
+        let opts = SmtpAuthenticateOptions {
+            ensure_capabilities: true,
+            ..Default::default()
+        };
+
+        client.authenticate(sasl, domain, opts).unwrap();
+        client.finish();
     }
 }

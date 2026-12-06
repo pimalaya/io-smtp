@@ -8,7 +8,7 @@ use std::{collections::VecDeque, future::Future, io, pin::pin};
 
 use io_free::{
     buffer::ReadBuffer,
-    net::{NetConnect, NetError, NetRead, NetTlsUpgrade},
+    net::{NetClose, NetConnect, NetError, NetOutput, NetRead, NetTlsUpgrade, NetYield},
     pump::{Pump, PumpState},
 };
 use io_smtp::{
@@ -46,10 +46,10 @@ impl SmtpClient for Scripted {
         let output = loop {
             match pump.resume() {
                 PumpState::Yielded {
-                    request: ask,
+                    request: SmtpYield::Net(ask),
                     mut answer,
                 } => match ask {
-                    SmtpYield::Read((handle, _)) => match self.replies.pop_front() {
+                    NetYield::Read((handle, _)) => match self.replies.pop_front() {
                         Some(reply) => {
                             let spare = answer.spare(handle).unwrap();
                             spare[..reply.len()].copy_from_slice(&reply);
@@ -61,9 +61,10 @@ impl SmtpClient for Scripted {
                             answer.fail::<NetRead>(NetError::failed(reset));
                         }
                     },
-                    SmtpYield::Write(_) => answer.reply(SmtpOutput::Write(Ok(()))),
-                    SmtpYield::Connect(_) => answer.fail::<NetConnect>(no_transport()),
-                    SmtpYield::TlsUpgrade(_) => answer.fail::<NetTlsUpgrade>(no_transport()),
+                    NetYield::Write(_) => answer.reply(SmtpOutput::Net(NetOutput::Write(Ok(())))),
+                    NetYield::Connect(_) => answer.fail::<NetConnect>(no_transport()),
+                    NetYield::TlsUpgrade(_) => answer.fail::<NetTlsUpgrade>(no_transport()),
+                    NetYield::Close(_) => answer.fail::<NetClose>(no_transport()),
                 },
                 PumpState::Complete(output) => break output,
             }

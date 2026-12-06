@@ -13,7 +13,7 @@ use std::{
 use io_free::{
     buffer::ReadBuffer,
     io::Io,
-    net::Handle,
+    net::{Handle, NetOutput, NetYield},
     pump::{Pump, PumpState},
 };
 use io_smtp::{
@@ -70,8 +70,10 @@ fn traced<F: Future>(coroutine: F, reply: &[u8], piece: usize) -> String {
                 request: ask,
                 mut answer,
             } => match ask {
-                SmtpYield::Write(_) => answer.reply(SmtpOutput::Write(Ok(()))),
-                SmtpYield::Read((handle, _)) => {
+                SmtpYield::Net(NetYield::Write(_)) => {
+                    answer.reply(SmtpOutput::Net(NetOutput::Write(Ok(()))))
+                }
+                SmtpYield::Net(NetYield::Read((handle, _))) => {
                     let n = piece.min(rest.len());
                     answer.spare(handle).unwrap()[..n].copy_from_slice(&rest[..n]);
                     rest = &rest[n..];

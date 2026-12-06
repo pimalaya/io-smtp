@@ -47,15 +47,15 @@ fn main() -> Result<(), Box<dyn Error>> {
                 request: ask,
                 mut answer,
             } => match ask {
-                SmtpYield::Read((handle, _)) => {
+                SmtpYield::Net(NetYield::Read((handle, _))) => {
                     let n = stream.read(answer.spare(handle)?)?;
                     answer.filled(handle, n);
                 }
-                SmtpYield::Write((_, pieces)) => {
+                SmtpYield::Net(NetYield::Write((_, pieces))) => {
                     stream.write_all(&pieces)?;
                     stream.flush()?;
 
-                    answer.reply(SmtpOutput::Write(Ok(())));
+                    answer.reply(SmtpOutput::Net(NetOutput::Write(Ok(()))));
                 }
                 _ => return Err("unexpected transport request".into()),
             },

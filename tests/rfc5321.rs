@@ -29,13 +29,15 @@ fn run<F: Future>(coroutine: F, reads: &[&[u8]]) -> F::Output {
                 request: ask,
                 mut answer,
             } => match ask {
-                SmtpYield::Read((handle, _)) => {
+                SmtpYield::Net(NetYield::Read((handle, _))) => {
                     let chunk = reads.next().copied().unwrap_or_default();
                     let spare = answer.spare(handle).unwrap();
                     spare[..chunk.len()].copy_from_slice(chunk);
                     answer.filled(handle, chunk.len());
                 }
-                SmtpYield::Write(_) => answer.reply(SmtpOutput::Write(Ok(()))),
+                SmtpYield::Net(NetYield::Write(_)) => {
+                    answer.reply(SmtpOutput::Net(NetOutput::Write(Ok(()))))
+                }
                 _ => panic!("unexpected transport request"),
             },
             PumpState::Complete(output) => break output,

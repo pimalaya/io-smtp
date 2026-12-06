@@ -18,7 +18,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 default = ["client", "scram", "std"]
-client = ["io-sasl/client"]
+client = ["dep:io-free", "dep:thiserror", "io-sasl/client"]
 server = ["io-sasl/server"]
 std = ["client", "url", "dep:pimalaya-stream", "pimalaya-stream/net", "dep:rand"]
 pim = ["client", "dep:io-pim"]
@@ -73,13 +73,14 @@ base64-codec = { version = "0.1", default-features = false, features = ["alloc"]
 bounded-static = { version = "0.8", default-features = false, features = ["alloc"] }
 bounded-static-derive = { version = "0.8", default-features = false }
 chumsky = { version = "0.13", default-features = false }
-io-free = { version = "0.1", default-features = false }
+io-free = { version = "0.1", default-features = false, optional = true }
 io-pim = { version = "0.1", optional = true, default-features = false }
 io-sasl = { version = "0.3", default-features = false }
 log = { version = "0.4", default-features = false }
 pimalaya-stream = { version = "0.4", default-features = false, optional = true }
 rand = { version = "0.10", default-features = false, features = ["thread_rng"], optional = true }
 secrecy = { version = "0.10", default-features = false }
+thiserror = { version = "2", default-features = false, optional = true }
 url = { version = "2", default-features = false, optional = true }
 
 [patch.crates-io]

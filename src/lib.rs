@@ -14,10 +14,11 @@
 //!
 //! The wire-format types (reply codes, enhanced status codes, paths,
 //! addresses, parameters, capabilities) compile in every build. The
-//! `client` feature (default) adds the client coroutines, `server` the
-//! server side ([`server`]), `std` (default) the std-blocking client on
-//! top of `client`, answering the coroutines with pimalaya-stream's
-//! `NetHost`, and `scram` (default) the SCRAM-SHA-256 mechanism.
+//! `client` feature (default) adds the client coroutines and the client
+//! traits, `server` the server side ([`server`]), `std` (default) the
+//! std-blocking client on top of `client`, answering the coroutines with
+//! pimalaya-stream's `NetHost`, and `scram` (default) the SCRAM-SHA-256
+//! mechanism.
 //!
 //! The crate declares no TLS feature: the application picks the provider
 //! (`rustls-ring`, `rustls-aws` or `native-tls`) on its own
@@ -67,10 +68,10 @@
 //! the layers, [`send`] the base send-one-command coroutine, [`message`]
 //! the composite whole-message send coroutine, [`session`] the
 //! composite session-opening coroutine, the private utils module the shared
-//! byte-escaping and parser helpers, and [`client`] the optional
-//! std-blocking client (std feature) exposing one method per
-//! coroutine plus an end-to-end connect covering transport, STARTTLS and
-//! SASL.
+//! byte-escaping and parser helpers, and [`client`] the client traits
+//! exposing one method per coroutine and the optional std-blocking client
+//! (std feature) adding an end-to-end connect covering transport,
+//! STARTTLS and SASL.
 //!
 //! ## Opening a session
 //!
@@ -100,6 +101,8 @@
 //! Smtp domain prefix (SMTP is not versioned). Errors are written by
 //! hand and read "SMTP operation failed: detail"; one wrapping another
 //! error prints its own level only and returns that error as its source.
+//! The client error alone derives thiserror, as the client errors of the
+//! family do: it forwards the error of each command, transparent.
 //! RFC wire tokens (mechanism names, capability keywords) keep their
 //! exact spelling.
 
@@ -107,8 +110,8 @@ extern crate alloc;
 #[cfg(feature = "std")]
 extern crate std;
 
-#[cfg(feature = "std")]
-#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
+#[cfg(feature = "client")]
+#[cfg_attr(docsrs, doc(cfg(feature = "client")))]
 pub mod client;
 pub mod coroutine;
 #[cfg(feature = "client")]

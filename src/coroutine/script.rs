@@ -1,16 +1,19 @@
 //! A scripted host for tests: each request the coroutine asks must be
 //! the next step of the script, writes checked byte for byte, reads
 //! answered with canned bytes.
+//!
+//! A canned read larger than the free space of the buffer is handed over
+//! in as many reads as it takes, the rest answering the next reads.
 
 use core::{future::Future, pin::pin};
 
-use alloc::{format, string::String, vec::Vec};
+use alloc::{collections::VecDeque, format, string::String, vec::Vec};
 
 use io_free::{
-    buffer::ReadBuffer,
+    buffer::{HostBuffers, ReadBuffer},
     net::{
-        Handle, NetConnect, NetConnectTo, NetEndpoint, NetError, NetProfile, NetRead,
-        NetTlsUpgrade, NetWrite,
+        Handle, NetConnect, NetConnectTo, NetEndpoint, NetError, NetOutput, NetProfile, NetRead,
+        NetTlsUpgrade, NetWrite, NetYield,
     },
     pump::{Pump, PumpState},
 };
@@ -23,7 +26,7 @@ pub(crate) const HANDLE: Handle = Handle(0);
 /// One request the coroutine must ask, and how the host answers it.
 #[derive(Clone, Debug)]
 pub(crate) enum Step<'a> {
-    /// The coroutine writes exactly these bytes, its pieces joined.
+    /// The coroutine writes exactly these bytes in one request.
     Write(&'a [u8]),
     /// The coroutine reads; the host hands these bytes, none meaning
     /// EOF.
@@ -40,103 +43,158 @@ pub(crate) enum Step<'a> {
     /// The coroutine upgrades its stream to TLS, naming this certificate
     /// host and offering these ALPN protocols.
     TlsUpgrade(&'a str, &'a [&'a str]),
-    /// The coroutine asks anything; the host fails it with this error.
+    /// The coroutine asks a read, a write, a connect or an upgrade; the
+    /// host fails it with this error.
     Fail(NetError),
+}
+
+/// What a scripted run gave.
+#[derive(Debug)]
+pub(crate) struct Run<T> {
+    /// The output of the coroutine.
+    pub output: T,
+    /// The bytes read and left unread.
+    pub unread: Vec<u8>,
 }
 
 /// Runs `coroutine` against `steps`, then checks every step was asked.
 pub(crate) fn script<F: Future>(coroutine: F, steps: &[Step<'_>]) -> F::Output {
-    let coroutine = pin!(coroutine);
-    let buffer = ReadBuffer::new(256 * 1024, 1024 * 1024);
-    let mut pump = Pump::<Smtp, _, _>::new(coroutine, buffer);
-    let mut steps = steps.iter();
-    let mut forever: Option<Step<'_>> = None;
-
-    let output = loop {
-        match pump.resume() {
-            PumpState::Yielded {
-                request: ask,
-                mut answer,
-            } => {
-                let step = forever.clone().or_else(|| steps.next().cloned());
-                let endless = matches!(step, Some(Step::ReadForever(_)));
-
-                match (ask, step) {
-                    (SmtpYield::Write(_), Some(Step::Fail(err))) => answer.fail::<NetWrite>(err),
-                    (SmtpYield::Read(_), Some(Step::Fail(err))) => answer.fail::<NetRead>(err),
-                    (SmtpYield::Connect(_), Some(Step::Fail(err))) => {
-                        answer.fail::<NetConnect>(err)
-                    }
-                    (SmtpYield::TlsUpgrade(_), Some(Step::Fail(err))) => {
-                        answer.fail::<NetTlsUpgrade>(err)
-                    }
-                    (SmtpYield::Write((_, written)), Some(Step::Write(expected))) => {
-                        assert_eq!(escape(&written), escape(expected), "unexpected write");
-                        answer.reply(SmtpOutput::Write(Ok(())));
-                    }
-                    (
-                        SmtpYield::Read((handle, _)),
-                        Some(Step::Read(bytes) | Step::ReadForever(bytes)),
-                    ) => {
-                        if endless {
-                            forever = Some(Step::ReadForever(bytes));
-                        }
-
-                        let spare = answer.spare(handle).expect("read buffer full");
-                        assert!(
-                            bytes.len() <= spare.len(),
-                            "canned read larger than the buffer"
-                        );
-                        spare[..bytes.len()].copy_from_slice(bytes);
-                        answer.filled(handle, bytes.len());
-                    }
-                    (
-                        SmtpYield::Connect(NetConnectTo { endpoint, profile }),
-                        Some(Step::Connect(expected)),
-                    ) => {
-                        assert_eq!(endpoint, expected, "unexpected endpoint");
-                        assert_eq!(profile, NetProfile::default(), "unexpected profile");
-                        answer.reply(SmtpOutput::Connect(Ok(HANDLE)));
-                    }
-                    (
-                        SmtpYield::Connect(NetConnectTo { endpoint, profile }),
-                        Some(Step::ConnectWith(expected, expected_profile)),
-                    ) => {
-                        assert_eq!(endpoint, expected, "unexpected endpoint");
-                        assert_eq!(profile, expected_profile, "unexpected profile");
-                        answer.reply(SmtpOutput::Connect(Ok(HANDLE)));
-                    }
-                    (
-                        SmtpYield::TlsUpgrade((_, host, alpn)),
-                        Some(Step::TlsUpgrade(name, offered)),
-                    ) => {
-                        assert_eq!(host, name, "unexpected certificate host");
-                        assert_eq!(alpn, offered, "unexpected ALPN protocols");
-                        answer.reply(SmtpOutput::TlsUpgrade(Ok(())));
-                    }
-                    (ask, step) => panic!("expected {step:?}, got {}", describe(ask)),
-                }
-            }
-            PumpState::Complete(output) => break output,
-        }
-    };
-
-    if forever.is_none() {
-        let left: Vec<_> = steps.collect();
-        assert!(left.is_empty(), "steps never asked: {left:?}");
-    }
-
-    output
+    run(coroutine, steps).output
 }
 
-fn describe(ask: SmtpYield) -> String {
-    match ask {
-        SmtpYield::Write((_, pieces)) => format!("Write({:?})", escape(&pieces)),
-        SmtpYield::Read(_) => String::from("Read"),
-        SmtpYield::Connect(NetConnectTo { endpoint, profile }) => {
-            format!("Connect({endpoint:?}, {profile:?})")
+/// Runs `coroutine` against `steps`, then checks every step was asked,
+/// telling the bytes left unread.
+pub(crate) fn run<F: Future>(coroutine: F, steps: &[Step<'_>]) -> Run<F::Output> {
+    let mut scripted = Scripted::new(steps);
+    let output = scripted.pump(coroutine);
+    let unread = scripted.finish();
+
+    Run { output, unread }
+}
+
+/// A scripted stream running coroutines one after the other, its read
+/// buffer living as long as it does, as a client's does.
+pub(crate) struct Scripted<'a> {
+    buffer: ReadBuffer,
+    steps: VecDeque<Step<'a>>,
+    carry: Option<&'a [u8]>,
+    forever: Option<&'a [u8]>,
+}
+
+impl<'a> Scripted<'a> {
+    /// A stream answering `steps` in order.
+    pub(crate) fn new(steps: &[Step<'a>]) -> Self {
+        Self {
+            buffer: ReadBuffer::new(256 * 1024, 1024 * 1024),
+            steps: steps.iter().cloned().collect(),
+            carry: None,
+            forever: None,
         }
-        SmtpYield::TlsUpgrade((_, host, alpn)) => format!("TlsUpgrade({host:?}, {alpn:?})"),
+    }
+
+    /// Runs `coroutine` to completion against the next steps.
+    pub(crate) fn pump<F: Future>(&mut self, coroutine: F) -> F::Output {
+        let Self {
+            buffer,
+            steps,
+            carry,
+            forever,
+        } = self;
+
+        let coroutine = pin!(coroutine);
+        let mut pump = Pump::<Smtp, _, _>::new(coroutine, buffer);
+
+        loop {
+            let (SmtpYield::Net(ask), mut answer) = match pump.resume() {
+                PumpState::Yielded { request, answer } => (request, answer),
+                PumpState::Complete(output) => break output,
+            };
+
+            let step = carry
+                .take()
+                .map(Step::Read)
+                .or_else(|| forever.map(Step::ReadForever))
+                .or_else(|| steps.pop_front());
+
+            match (ask, step) {
+                (NetYield::Write(_), Some(Step::Fail(err))) => answer.fail::<NetWrite>(err),
+                (NetYield::Read(_), Some(Step::Fail(err))) => answer.fail::<NetRead>(err),
+                (NetYield::Connect(_), Some(Step::Fail(err))) => answer.fail::<NetConnect>(err),
+                (NetYield::TlsUpgrade(_), Some(Step::Fail(err))) => {
+                    answer.fail::<NetTlsUpgrade>(err)
+                }
+                (NetYield::Write((_, written)), Some(Step::Write(expected))) => {
+                    assert_eq!(escape(&written), escape(expected), "unexpected write");
+                    answer.reply(SmtpOutput::Net(NetOutput::Write(Ok(()))));
+                }
+                (NetYield::Read((handle, _)), Some(Step::Read(bytes))) => {
+                    let spare = answer.spare(handle).expect("read buffer full");
+                    let n = bytes.len().min(spare.len());
+                    spare[..n].copy_from_slice(&bytes[..n]);
+
+                    if n < bytes.len() {
+                        *carry = Some(&bytes[n..]);
+                    }
+
+                    answer.filled(handle, n);
+                }
+                (NetYield::Read((handle, _)), Some(Step::ReadForever(bytes))) => {
+                    *forever = Some(bytes);
+
+                    let spare = answer.spare(handle).expect("read buffer full");
+                    let n = bytes.len().min(spare.len());
+                    spare[..n].copy_from_slice(&bytes[..n]);
+                    answer.filled(handle, n);
+                }
+                (
+                    NetYield::Connect(NetConnectTo { endpoint, profile }),
+                    Some(Step::ConnectWith(expected, expected_profile)),
+                ) => {
+                    assert_eq!(endpoint, expected, "unexpected endpoint");
+                    assert_eq!(profile, expected_profile, "unexpected profile");
+                    answer.reply(SmtpOutput::Net(NetOutput::Connect(Ok(HANDLE))));
+                }
+                (
+                    NetYield::Connect(NetConnectTo { endpoint, profile }),
+                    Some(Step::Connect(expected)),
+                ) => {
+                    assert_eq!(profile, NetProfile::default(), "unexpected profile");
+                    assert_eq!(endpoint, expected, "unexpected endpoint");
+                    answer.reply(SmtpOutput::Net(NetOutput::Connect(Ok(HANDLE))));
+                }
+                (NetYield::TlsUpgrade((_, host, alpn)), Some(Step::TlsUpgrade(name, offered))) => {
+                    assert_eq!(host, name, "unexpected certificate host");
+                    assert_eq!(alpn, offered, "unexpected ALPN protocols");
+                    answer.reply(SmtpOutput::Net(NetOutput::TlsUpgrade(Ok(()))));
+                }
+                (ask, step) => panic!("expected {step:?}, got {}", describe(ask)),
+            }
+        }
+    }
+
+    /// Checks every step was asked, then tells the bytes left unread.
+    ///
+    /// A script ending on [`Step::ReadForever`] is asked whole by
+    /// definition.
+    pub(crate) fn finish(mut self) -> Vec<u8> {
+        if self.forever.is_none() {
+            let carried = self.carry.map_or(0, <[u8]>::len);
+            assert_eq!(0, carried, "canned bytes never read");
+            let left: Vec<_> = self.steps.into_iter().collect();
+            assert!(left.is_empty(), "steps never asked: {left:?}");
+        }
+
+        self.buffer.view(HANDLE).data().to_vec()
+    }
+}
+
+fn describe(ask: NetYield) -> String {
+    match ask {
+        NetYield::Write((_, bytes)) => format!("Write({:?})", escape(&bytes)),
+        NetYield::Read(_) => String::from("Read"),
+        NetYield::Connect(connect) => format!("Connect({connect:?})"),
+        NetYield::TlsUpgrade((_, host, alpn)) => format!("TlsUpgrade({host:?}, {alpn:?})"),
+        NetYield::Close(handle) => format!("Close({handle:?})"),
     }
 }
 

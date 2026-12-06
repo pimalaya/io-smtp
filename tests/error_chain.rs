@@ -10,6 +10,11 @@ mod scripted;
 
 use std::borrow::Cow;
 
+use io_sasl::{
+    login::SaslLoginCreds, mechanism::Sasl, rfc4505::anonymous::SaslAnonymousCreds,
+    rfc4616::plain::SaslPlainCreds, rfc7628::oauthbearer::SaslOauthbearerCreds,
+    xoauth2::SaslXoauth2Creds,
+};
 use io_smtp::{
     client::{SmtpClient, SmtpClientError, SmtpClientStd},
     message::SmtpMessageSendOptions,
@@ -64,18 +69,40 @@ fn commands() -> Vec<(&'static str, Command)> {
         }),
         ("starttls", |c| c.starttls().map(drop)),
         ("quit", |c| c.quit()),
-        ("auth_anonymous", |c| c.auth_anonymous(None, domain())),
-        ("auth_login", |c| {
-            c.auth_login("user", &password(), domain())
+        ("authenticate anonymous", |c| {
+            let sasl = Sasl::Anonymous(SaslAnonymousCreds { message: None });
+            c.authenticate(sasl, domain(), Default::default())
         }),
-        ("auth_plain", |c| {
-            c.auth_plain(None, "user", &password(), domain())
+        ("authenticate login", |c| {
+            let sasl = Sasl::Login(SaslLoginCreds {
+                username: "user".to_owned(),
+                password: password(),
+            });
+            c.authenticate(sasl, domain(), Default::default())
         }),
-        ("auth_oauthbearer", |c| {
-            c.auth_oauthbearer("user", "localhost", 587, &password(), domain())
+        ("authenticate plain", |c| {
+            let sasl = Sasl::Plain(SaslPlainCreds {
+                authzid: None,
+                authcid: "user".to_owned(),
+                passwd: password(),
+            });
+            c.authenticate(sasl, domain(), Default::default())
         }),
-        ("auth_xoauth2", |c| {
-            c.auth_xoauth2("user", &password(), domain())
+        ("authenticate oauthbearer", |c| {
+            let sasl = Sasl::Oauthbearer(SaslOauthbearerCreds {
+                username: "user".to_owned(),
+                host: "localhost".to_owned(),
+                port: 587,
+                token: password(),
+            });
+            c.authenticate(sasl, domain(), Default::default())
+        }),
+        ("authenticate xoauth2", |c| {
+            let sasl = Sasl::Xoauth2(SaslXoauth2Creds {
+                username: "user".to_owned(),
+                token: password(),
+            });
+            c.authenticate(sasl, domain(), Default::default())
         }),
         ("mail", |c| {
             c.mail(SmtpReversePath::SmtpMailbox(mailbox("a@localhost")), vec![])
@@ -101,7 +128,7 @@ fn commands() -> Vec<(&'static str, Command)> {
     #[cfg(feature = "scram")]
     let commands = {
         let mut commands = commands;
-        commands.push(("auth_scram_sha256", auth_scram_sha256));
+        commands.push(("authenticate scram-sha-256", auth_scram_sha256));
         commands
     };
 
@@ -110,10 +137,7 @@ fn commands() -> Vec<(&'static str, Command)> {
 
 #[cfg(feature = "scram")]
 fn auth_scram_sha256(client: &mut Scripted) -> Result<(), SmtpClientError> {
-    use io_sasl::{
-        rfc5801::SaslGs2ChannelBinding,
-        rfc5802::{SaslScramCreds, SaslScramOptions},
-    };
+    use io_sasl::{rfc5801::SaslGs2ChannelBinding, rfc5802::SaslScramCreds};
 
     let creds = SaslScramCreds {
         username: "user".to_owned(),
@@ -122,7 +146,7 @@ fn auth_scram_sha256(client: &mut Scripted) -> Result<(), SmtpClientError> {
         channel_binding: SaslGs2ChannelBinding::Unsupported,
     };
 
-    client.auth_scram_sha256(creds, domain(), SaslScramOptions::default())
+    client.authenticate(Sasl::ScramSha256(creds), domain(), Default::default())
 }
 
 /// Runs every command against a stream answering `replies`, and checks

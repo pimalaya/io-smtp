@@ -8,6 +8,7 @@ use core::time::Duration;
 
 use alloc::{borrow::Cow, vec::Vec};
 
+use io_free::net::NetProfile;
 use io_sasl::mechanism::Sasl;
 #[cfg(feature = "scram")]
 use io_sasl::rfc5802::SaslScramCreds;
@@ -101,6 +102,10 @@ impl SmtpClientStd {
     /// session opened. A caller on another runtime pumps the same
     /// coroutine with its own sockets.
     ///
+    /// The host holds the TLS and proxy options as network profile 0,
+    /// its only one: session options naming another fail with
+    /// [`SmtpClientError::ProfileUnsupported`] before any connection.
+    ///
     /// Returns the authenticated client and the capability lines
     /// reported by the last EHLO.
     pub fn connect(
@@ -115,6 +120,10 @@ impl SmtpClientStd {
             mut session,
             read_timeout,
         } = opts;
+
+        if session.profile != NetProfile::default() {
+            return Err(SmtpClientError::ProfileUnsupported(session.profile));
+        }
 
         if session.alpn.is_empty() {
             session.alpn = tls.rustls.alpn.clone();

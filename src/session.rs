@@ -38,7 +38,7 @@
 //! use io_free::{
 //!     buffer::ReadBuffer,
 //!     io::Io,
-//!     net::{Handle, NetConnectTo, NetEndpoint},
+//!     net::{Handle, NetConnectTo, NetEndpoint, NetOutput, NetYield},
 //!     pump::{Pump, PumpState},
 //! };
 //!
@@ -65,20 +65,22 @@
 //!     match pump.resume() {
 //!         PumpState::Yielded { request: ask, mut answer } => {
 //!             match ask {
-//!                 SmtpYield::Connect(NetConnectTo { endpoint, .. }) => {
+//!                 SmtpYield::Net(NetYield::Connect(connect)) => {
+//!                     let NetConnectTo { endpoint, .. } = connect;
 //!                     let NetEndpoint::Tcp { host, port } = endpoint else {
 //!                         unreachable!("plain TCP");
 //!                     };
 //!
 //!                     let tcp = TcpStream::connect((host.as_str(), port));
 //!                     stream = Some(tcp.unwrap());
-//!                     answer.reply(SmtpOutput::Connect(Ok(Handle(0))));
+//!                     let connected = NetOutput::Connect(Ok(Handle(0)));
+//!                     answer.reply(SmtpOutput::Net(connected));
 //!                 }
-//!                 SmtpYield::Write((_, bytes)) => {
+//!                 SmtpYield::Net(NetYield::Write((_, bytes))) => {
 //!                     stream.as_mut().unwrap().write_all(&bytes).unwrap();
-//!                     answer.reply(SmtpOutput::Write(Ok(())));
+//!                     answer.reply(SmtpOutput::Net(NetOutput::Write(Ok(()))));
 //!                 }
-//!                 SmtpYield::Read((handle, _)) => {
+//!                 SmtpYield::Net(NetYield::Read((handle, _))) => {
 //!                     let spare = answer.spare(handle).unwrap();
 //!                     let n = stream.as_mut().unwrap().read(spare).unwrap();
 //!                     answer.filled(handle, n);
@@ -100,16 +102,9 @@ use core::{error::Error, fmt};
 use alloc::string::ToString;
 use alloc::{borrow::Cow, string::String, vec, vec::Vec};
 
+use io_sasl::mechanism::{Sasl, SaslMechanism};
 #[cfg(feature = "scram")]
 use io_sasl::rfc5802::SaslScramOptions;
-use io_sasl::{
-    login::SaslLoginCreds,
-    mechanism::{Sasl, SaslMechanism},
-    rfc4505::anonymous::SaslAnonymousCreds,
-    rfc4616::plain::SaslPlainCreds,
-    rfc7628::oauthbearer::SaslOauthbearerCreds,
-    xoauth2::SaslXoauth2Creds,
-};
 use log::debug;
 #[cfg(feature = "url")]
 use url::{Host, Url};
@@ -119,6 +114,7 @@ use crate::rfc7677::auth_scram_sha_256::*;
 use crate::{
     coroutine::{SmtpIo, SmtpSessionIo},
     rfc3207::starttls::*,
+    rfc4954::authenticate::*,
     rfc5321::{SmtpEhloDomain, ehlo::*, greeting::*},
     rfc7628::auth_oauthbearer::*,
     sasl::{auth_anonymous::*, auth_login::*, auth_plain::*, auth_xoauth2::*},
@@ -295,6 +291,25 @@ impl From<SmtpAuthXoauth2Error> for SmtpSessionOpenError {
 impl From<SmtpAuthScramSha256Error> for SmtpSessionOpenError {
     fn from(err: SmtpAuthScramSha256Error) -> Self {
         Self::AuthScramSha256(err)
+    }
+}
+
+/// Lifts the failure of the mechanism to the session, each to its own
+/// variant.
+impl From<SmtpAuthenticateError> for SmtpSessionOpenError {
+    fn from(err: SmtpAuthenticateError) -> Self {
+        match err {
+            SmtpAuthenticateError::UnsupportedMechanism(mechanism) => {
+                Self::UnsupportedMechanism(mechanism)
+            }
+            SmtpAuthenticateError::Anonymous(err) => Self::AuthAnonymous(err),
+            SmtpAuthenticateError::Login(err) => Self::AuthLogin(err),
+            SmtpAuthenticateError::Plain(err) => Self::AuthPlain(err),
+            SmtpAuthenticateError::Oauthbearer(err) => Self::AuthOauthbearer(err),
+            SmtpAuthenticateError::Xoauth2(err) => Self::AuthXoauth2(err),
+            #[cfg(feature = "scram")]
+            SmtpAuthenticateError::ScramSha256(err) => Self::AuthScramSha256(err),
+        }
     }
 }
 
@@ -520,7 +535,8 @@ fn starttls_host<'a>(
     }
 }
 
-/// Runs the exchange of the mechanism the credentials name.
+/// Runs the exchange of the mechanism the credentials name, with the
+/// defaults of each mechanism but the SCRAM iteration bounds of `opts`.
 #[cfg_attr(not(feature = "scram"), allow(unused_variables))]
 async fn auth<V: SmtpIo>(
     io: Io<V>,
@@ -529,61 +545,16 @@ async fn auth<V: SmtpIo>(
     domain: &SmtpEhloDomain<'_>,
     opts: &SmtpSessionOpenOptions,
 ) -> Result<(), SmtpSessionOpenError> {
-    debug!("authenticate with {}", sasl.mechanism().as_str());
-
-    match sasl {
-        Sasl::Anonymous(SaslAnonymousCreds { message }) => {
-            let opts = SmtpAuthAnonymousOptions::default();
-            smtp_auth_anonymous(io, handle, message.as_deref(), domain, &opts).await?;
-        }
-        Sasl::Login(SaslLoginCreds { username, password }) => {
-            let opts = SmtpAuthLoginOptions::default();
-            smtp_auth_login(io, handle, &username, &password, domain, &opts).await?;
-        }
-        Sasl::Plain(SaslPlainCreds {
-            authzid,
-            authcid,
-            passwd,
-        }) => {
-            let opts = SmtpAuthPlainOptions::default();
-            let authzid = authzid.as_deref();
-            smtp_auth_plain(io, handle, authzid, &authcid, &passwd, domain, &opts).await?;
-        }
-        Sasl::Oauthbearer(SaslOauthbearerCreds {
-            username,
-            host,
-            port,
-            token,
-        }) => {
-            let opts = SmtpAuthOauthbearerOptions::default();
-            smtp_auth_oauthbearer(io, handle, &username, &host, port, &token, domain, &opts)
-                .await?;
-        }
-        Sasl::Xoauth2(SaslXoauth2Creds { username, token }) => {
-            let opts = SmtpAuthXoauth2Options::default();
-            smtp_auth_xoauth2(io, handle, &username, &token, domain, &opts).await?;
-        }
+    let opts = SmtpAuthenticateOptions {
         #[cfg(feature = "scram")]
-        Sasl::ScramSha256(creds) => {
-            let scram = SaslScramOptions {
-                min_iterations: opts.scram_min_iterations,
-                max_iterations: opts.scram_max_iterations,
-            };
+        scram: SaslScramOptions {
+            min_iterations: opts.scram_min_iterations,
+            max_iterations: opts.scram_max_iterations,
+        },
+        ..Default::default()
+    };
 
-            let opts = SmtpAuthScramSha256Options {
-                scram,
-                ..Default::default()
-            };
-
-            smtp_auth_scram_sha256(io, handle, creds, domain, &opts).await?;
-        }
-        sasl => {
-            let mechanism = sasl.mechanism();
-            return Err(SmtpSessionOpenError::UnsupportedMechanism(mechanism));
-        }
-    }
-
-    Ok(())
+    Ok(smtp_authenticate(io, handle, sasl, domain, &opts).await?)
 }
 
 /// Default ALPN identifier for SMTP submission over TLS ([RFC 7595]).
@@ -605,6 +576,12 @@ pub fn default_port(scheme: &str) -> u16 {
 #[cfg(test)]
 mod tests {
     use alloc::string::ToString;
+
+    use io_sasl::{
+        login::SaslLoginCreds, rfc4505::anonymous::SaslAnonymousCreds,
+        rfc4616::plain::SaslPlainCreds, rfc7628::oauthbearer::SaslOauthbearerCreds,
+        xoauth2::SaslXoauth2Creds,
+    };
 
     use crate::{
         coroutine::{

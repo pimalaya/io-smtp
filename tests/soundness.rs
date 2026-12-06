@@ -22,7 +22,7 @@ use io_free::{
 };
 use io_sasl::mechanism::Sasl;
 use io_smtp::{
-    coroutine::{Smtp, SmtpSessionIo},
+    coroutine::{Smtp, SmtpSessionIo, SmtpYield},
     message::{SmtpMessageSendOptions, smtp_message_send},
     rfc5321::{SmtpEhloDomain, SmtpForwardPath, SmtpMailbox, SmtpReversePath, quit::smtp_quit},
     session::{SmtpSessionOpenOptions, SmtpSessionTransport, smtp_session_open},
@@ -30,10 +30,7 @@ use io_smtp::{
 
 vocab! {
     Wire, WireYield, WireOutput {
-        Read(NetRead),
-        Write(NetWrite),
-        Connect(NetConnect),
-        TlsUpgrade(NetTlsUpgrade),
+        Net(group io_free::net_group),
     }
 }
 
@@ -41,7 +38,7 @@ vocab! {
 /// pinned by the caller, over a buffer lent for the stream's life.
 async fn relay<V, F>(io: Io<V>, inner: Pin<&mut F>, buffer: &mut ReadBuffer) -> F::Output
 where
-    V: SmtpSessionIo,
+    V: NetIo,
     F: Future,
 {
     let mut pump = Pump::<Smtp, _, _>::new(inner, buffer);
@@ -49,7 +46,7 @@ where
     loop {
         match pump.resume() {
             PumpState::Yielded {
-                request: ask,
+                request: SmtpYield::Net(ask),
                 answer,
             } => {
                 ask.forward(io, answer).await;
@@ -97,19 +94,21 @@ fn serve<F: Future>(coroutine: F) -> F::Output {
                 request: ask,
                 mut answer,
             } => match ask {
-                WireYield::Connect(_) => {
+                WireYield::Net(NetYield::Connect(_)) => {
                     outbox.extend_from_slice(b"220 localhost ESMTP\r\n");
-                    answer.reply(WireOutput::Connect(Ok(Handle(0))));
+                    answer.reply(WireOutput::Net(NetOutput::Connect(Ok(Handle(0)))));
                 }
-                WireYield::TlsUpgrade(_) => answer.reply(WireOutput::TlsUpgrade(Ok(()))),
-                WireYield::Read((handle, _)) => {
+                WireYield::Net(NetYield::TlsUpgrade(_)) => {
+                    answer.reply(WireOutput::Net(NetOutput::TlsUpgrade(Ok(()))))
+                }
+                WireYield::Net(NetYield::Read((handle, _))) => {
                     let spare = answer.spare(handle).unwrap();
                     let n = 3.min(outbox.len()).min(spare.len());
                     spare[..n].copy_from_slice(&outbox[..n]);
                     outbox.drain(..n);
                     answer.filled(handle, n);
                 }
-                WireYield::Write((_, bytes)) => {
+                WireYield::Net(NetYield::Write((_, bytes))) => {
                     inbox.extend_from_slice(&bytes);
 
                     while let Some(end) = inbox.windows(2).position(|w| w == b"\r\n") {
@@ -134,7 +133,10 @@ fn serve<F: Future>(coroutine: F) -> F::Output {
                         outbox.extend_from_slice(reply);
                     }
 
-                    answer.reply(WireOutput::Write(Ok(())));
+                    answer.reply(WireOutput::Net(NetOutput::Write(Ok(()))));
+                }
+                WireYield::Net(NetYield::Close(_)) => {
+                    answer.reply(WireOutput::Net(NetOutput::Close(Ok(()))));
                 }
             },
             PumpState::Complete(output) => break output,

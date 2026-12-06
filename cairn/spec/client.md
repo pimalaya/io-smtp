@@ -6,11 +6,11 @@ status: current
 
 # Client
 
-The std-blocking client, the only place this crate touches a socket.
+The client traits, and the std-blocking client implementing them, the only place this crate touches a socket.
 
 ## Requirement: Features
 
-The std-blocking client SHALL sit behind the `std` feature, which implies `client`, the feature gating the client coroutines. The TLS features SHALL imply `std`.
+The client traits (`SmtpClient`, `SmtpClientAsync`), `SmtpClientError`, `IO` and `HANDLE` SHALL sit behind the `client` feature, the feature gating the client coroutines, and SHALL build without std: `client` SHALL pull neither pimalaya-stream nor `rand`. The std-blocking client, its options and its connect SHALL sit behind the `std` feature, which implies `client`. `io-free` SHALL be optional, pulled by `client`.
 
 ## Requirement: End-to-end connect
 
@@ -105,3 +105,21 @@ The hosts of the crate over a pimalaya-stream `Stream` (`NetHost`, `SmtpClientSt
 - GIVEN a `NetHost` stream to a peer sending nothing
 - WHEN a coroutine reads it with a timeout of 200 ms
 - THEN the read answers `NetError::TimedOut` after at least 200 ms, and a later read asking no timeout waits past 200 ms for the peer
+
+## Requirement: Only the network profile the std client holds
+
+`SmtpClientStd::connect` SHALL fail with `SmtpClientError::ProfileUnsupported`, naming the profile, when `session.profile` is not `NetProfile(0)`, before opening any socket: its `NetHost` holds the TLS and proxy of its options as profile 0 only. The error SHALL NOT tell a lost connection.
+
+### Scenario: Profile 3
+- GIVEN session options naming `NetProfile(3)`
+- WHEN `connect` runs against a listening socket
+- THEN it fails with `ProfileUnsupported(NetProfile(3))`, reading `SMTP network profile 3 unsupported: the std client connects with profile 0 only`, and the socket accepted no connection
+
+## Requirement: One vocabulary over io-free's network group
+
+`coroutine::Smtp` SHALL embed io-free's network group (`Net(group io_free::net_group)`), so that pimalaya-stream's `NetHost::answer` answers it whole, and `SmtpClientStd` SHALL answer every network request with it, a read asking no timeout waiting the host's read timeout. The coroutines SHALL stay bounded by `SmtpIo` and `SmtpSessionIo`, never by `Smtp`. The `run` docs of `SmtpClient` and `SmtpClientAsync` SHALL say that the coroutines read with no deadline of their own, a host setting its own, that `run` takes any future and panics at the first resume of one that is no coroutine over `Smtp`, and that the traits are not dyn-compatible.
+
+### Scenario: A close asked through run
+- GIVEN an `SmtpClientStd` connected to a server
+- WHEN a coroutine closing its stream runs through `run`
+- THEN the server reads the end of the stream, and the next command fails with an error telling a lost connection

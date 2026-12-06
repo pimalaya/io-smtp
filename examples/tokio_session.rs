@@ -121,18 +121,18 @@ impl SmtpClientTokio {
                     request: ask,
                     mut answer,
                 } => match ask {
-                    SmtpYield::Connect(NetConnectTo {
+                    SmtpYield::Net(NetYield::Connect(NetConnectTo {
                         endpoint: NetEndpoint::Tcp { host, port },
                         ..
-                    }) => {
+                    })) => {
                         let sock = TcpStream::connect((host.as_str(), port)).await?;
                         stream = Some(TokioStream::Tcp(sock));
-                        answer.reply(SmtpOutput::Connect(Ok(HANDLE)));
+                        answer.reply(SmtpOutput::Net(NetOutput::Connect(Ok(HANDLE))));
                     }
-                    SmtpYield::Connect(NetConnectTo {
+                    SmtpYield::Net(NetYield::Connect(NetConnectTo {
                         endpoint: NetEndpoint::Tls { host, port, alpn },
                         ..
-                    }) => {
+                    })) => {
                         let mut config = config.clone();
                         config.alpn_protocols = alpn.into_iter().map(String::into_bytes).collect();
                         let connector = TlsConnector::from(Arc::new(config));
@@ -140,35 +140,39 @@ impl SmtpClientTokio {
                         let sock = TcpStream::connect((host.as_str(), port)).await?;
                         let tls = connector.connect(name, sock).await?;
                         stream = Some(TokioStream::Tls(Box::new(tls)));
-                        answer.reply(SmtpOutput::Connect(Ok(HANDLE)));
+                        answer.reply(SmtpOutput::Net(NetOutput::Connect(Ok(HANDLE))));
                     }
-                    SmtpYield::Connect(NetConnectTo {
+                    SmtpYield::Net(NetYield::Connect(NetConnectTo {
                         endpoint: NetEndpoint::Unix(path),
                         ..
-                    }) => {
+                    })) => {
                         let sock = UnixStream::connect(path).await?;
                         stream = Some(TokioStream::Unix(sock));
-                        answer.reply(SmtpOutput::Connect(Ok(HANDLE)));
+                        answer.reply(SmtpOutput::Net(NetOutput::Connect(Ok(HANDLE))));
                     }
-                    SmtpYield::TlsUpgrade((_, host, alpn)) => {
+                    SmtpYield::Net(NetYield::TlsUpgrade((_, host, alpn))) => {
                         let mut config = config.clone();
                         config.alpn_protocols = alpn.into_iter().map(String::into_bytes).collect();
                         let connector = TlsConnector::from(Arc::new(config));
                         let plain = stream.take().ok_or_else(missing)?;
                         stream = Some(plain.upgrade_tls(&connector, host).await?);
-                        answer.reply(SmtpOutput::TlsUpgrade(Ok(())));
+                        answer.reply(SmtpOutput::Net(NetOutput::TlsUpgrade(Ok(()))));
                     }
-                    SmtpYield::Read((handle, _)) => {
+                    SmtpYield::Net(NetYield::Read((handle, _))) => {
                         let stream = stream.as_mut().ok_or_else(missing)?;
                         let n = stream.read(answer.spare(handle)?).await?;
                         answer.filled(handle, n);
                     }
-                    SmtpYield::Write((_, pieces)) => {
+                    SmtpYield::Net(NetYield::Write((_, pieces))) => {
                         let stream = stream.as_mut().ok_or_else(missing)?;
 
                         stream.write_all(&pieces).await?;
 
-                        answer.reply(SmtpOutput::Write(Ok(())));
+                        answer.reply(SmtpOutput::Net(NetOutput::Write(Ok(()))));
+                    }
+                    SmtpYield::Net(NetYield::Close(_)) => {
+                        stream = None;
+                        answer.reply(SmtpOutput::Net(NetOutput::Close(Ok(()))));
                     }
                 },
                 PumpState::Complete(output) => break output,
@@ -206,7 +210,7 @@ impl SmtpClientAsync for SmtpClientTokio {
                         request: ask,
                         mut answer,
                     } => match ask {
-                        SmtpYield::Read((handle, _)) => {
+                        SmtpYield::Net(NetYield::Read((handle, _))) => {
                             let spare = match answer.spare(handle) {
                                 Ok(spare) => spare,
                                 Err(err) => {
@@ -220,12 +224,21 @@ impl SmtpClientAsync for SmtpClientTokio {
                                 Err(err) => answer.fail::<NetRead>(NetError::failed(err)),
                             }
                         }
-                        SmtpYield::Write((_, bytes)) => {
+                        SmtpYield::Net(NetYield::Write((_, bytes))) => {
                             let written = self.stream.write_all(&bytes).await;
-                            answer.reply(SmtpOutput::Write(written.map_err(NetError::failed)));
+                            answer.reply(SmtpOutput::Net(NetOutput::Write(
+                                written.map_err(NetError::failed),
+                            )));
                         }
-                        SmtpYield::Connect(_) => answer.fail::<NetConnect>(other_transport()),
-                        SmtpYield::TlsUpgrade(_) => answer.fail::<NetTlsUpgrade>(other_transport()),
+                        SmtpYield::Net(NetYield::Connect(_)) => {
+                            answer.fail::<NetConnect>(other_transport())
+                        }
+                        SmtpYield::Net(NetYield::TlsUpgrade(_)) => {
+                            answer.fail::<NetTlsUpgrade>(other_transport())
+                        }
+                        SmtpYield::Net(NetYield::Close(_)) => {
+                            answer.fail::<NetClose>(other_transport())
+                        }
                     },
                     PumpState::Complete(output) => break output,
                 }

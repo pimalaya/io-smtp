@@ -778,12 +778,14 @@ mod client {
                         request: ask,
                         mut answer,
                     } => match ask {
-                        SmtpYield::Connect(_) => answer.reply(SmtpOutput::Connect(Ok(Handle(0)))),
-                        SmtpYield::Write((_, pieces)) => {
-                            to_server(server, &pieces);
-                            answer.reply(SmtpOutput::Write(Ok(())));
+                        SmtpYield::Net(NetYield::Connect(_)) => {
+                            answer.reply(SmtpOutput::Net(NetOutput::Connect(Ok(Handle(0)))))
                         }
-                        SmtpYield::Read((handle, _)) => {
+                        SmtpYield::Net(NetYield::Write((_, pieces))) => {
+                            to_server(server, &pieces);
+                            answer.reply(SmtpOutput::Net(NetOutput::Write(Ok(()))));
+                        }
+                        SmtpYield::Net(NetYield::Read((handle, _))) => {
                             if self.pending.is_empty() {
                                 self.pending = to_client(server);
                             }
@@ -794,7 +796,8 @@ mod client {
                             self.pending.drain(..n);
                             answer.filled(handle, n);
                         }
-                        SmtpYield::TlsUpgrade(_) => panic!("unexpected TLS upgrade"),
+                        SmtpYield::Net(NetYield::TlsUpgrade(_)) => panic!("unexpected TLS upgrade"),
+                        SmtpYield::Net(NetYield::Close(_)) => panic!("unexpected close"),
                     },
                     PumpState::Complete(output) => break output,
                 }

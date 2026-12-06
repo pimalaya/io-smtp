@@ -17,7 +17,7 @@ This repository follows [Cairn](https://github.com/pimalaya/cairn): a living spe
 
 ## Feature matrix
 
-The crate splits by side: the wire-format types build in every shape, `client` (default) gates the client coroutines, `server` the server side, and `std` the std-blocking client on top of `client`. On top of the standard layered checks, io-smtp gates the SCRAM-SHA-256 mechanism behind the scram feature (it pulls the hmac, pbkdf2 and sha2 crates), so build both sides of that gate too. The feature pulls no randomness: the coroutine takes the client nonce with the credentials, and `rand` comes with the TLS features, whose `connect` draws a nonce the caller left empty.
+The crate splits by side: the wire-format types build in every shape, `client` (default) gates the client coroutines and the client traits, `server` the server side, and `std` the std-blocking client on top of `client`. On top of the standard layered checks, io-smtp gates the SCRAM-SHA-256 mechanism behind the scram feature (it pulls the hmac, pbkdf2 and sha2 crates), so build both sides of that gate too. The feature pulls no randomness: the coroutine takes the client nonce with the credentials, and `rand` comes with the TLS features, whose `connect` draws a nonce the caller left empty.
 
 ```sh
 cargo build --no-default-features                           # types only

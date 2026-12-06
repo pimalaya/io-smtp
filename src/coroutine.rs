@@ -7,7 +7,8 @@
 //! [`SmtpSessionIo`], so it runs over any vocabulary holding the network
 //! requests it asks: [`Smtp`] for a host speaking SMTP only, or an
 //! application's own vocabulary declared with
-//! [`vocab!`](io_free::vocab!).
+//! [`vocab!`](io_free::vocab!). [`Smtp`] embeds io-free's whole network
+//! group, which pimalaya-stream's `NetHost::answer` answers in one arm.
 //!
 //! Each vocabulary they run over compiles a copy of them, in the crate
 //! picking it: driving SMTP over [`Smtp`] (as the blocking client does) and
@@ -17,24 +18,21 @@
 //! that cost:
 //!
 //! ```
+//! # #[cfg(feature = "client")]
+//! # mod example {
 //! use core::{future::Future, pin::Pin};
 //!
-//! use io_smtp::coroutine::Smtp;
+//! use io_smtp::coroutine::{Smtp, SmtpYield};
 //! use io_free::{
 //!     buffer::ReadBuffer,
 //!     io::Io,
-//!     net::{NetClose, NetConnect, NetRead, NetTlsUpgrade, NetWrite},
 //!     pump::{Pump, PumpState},
 //!     vocab,
 //! };
 //!
 //! vocab! {
 //!     App, AppYield, AppOutput {
-//!         Read(NetRead),
-//!         Write(NetWrite),
-//!         Connect(NetConnect),
-//!         TlsUpgrade(NetTlsUpgrade),
-//!         Close(NetClose),
+//!         Net(group io_free::net_group),
 //!     }
 //! }
 //!
@@ -52,7 +50,10 @@
 //!
 //!     let output = loop {
 //!         match pump.resume() {
-//!             PumpState::Yielded { request: ask, answer } => {
+//!             PumpState::Yielded {
+//!                 request: SmtpYield::Net(ask),
+//!                 answer,
+//!             } => {
 //!                 ask.forward(io, answer).await;
 //!             }
 //!             PumpState::Complete(output) => break output,
@@ -61,6 +62,7 @@
 //!
 //!     output
 //! }
+//! # }
 //! # fn main() {}
 //! ```
 //!
@@ -74,6 +76,7 @@
 #[cfg(all(test, feature = "client"))]
 pub(crate) mod script;
 
+#[cfg(feature = "client")]
 use io_free::{
     net::{NetConnect, NetRead, NetTlsUpgrade, NetWrite},
     vocab,
@@ -90,20 +93,22 @@ pub enum SmtpCoroutineState<Y, R> {
 }
 
 /// What every SMTP command consumes.
+#[cfg(feature = "client")]
 pub trait SmtpIo: Yields<NetRead> + Yields<NetWrite> {}
 
+#[cfg(feature = "client")]
 impl<V: Yields<NetRead> + Yields<NetWrite>> SmtpIo for V {}
 
 /// What opening an SMTP session consumes.
+#[cfg(feature = "client")]
 pub trait SmtpSessionIo: SmtpIo + Yields<NetConnect> + Yields<NetTlsUpgrade> {}
 
+#[cfg(feature = "client")]
 impl<V: SmtpIo + Yields<NetConnect> + Yields<NetTlsUpgrade>> SmtpSessionIo for V {}
 
+#[cfg(feature = "client")]
 vocab! {
     Smtp, SmtpYield, SmtpOutput {
-        Read(NetRead),
-        Write(NetWrite),
-        Connect(NetConnect),
-        TlsUpgrade(NetTlsUpgrade),
+        Net(group io_free::net_group),
     }
 }

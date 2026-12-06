@@ -28,7 +28,7 @@ This library is composed of 3 feature-gated layers:
 - **Authentication**: the PLAIN, LOGIN, ANONYMOUS, XOAUTH2, OAUTHBEARER and SCRAM-SHA-256 mechanisms, with or without inline initial response.
 - **Delivery status notifications**: ask the server to report successful, failed or delayed delivery, per recipient.
 - **Server limits and diagnostics**: declared maximum message size and enhanced status codes.
-- **Light client**: a standard, blocking client wrapping a stream you opened and secured yourself.
+- **Client traits** (requires `client` feature, enabled by default): `SmtpClient` and `SmtpClientAsync` carry every command over one `run` method an application implements on its own host.
 - **Full client** (requires `std` feature, enabled by default): TCP, unix sockets, implicit TLS and STARTTLS, answered by [pimalaya-stream](https://crates.io/crates/pimalaya-stream). The application picks the TLS provider on its own pimalaya-stream dependency:
   - [Rustls](https://crates.io/crates/rustls) with ring crypto (`pimalaya-stream/rustls-ring`)
   - [Rustls](https://crates.io/crates/rustls) with aws crypto (`pimalaya-stream/rustls-aws`)

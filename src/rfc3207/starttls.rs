@@ -19,7 +19,7 @@
 //! use io_free::{
 //!     buffer::ReadBuffer,
 //!     io::Io,
-//!     net::Handle,
+//!     net::{Handle, NetOutput, NetYield},
 //!     pump::{Pump, PumpState},
 //! };
 //!
@@ -34,11 +34,11 @@
 //!     match pump.resume() {
 //!         PumpState::Yielded { request: ask, mut answer } => {
 //!             match ask {
-//!                 SmtpYield::Write((_, bytes)) => {
+//!                 SmtpYield::Net(NetYield::Write((_, bytes))) => {
 //!                     stream.write_all(&bytes).unwrap();
-//!                     answer.reply(SmtpOutput::Write(Ok(())));
+//!                     answer.reply(SmtpOutput::Net(NetOutput::Write(Ok(()))));
 //!                 }
-//!                 SmtpYield::Read((handle, _)) => {
+//!                 SmtpYield::Net(NetYield::Read((handle, _))) => {
 //!                     let spare = answer.spare(handle).unwrap();
 //!                     let n = stream.read(spare).unwrap();
 //!                     answer.filled(handle, n);
@@ -151,24 +151,17 @@ pub async fn smtp_start_tls<V: SmtpIo>(io: Io<V>, handle: Handle) -> Result<(), 
 
 #[cfg(test)]
 mod tests {
-    use core::pin::pin;
-
-    use alloc::vec::Vec;
+    use alloc::{vec, vec::Vec};
 
     use crate::{
         coroutine::{
-            Smtp, SmtpOutput, SmtpYield,
-            script::{HANDLE, Step::*, script},
+            Smtp,
+            script::{HANDLE, Step::*, run, script},
         },
         rfc3207::starttls::*,
         send::{SMTP_MAX_REPLY_LEN, SmtpCommandSendError},
     };
-    use io_free::{
-        buffer::{HostBuffers, ReadBuffer},
-        io::Io,
-        net::NetError,
-        pump::{Pump, PumpState},
-    };
+    use io_free::{io::Io, net::NetError};
 
     #[test]
     fn ready_reply_succeeds() {
@@ -285,40 +278,13 @@ mod tests {
     }
 
     /// Runs STARTTLS over `reads`, returning its output and the bytes it
-    /// left unread in the host's buffer, which the scripted host does not
-    /// expose.
+    /// left unread in the host's buffer.
     fn starttls_over(reads: &[&[u8]]) -> (Result<(), SmtpStartTlsError>, Vec<u8>) {
-        let coroutine = pin!(smtp_start_tls(Io::<Smtp>::new(), HANDLE));
-        let mut pump = Pump::<Smtp, _, _>::new(coroutine, ReadBuffer::new(64, 1024 * 1024));
-        let mut reads = reads.iter();
+        let mut steps = vec![Write(b"STARTTLS\r\n")];
+        steps.extend(reads.iter().map(|bytes| Read(bytes)));
 
-        let output = loop {
-            match pump.resume() {
-                PumpState::Yielded {
-                    request: ask,
-                    mut answer,
-                } => match ask {
-                    SmtpYield::Write((_, pieces)) => {
-                        assert_eq!(pieces, b"STARTTLS\r\n");
-                        answer.reply(SmtpOutput::Write(Ok(())));
-                    }
-                    SmtpYield::Read((handle, _)) => {
-                        let bytes = reads.next().expect("unexpected read");
-                        let spare = answer.spare(handle).expect("read buffer full");
-                        spare[..bytes.len()].copy_from_slice(bytes);
-                        answer.filled(handle, bytes.len());
-                    }
-                    _ => panic!("STARTTLS only reads and writes"),
-                },
-                PumpState::Complete(output) => break output,
-            }
-        };
-
-        assert!(reads.next().is_none(), "reads never asked");
-
-        let output = output;
-        let unread = pump.buffers().view(HANDLE).data().to_vec();
-        (output, unread)
+        let run = run(smtp_start_tls(Io::<Smtp>::new(), HANDLE), &steps);
+        (run.output, run.unread)
     }
 
     #[test]

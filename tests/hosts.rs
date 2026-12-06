@@ -18,7 +18,7 @@ use std::{
 
 use io_free::{
     buffer::ReadBuffer,
-    net::{Handle, NetConnect, NetError, NetRead, NetTlsUpgrade},
+    net::{Handle, NetClose, NetConnect, NetError, NetOutput, NetRead, NetTlsUpgrade, NetYield},
     pump::{Pump, PumpState},
 };
 use io_smtp::{
@@ -257,7 +257,7 @@ impl SmtpClientAsync for SmtpClientTokio {
                         request: ask,
                         mut answer,
                     } => match ask {
-                        SmtpYield::Read((handle, _)) => {
+                        SmtpYield::Net(NetYield::Read((handle, _))) => {
                             let spare = match answer.spare(handle) {
                                 Ok(spare) => spare,
                                 Err(err) => {
@@ -271,12 +271,21 @@ impl SmtpClientAsync for SmtpClientTokio {
                                 Err(err) => answer.fail::<NetRead>(NetError::failed(err)),
                             }
                         }
-                        SmtpYield::Write((_, bytes)) => {
+                        SmtpYield::Net(NetYield::Write((_, bytes))) => {
                             let written = self.stream.write_all(&bytes).await;
-                            answer.reply(SmtpOutput::Write(written.map_err(NetError::failed)));
+                            answer.reply(SmtpOutput::Net(NetOutput::Write(
+                                written.map_err(NetError::failed),
+                            )));
                         }
-                        SmtpYield::Connect(_) => answer.fail::<NetConnect>(other_transport()),
-                        SmtpYield::TlsUpgrade(_) => answer.fail::<NetTlsUpgrade>(other_transport()),
+                        SmtpYield::Net(NetYield::Connect(_)) => {
+                            answer.fail::<NetConnect>(other_transport())
+                        }
+                        SmtpYield::Net(NetYield::TlsUpgrade(_)) => {
+                            answer.fail::<NetTlsUpgrade>(other_transport())
+                        }
+                        SmtpYield::Net(NetYield::Close(_)) => {
+                            answer.fail::<NetClose>(other_transport())
+                        }
                     },
                     PumpState::Complete(output) => break output,
                 }
@@ -398,19 +407,26 @@ impl Tracked {
                     request: ask,
                     mut answer,
                 } => match ask {
-                    SmtpYield::Read((handle, _)) => {
+                    SmtpYield::Net(NetYield::Read((handle, _))) => {
                         self.asked.push(handle);
                         let reply = b"250 ok\r\n";
                         let spare = answer.spare(handle).unwrap();
                         spare[..reply.len()].copy_from_slice(reply);
                         answer.filled(handle, reply.len());
                     }
-                    SmtpYield::Write((handle, _)) => {
+                    SmtpYield::Net(NetYield::Write((handle, _))) => {
                         self.asked.push(handle);
-                        answer.reply(SmtpOutput::Write(Ok(())));
+                        answer.reply(SmtpOutput::Net(NetOutput::Write(Ok(()))));
                     }
-                    SmtpYield::Connect(_) => answer.fail::<NetConnect>(other_transport()),
-                    SmtpYield::TlsUpgrade(_) => answer.fail::<NetTlsUpgrade>(other_transport()),
+                    SmtpYield::Net(NetYield::Connect(_)) => {
+                        answer.fail::<NetConnect>(other_transport())
+                    }
+                    SmtpYield::Net(NetYield::TlsUpgrade(_)) => {
+                        answer.fail::<NetTlsUpgrade>(other_transport())
+                    }
+                    SmtpYield::Net(NetYield::Close(_)) => {
+                        answer.fail::<NetClose>(other_transport())
+                    }
                 },
                 PumpState::Complete(output) => break output,
             }
@@ -684,7 +700,7 @@ fn defaults_follow_the_scheme() {
 fn the_connection_is_lost_mid_reply_only() {
     use io_smtp::{
         message::SmtpMessageSendError,
-        rfc4954::auth_data::SmtpAuthChallengeError,
+        rfc4954::{auth_data::SmtpAuthChallengeError, authenticate::SmtpAuthenticateError},
         rfc5321::{data::SmtpDataError, greeting::SmtpGreetingGetError},
         sasl::auth_login::SmtpAuthLoginError,
         session::SmtpSessionOpenError,
@@ -709,9 +725,9 @@ fn the_connection_is_lost_mid_reply_only() {
         ))),
         SmtpClientError::SessionOpen(SmtpSessionOpenError::StartTlsInjection),
         SmtpClientError::StartTls(SmtpStartTlsError::Injection),
-        SmtpClientError::AuthLogin(SmtpAuthLoginError::Challenge(
+        SmtpClientError::Authenticate(SmtpAuthenticateError::Login(SmtpAuthLoginError::Challenge(
             SmtpAuthChallengeError::Base64,
-        )),
+        ))),
         SmtpClientError::Transport("gone".into()),
         SmtpClientError::ConnectionLost,
     ];
@@ -734,10 +750,10 @@ fn the_connection_is_lost_mid_reply_only() {
             },
         )),
         SmtpClientError::SessionOpen(SmtpSessionOpenError::StartTlsOverTls),
-        SmtpClientError::AuthLogin(SmtpAuthLoginError::Rejected {
+        SmtpClientError::Authenticate(SmtpAuthenticateError::Login(SmtpAuthLoginError::Rejected {
             code: 535,
             message: String::from("no"),
-        }),
+        })),
         SmtpClientError::AlpnConflict {
             tls: Vec::new(),
             session: Vec::new(),
@@ -851,6 +867,71 @@ mod connect {
 
         assert_eq!(server.join().unwrap(), ["EHLO localhost", "QUIT"]);
         let _ = fs::remove_file(path);
+    }
+
+    /// The std client holds the settings of network profile 0 only: session
+    /// options naming another fail the connect before any socket opens.
+    #[test]
+    fn a_profile_other_than_the_default_fails_the_connect_unopened() {
+        use io_free::net::NetProfile;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let url = Url::parse(&format!("smtp://127.0.0.1:{port}")).unwrap();
+        let opts = SmtpClientStdConnectOptions {
+            session: SmtpSessionOpenOptions {
+                profile: NetProfile(3),
+                ..Default::default()
+            },
+            ..options(None)
+        };
+        let err = SmtpClientStd::connect(&url, domain(), opts).unwrap_err();
+
+        assert!(
+            matches!(err, SmtpClientError::ProfileUnsupported(NetProfile(3))),
+            "{err:?}"
+        );
+        assert_eq!(
+            err.to_string(),
+            "SMTP network profile 3 unsupported: the std client connects with profile 0 only"
+        );
+        assert!(!err.is_connection_lost());
+
+        let accepted = listener.accept().map(drop);
+        assert!(
+            matches!(&accepted, Err(err) if err.kind() == std::io::ErrorKind::WouldBlock),
+            "{accepted:?}"
+        );
+    }
+
+    /// The vocabulary embeds io-free's whole network group, so the host
+    /// answers a close as it answers the commands, and the stream is gone
+    /// for the next one.
+    #[test]
+    fn a_connected_client_closes_its_stream_through_run() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            talk(stream.try_clone().unwrap(), stream)
+        });
+
+        let url = Url::parse(&format!("smtp://127.0.0.1:{port}")).unwrap();
+        let (mut client, _) = SmtpClientStd::connect(&url, domain(), options(None)).unwrap();
+        let handle = client.handle();
+
+        client
+            .run(async move {
+                let close = IO.close(handle).await;
+                close.map_err(SmtpSessionOpenError::from)
+            })
+            .unwrap();
+        assert_eq!(server.join().unwrap(), ["EHLO localhost"]);
+
+        let err = client.noop().unwrap_err();
+        assert!(err.is_connection_lost(), "{err:?}");
     }
 
     /// A read asking a timeout gets it from the client's host: against a

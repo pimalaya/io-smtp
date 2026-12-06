@@ -13,7 +13,7 @@
 //! use io_free::{
 //!     buffer::ReadBuffer,
 //!     io::Io,
-//!     net::Handle,
+//!     net::{Handle, NetYield},
 //!     pump::{Pump, PumpState},
 //! };
 //!
@@ -28,7 +28,7 @@
 //!     match pump.resume() {
 //!         PumpState::Yielded { request: ask, mut answer } => {
 //!             match ask {
-//!                 SmtpYield::Read((handle, _)) => {
+//!                 SmtpYield::Net(NetYield::Read((handle, _))) => {
 //!                     let spare = answer.spare(handle).unwrap();
 //!                     let n = stream.read(spare).unwrap();
 //!                     answer.filled(handle, n);

@@ -109,16 +109,16 @@ fn drive<S: Read + Write, F: Future>(
                 request: ask,
                 mut answer,
             } => match ask {
-                SmtpYield::Read((handle, _)) => {
+                SmtpYield::Net(NetYield::Read((handle, _))) => {
                     let spare = answer.spare(handle).expect("read buffer");
                     let n = stream.read(spare).expect("read");
                     answer.filled(handle, n);
                 }
-                SmtpYield::Write((_, pieces)) => {
+                SmtpYield::Net(NetYield::Write((_, pieces))) => {
                     stream.write_all(&pieces).expect("write");
                     stream.flush().expect("flush");
 
-                    answer.reply(SmtpOutput::Write(Ok(())));
+                    answer.reply(SmtpOutput::Net(NetOutput::Write(Ok(()))));
                 }
                 _ => panic!("unexpected transport request"),
             },

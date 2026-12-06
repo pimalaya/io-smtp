@@ -35,7 +35,7 @@ async fn relay<F: Future, B: HostBuffers>(inner: Pin<&mut F>, buffer: B) -> F::O
     loop {
         match pump.resume() {
             PumpState::Yielded {
-                request: ask,
+                request: SmtpYield::Net(ask),
                 answer,
             } => {
                 ask.forward(IO, answer).await;
@@ -56,12 +56,12 @@ async fn xor<F: Future>(inner: Pin<&mut F>, key: u8) -> F::Output {
                 request: ask,
                 mut answer,
             } => match ask {
-                SmtpYield::Write((handle, bytes)) => {
+                SmtpYield::Net(NetYield::Write((handle, bytes))) => {
                     let bytes: Vec<u8> = bytes.iter().map(|byte| byte ^ key).collect();
                     let written = IO.write(handle, &[&bytes]).await;
-                    answer.reply(SmtpOutput::Write(written));
+                    answer.reply(SmtpOutput::Net(NetOutput::Write(written)));
                 }
-                SmtpYield::Read((handle, timeout)) => {
+                SmtpYield::Net(NetYield::Read((handle, timeout))) => {
                     let decipher = |mut view: ReadView<'_>| {
                         let data = view.data();
                         let spare = answer.spare(handle)?;
@@ -90,7 +90,7 @@ async fn xor<F: Future>(inner: Pin<&mut F>, key: u8) -> F::Output {
                         Err(err) => answer.fail::<NetRead>(err),
                     }
                 }
-                ask => ask.forward(IO, answer).await,
+                SmtpYield::Net(ask) => ask.forward(IO, answer).await,
             },
             PumpState::Complete(output) => break output,
         }
@@ -170,23 +170,23 @@ fn serve<F: Future>(
                 request: ask,
                 mut answer,
             } => match ask {
-                SmtpYield::Connect(_) => {
+                SmtpYield::Net(NetYield::Connect(_)) => {
                     outbox.extend_from_slice(b"220 localhost ESMTP\r\n");
-                    answer.reply(SmtpOutput::Connect(Ok(Handle(0))));
+                    answer.reply(SmtpOutput::Net(NetOutput::Connect(Ok(Handle(0)))));
                 }
-                SmtpYield::TlsUpgrade(_) if outbox.is_empty() => {
+                SmtpYield::Net(NetYield::TlsUpgrade(_)) if outbox.is_empty() => {
                     seen.upgrades += 1;
-                    answer.reply(SmtpOutput::TlsUpgrade(Ok(())));
+                    answer.reply(SmtpOutput::Net(NetOutput::TlsUpgrade(Ok(()))));
                 }
-                SmtpYield::TlsUpgrade(_) => {
+                SmtpYield::Net(NetYield::TlsUpgrade(_)) => {
                     let err = std::io::Error::other("plaintext read as a TLS record");
                     answer.fail::<NetTlsUpgrade>(NetError::failed(err));
                 }
-                SmtpYield::Read(_) if outbox.is_empty() => {
+                SmtpYield::Net(NetYield::Read(_)) if outbox.is_empty() => {
                     seen.stalled += 1;
                     answer.fail::<NetRead>(NetError::Interrupted);
                 }
-                SmtpYield::Read((handle, _)) => {
+                SmtpYield::Net(NetYield::Read((handle, _))) => {
                     let spare = answer.spare(handle).unwrap();
                     let n = chunk.min(outbox.len()).min(spare.len());
 
@@ -196,7 +196,7 @@ fn serve<F: Future>(
 
                     answer.filled(handle, n);
                 }
-                SmtpYield::Write((_, bytes)) => {
+                SmtpYield::Net(NetYield::Write((_, bytes))) => {
                     inbox.extend(bytes.iter().map(|byte| byte ^ key));
 
                     while let Some(end) = inbox.windows(2).position(|w| w == b"\r\n") {
@@ -225,7 +225,10 @@ fn serve<F: Future>(
                         outbox.extend_from_slice(reply);
                     }
 
-                    answer.reply(SmtpOutput::Write(Ok(())));
+                    answer.reply(SmtpOutput::Net(NetOutput::Write(Ok(()))));
+                }
+                SmtpYield::Net(NetYield::Close(_)) => {
+                    answer.reply(SmtpOutput::Net(NetOutput::Close(Ok(()))));
                 }
             },
             PumpState::Complete(output) => break output,
