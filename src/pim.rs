@@ -162,7 +162,7 @@ pim_impl! {
 /// A failed send closes the session: the next submission opens another.
 async fn smtp_pim_submit<S: PimSecret<V>, V: SmtpPimVocab>(
     backend: &mut SmtpPimBackend<S, V>,
-    params: &PimMailSubmitParams,
+    params: &PimMailSubmitParams<'_>,
 ) -> Result<PimMailSubmitOutput, PimError> {
     let from = SmtpReversePath::SmtpMailbox(smtp_pim_mailbox(&params.from)?);
     let mut to = Vec::with_capacity(params.rcpts.len());
@@ -175,7 +175,7 @@ async fn smtp_pim_submit<S: PimSecret<V>, V: SmtpPimVocab>(
     let opts = SmtpMessageSendOptions::default();
 
     debug!("send message");
-    let sent = smtp_message_send(io, session.handle, &from, &to, &params.message, &opts).await;
+    let sent = smtp_message_send(io, session.handle, &from, &to, params.message, &opts).await;
 
     if let Err(err) = sent {
         let _ = io.close(session.handle).await;

@@ -260,11 +260,15 @@ fn backend_with(addr: SocketAddr, sasl: SmtpPimSasl<AppSecret>) -> AppBackend {
     }))
 }
 
-fn message(n: usize) -> PimMailSendParams {
+fn body(n: usize) -> Vec<u8> {
+    format!("Subject: {n}\r\n\r\nHello.\r\n").into_bytes()
+}
+
+fn message(n: usize, body: &[u8]) -> PimMailSendParams<'_> {
     PimMailSendParams {
         from: String::from("alice@localhost"),
         rcpts: vec![format!("bob{n}@localhost")],
-        message: format!("Subject: {n}\r\n\r\nHello.\r\n").into_bytes(),
+        message: body,
         copy: None,
     }
 }
@@ -321,7 +325,10 @@ impl Host {
     }
 
     fn send(&mut self, backend: &mut AppBackend, n: usize) -> Result<PimMailSendOutput, PimError> {
-        self.run(pim_mail_send(slice::from_mut(backend), &message(n)))
+        self.run(pim_mail_send(
+            slice::from_mut(backend),
+            &message(n, &body(n)),
+        ))
     }
 }
 
@@ -345,7 +352,7 @@ fn two_submissions_share_one_session_and_one_password_run() {
 
     let sent = host.run(assert_send(pim_mail_send(
         slice::from_mut(&mut backend),
-        &message(1),
+        &message(1, &body(1)),
     )));
     assert!(matches!(sent, Ok(PimMailSendOutput::Sent)));
     assert!(matches!(
