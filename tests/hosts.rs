@@ -576,20 +576,25 @@ fn conflicting_alpn_lists_fail_before_connecting() {
 }
 
 /// Plaintext sent past the 220 reply to STARTTLS fails the command and
-/// stays in the client's buffer, which outlives the command: an upgrade
-/// asked next on the client's stream is refused for those bytes before its
-/// host sees it, so none passes for a byte read over TLS.
+/// loses the connection, so the client refuses the upgrade asked next on
+/// its stream. The bytes stay in the client's buffer, which outlives the
+/// command: an upgrade asked after them, in the same run, is refused for
+/// those bytes before its host sees it, so none passes for a byte read
+/// over TLS.
 #[test]
 fn starttls_plaintext_blocks_the_upgrade_after_it() {
     use io_free::net::TlsUpgradeUnread;
-    use io_smtp::{client::IO, session::SmtpSessionOpenError};
+    use io_smtp::{client::IO, rfc3207::starttls::smtp_start_tls, session::SmtpSessionOpenError};
 
-    let addr = serve_then(|_, reader, writer| {
-        let mut line = String::new();
-        reader.read_line(&mut line).unwrap();
-        writer.write_all(b"220 ready\r\n500 injected\r\n").unwrap();
-    });
-    let mut client = connect(addr, domain());
+    fn serve_injection() -> SocketAddr {
+        serve_then(|_, reader, writer| {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            writer.write_all(b"220 ready\r\n500 injected\r\n").unwrap();
+        })
+    }
+
+    let mut client = connect(serve_injection(), domain());
     let err = client.starttls().unwrap_err();
 
     assert!(
@@ -599,6 +604,25 @@ fn starttls_plaintext_blocks_the_upgrade_after_it() {
 
     let handle = client.handle();
     let upgrade = async move {
+        let upgraded = IO.tls_upgrade(handle, "localhost".into(), Vec::new()).await;
+        upgraded.map_err(SmtpSessionOpenError::from)
+    };
+
+    let refused = client.run(upgrade);
+    assert!(
+        matches!(refused, Err(SmtpClientError::ConnectionLost)),
+        "{refused:?}"
+    );
+
+    let mut client = connect(serve_injection(), domain());
+    let handle = client.handle();
+    let upgrade = async move {
+        let injection = smtp_start_tls(IO, handle).await;
+        assert!(
+            matches!(injection, Err(SmtpStartTlsError::Injection)),
+            "expected a STARTTLS injection, got {injection:?}"
+        );
+
         let upgraded = IO.tls_upgrade(handle, "localhost".into(), Vec::new()).await;
         upgraded.map_err(SmtpSessionOpenError::from)
     };
@@ -654,6 +678,77 @@ fn defaults_follow_the_scheme() {
     assert_eq!(SmtpClientStd::default_port("unix"), 25);
 }
 
+/// Only a failure that may leave a reply, or part of one, on the stream
+/// loses the connection: a refusal read whole does not.
+#[test]
+fn the_connection_is_lost_mid_reply_only() {
+    use io_smtp::{
+        message::SmtpMessageSendError,
+        rfc4954::auth_data::SmtpAuthChallengeError,
+        rfc5321::{data::SmtpDataError, greeting::SmtpGreetingGetError},
+        sasl::auth_login::SmtpAuthLoginError,
+        session::SmtpSessionOpenError,
+    };
+
+    let refused = || SmtpNoopError::Rejected {
+        code: 550,
+        message: String::from("no"),
+    };
+
+    let lost = [
+        SmtpClientError::Noop(SmtpNoopError::Send(SmtpCommandSendError::Eof)),
+        SmtpClientError::Noop(SmtpNoopError::Send(SmtpCommandSendError::Net(
+            NetError::TimedOut,
+        ))),
+        SmtpClientError::Data(SmtpDataError::Unconfirmed(SmtpCommandSendError::Eof)),
+        SmtpClientError::MessageSend(SmtpMessageSendError::Data(SmtpDataError::Send(
+            SmtpCommandSendError::TooLarge(1),
+        ))),
+        SmtpClientError::SessionOpen(SmtpSessionOpenError::Greeting(SmtpGreetingGetError::Net(
+            NetError::TimedOut,
+        ))),
+        SmtpClientError::SessionOpen(SmtpSessionOpenError::StartTlsInjection),
+        SmtpClientError::StartTls(SmtpStartTlsError::Injection),
+        SmtpClientError::AuthLogin(SmtpAuthLoginError::Challenge(
+            SmtpAuthChallengeError::Base64,
+        )),
+        SmtpClientError::Transport("gone".into()),
+        SmtpClientError::ConnectionLost,
+    ];
+
+    for err in lost {
+        assert!(err.is_connection_lost(), "{err:?}");
+    }
+
+    let kept = [
+        SmtpClientError::Noop(refused()),
+        SmtpClientError::Data(SmtpDataError::BodyRejected {
+            code: 554,
+            message: String::from("no"),
+        }),
+        SmtpClientError::MessageSend(SmtpMessageSendError::NoRecipient(Vec::new())),
+        SmtpClientError::SessionOpen(SmtpSessionOpenError::Greeting(
+            SmtpGreetingGetError::Rejected {
+                code: 554,
+                message: String::from("no"),
+            },
+        )),
+        SmtpClientError::SessionOpen(SmtpSessionOpenError::StartTlsOverTls),
+        SmtpClientError::AuthLogin(SmtpAuthLoginError::Rejected {
+            code: 535,
+            message: String::from("no"),
+        }),
+        SmtpClientError::AlpnConflict {
+            tls: Vec::new(),
+            session: Vec::new(),
+        },
+    ];
+
+    for err in kept {
+        assert!(!err.is_connection_lost(), "{err:?}");
+    }
+}
+
 mod connect {
     use std::{
         env,
@@ -670,6 +765,7 @@ mod connect {
     use io_sasl::mechanism::Sasl;
     use io_smtp::{
         client::{IO, SmtpClient, SmtpClientError, SmtpClientStd, SmtpClientStdConnectOptions},
+        rfc5321::greeting::SmtpGreetingGetError,
         session::{SmtpSessionOpenError, SmtpSessionOpenOptions},
     };
     use pimalaya_stream::{
@@ -962,6 +1058,126 @@ mod connect {
             );
             server.join().unwrap();
         }
+    }
+
+    /// The read deadline the deadline tests give a client.
+    const DEADLINE: std::time::Duration = std::time::Duration::from_millis(200);
+
+    /// Runs `f` on its own thread and gives what it answered and how long
+    /// it took, failing the test when it is still running 10 s later.
+    fn within<T: Send + 'static>(
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> (T, std::time::Duration) {
+        use std::{sync::mpsc, time::Instant};
+
+        let (done, wait) = mpsc::channel();
+        let start = Instant::now();
+
+        thread::spawn(move || {
+            let _ = done.send(f());
+        });
+
+        match wait.recv_timeout(std::time::Duration::from_secs(10)) {
+            Ok(out) => (out, start.elapsed()),
+            Err(_) => panic!("still blocked 10 s past a read deadline of {DEADLINE:?}"),
+        }
+    }
+
+    /// Options connecting directly with a read deadline of [`DEADLINE`].
+    fn bounded() -> SmtpClientStdConnectOptions {
+        SmtpClientStdConnectOptions {
+            proxy: Proxy::None,
+            read_timeout: Some(DEADLINE),
+            ..Default::default()
+        }
+    }
+
+    /// A server accepting the connection and never greeting fails the
+    /// connect at the read deadline, the connection lost.
+    #[test]
+    fn a_silent_server_fails_the_connect_at_its_read_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            thread::sleep(std::time::Duration::from_secs(12));
+            drop(stream);
+        });
+
+        let url = Url::parse(&format!("smtp://127.0.0.1:{port}")).unwrap();
+        let (connect, elapsed) =
+            within(move || SmtpClientStd::connect(&url, domain(), bounded()).map(|(_, caps)| caps));
+
+        let err = connect.unwrap_err();
+        let SmtpClientError::SessionOpen(SmtpSessionOpenError::Greeting(greeting)) = &err else {
+            panic!("expected a greeting failure, got {err:?}");
+        };
+        assert!(
+            matches!(greeting, SmtpGreetingGetError::Net(NetError::TimedOut)),
+            "{greeting:?}"
+        );
+        assert!(err.is_connection_lost(), "{err:?}");
+        assert!(elapsed >= DEADLINE, "{elapsed:?}");
+        drop(server);
+    }
+
+    /// A server going silent after a command fails it at the read
+    /// deadline; the next command is refused unwritten, though the late
+    /// reply came in the meantime and would have answered it.
+    #[test]
+    fn a_command_after_a_lost_connection_is_refused_unwritten() {
+        use std::sync::mpsc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (timed_out, wait_timed_out) = mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut writer = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+
+            writer.write_all(b"220 localhost ESMTP\r\n").unwrap();
+            reader.read_line(&mut line).unwrap();
+            writer.write_all(b"250 localhost\r\n").unwrap();
+
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(line, "NOOP\r\n");
+
+            let _ = wait_timed_out.recv();
+            writer.write_all(b"250 late\r\n").unwrap();
+
+            let mut rest = Vec::new();
+            let _ = reader.read_to_end(&mut rest);
+            rest
+        });
+
+        let url = Url::parse(&format!("smtp://127.0.0.1:{port}")).unwrap();
+        let (mut client, _) = SmtpClientStd::connect(&url, domain(), bounded()).unwrap();
+
+        let ((noop, client), elapsed) = within(move || (client.noop(), client));
+        let mut client = client;
+        let err = noop.unwrap_err();
+        assert!(err.is_connection_lost(), "{err:?}");
+        assert!(elapsed >= DEADLINE, "{elapsed:?}");
+
+        timed_out.send(()).unwrap();
+        thread::sleep(std::time::Duration::from_millis(100));
+
+        let again = client.noop();
+        assert!(
+            matches!(again, Err(SmtpClientError::ConnectionLost)),
+            "{again:?}"
+        );
+
+        drop(client);
+        let rest = server.join().unwrap();
+        assert!(
+            rest.is_empty(),
+            "written after the connection was lost: {}",
+            String::from_utf8_lossy(&rest)
+        );
     }
 
     /// A refused connect fails with the stream's own error.

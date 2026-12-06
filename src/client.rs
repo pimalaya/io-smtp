@@ -33,6 +33,7 @@ use core::{
     fmt,
     future::Future,
     pin::{Pin, pin},
+    time::Duration,
 };
 
 use alloc::{borrow::Cow, boxed::Box, string::String, vec::Vec};
@@ -123,6 +124,11 @@ pub enum SmtpClientError {
     /// come back in its error; this variant is for failures outside any
     /// coroutine, such as a JNI upcall or a runtime-specific socket error.
     Transport(Box<dyn Error + Send + Sync>),
+    /// An earlier command lost the connection (see
+    /// [`is_connection_lost`](Self::is_connection_lost)), so this one was
+    /// refused unwritten: what is left of a reply on the stream would
+    /// answer it.
+    ConnectionLost,
 }
 
 impl fmt::Display for SmtpClientError {
@@ -153,6 +159,9 @@ impl fmt::Display for SmtpClientError {
                 "ALPN set in the TLS options as {tls:?} and in the session options as {session:?}"
             ),
             Self::Transport(err) => fmt::Display::fmt(err, f),
+            Self::ConnectionLost => {
+                f.write_str("SMTP connection lost: reconnect before sending a command")
+            }
         }
     }
 }
@@ -182,8 +191,150 @@ impl Error for SmtpClientError {
             Self::MessageSend(err) => err.source(),
             Self::AlpnConflict { .. } => None,
             Self::Transport(err) => err.source(),
+            Self::ConnectionLost => None,
         }
     }
+}
+
+impl SmtpClientError {
+    /// Whether the command left the stream out of step with the server,
+    /// so that no command may run on it again.
+    ///
+    /// SMTP has no tags: a reply is the one following its command. A
+    /// command failing after its write may leave the rest of its reply on
+    /// the stream, which would answer the next command. That is the case
+    /// of a network failure or a read deadline passed, the end of the
+    /// stream, a reply past [`SMTP_MAX_REPLY_LEN`] or that does not parse,
+    /// the DATA terminator sent with its reply failed
+    /// ([`SmtpDataError::Unconfirmed`]), a greeting or a STARTTLS reply
+    /// carrying more bytes, an AUTH exchange failing on a challenge or in
+    /// its mechanism (its cancellation's reply may be left unread), a
+    /// failure of the implementor's transport, and
+    /// [`ConnectionLost`](Self::ConnectionLost) itself.
+    ///
+    /// A refusal read whole loses nothing, and neither does a refusal
+    /// before any write. A refusal followed by a recovery the coroutine
+    /// sends itself (the `*` cancelling an AUTH LOGIN prompt, the RSET of
+    /// a message send) comes back as is even when that recovery failed,
+    /// so it is not seen here.
+    pub fn is_connection_lost(&self) -> bool {
+        match self {
+            Self::SmtpGreeting(err) => !matches!(err, SmtpGreetingGetError::Rejected { .. }),
+            Self::Ehlo(err) => ehlo_lost(err),
+            Self::Helo(err) => matches!(err, SmtpHeloError::Send(_)),
+            Self::StartTls(err) => start_tls_lost(err),
+            Self::AuthAnonymous(err) => err.lost(),
+            Self::AuthLogin(err) => err.lost(),
+            Self::AuthPlain(err) => err.lost(),
+            Self::AuthOAuthBearer(err) => err.lost(),
+            Self::AuthXOAuth2(err) => err.lost(),
+            #[cfg(feature = "scram")]
+            Self::AuthScramSha256(err) => err.lost(),
+            Self::SessionOpen(err) => session_open_lost(err),
+            Self::Mail(err) => matches!(err, SmtpMailError::Send(_)),
+            Self::Rcpt(err) => matches!(err, SmtpRcptError::Send(_)),
+            Self::Data(err) => data_lost(err),
+            Self::Noop(err) => matches!(err, SmtpNoopError::Send(_)),
+            Self::Raw(SmtpRawError::Send(_)) => true,
+            Self::Rset(err) => matches!(err, SmtpRsetError::Send(_)),
+            Self::Quit(err) => matches!(err, SmtpQuitError::Send(_)),
+            Self::MessageSend(err) => message_send_lost(err),
+            Self::AlpnConflict { .. } => false,
+            Self::Transport(_) | Self::ConnectionLost => true,
+        }
+    }
+}
+
+/// Whether an EHLO failure lost the connection: anything but a refusal
+/// read whole.
+fn ehlo_lost(err: &SmtpEhloError) -> bool {
+    !matches!(err, SmtpEhloError::Rejected { .. })
+}
+
+/// Whether a STARTTLS failure lost the connection: anything but a
+/// refusal read whole.
+fn start_tls_lost(err: &SmtpStartTlsError) -> bool {
+    !matches!(err, SmtpStartTlsError::Rejected { .. })
+}
+
+/// Whether a DATA failure lost the connection: anything but a refusal
+/// of the command or of the body, read whole.
+fn data_lost(err: &SmtpDataError) -> bool {
+    matches!(err, SmtpDataError::Send(_) | SmtpDataError::Unconfirmed(_))
+}
+
+/// Whether a message send lost the connection, step by step.
+fn message_send_lost(err: &SmtpMessageSendError) -> bool {
+    match err {
+        SmtpMessageSendError::MailFrom(err) => matches!(err, SmtpMailError::Send(_)),
+        SmtpMessageSendError::RcptTo { error, .. } => matches!(error, SmtpRcptError::Send(_)),
+        SmtpMessageSendError::NoRecipient(_) => false,
+        SmtpMessageSendError::Data(err) => data_lost(err),
+    }
+}
+
+/// Whether a session open lost the connection: a network failure, its
+/// steps by their own rule, and none of its refusals before a write.
+fn session_open_lost(err: &SmtpSessionOpenError) -> bool {
+    use SmtpSessionOpenError as Session;
+
+    match err {
+        Session::StartTlsOverTls | Session::StartTlsOverUnix | Session::UnsupportedMechanism(_) => {
+            false
+        }
+        #[cfg(feature = "url")]
+        Session::UrlMissingHost(_) | Session::UrlUnsupportedScheme(..) => false,
+        Session::StartTlsInjection | Session::Net(_) => true,
+        Session::Greeting(err) => !matches!(err, SmtpGreetingGetError::Rejected { .. }),
+        Session::Ehlo(err) => ehlo_lost(err),
+        Session::StartTls(err) => start_tls_lost(err),
+        Session::AuthAnonymous(err) => err.lost(),
+        Session::AuthLogin(err) => err.lost(),
+        Session::AuthPlain(err) => err.lost(),
+        Session::AuthOauthbearer(err) => err.lost(),
+        Session::AuthXoauth2(err) => err.lost(),
+        #[cfg(feature = "scram")]
+        Session::AuthScramSha256(err) => err.lost(),
+    }
+}
+
+/// The failure of an AUTH exchange, told apart for
+/// [`SmtpClientError::is_connection_lost`].
+trait SmtpAuthLost {
+    /// Whether the exchange lost the connection: anything but a refusal
+    /// read whole, or a success where a challenge was expected.
+    fn lost(&self) -> bool;
+}
+
+/// Implements [`SmtpAuthLost`] for AUTH errors whose refusals are the
+/// variants named.
+macro_rules! smtp_auth_lost {
+    ($($err:ty => $($refusal:ident)|+;)+) => {
+        $(
+            impl SmtpAuthLost for $err {
+                fn lost(&self) -> bool {
+                    match self {
+                        $(Self::$refusal { .. })|+ => false,
+                        Self::Ehlo(err) => ehlo_lost(err),
+                        _ => true,
+                    }
+                }
+            }
+        )+
+    };
+}
+
+smtp_auth_lost! {
+    SmtpAuthAnonymousError => Rejected | ExpectedContinuationRequest;
+    SmtpAuthLoginError => Rejected | ExpectedContinuationRequest;
+    SmtpAuthPlainError => Rejected | ExpectedContinuationRequest;
+    SmtpAuthOauthbearerError => Rejected | RejectedWithError | ExpectedContinuationRequest;
+    SmtpAuthXoauth2Error => Rejected | RejectedWithError | ExpectedContinuationRequest;
+}
+
+#[cfg(feature = "scram")]
+smtp_auth_lost! {
+    SmtpAuthScramSha256Error => Rejected;
 }
 
 impl From<SmtpGreetingGetError> for SmtpClientError {
@@ -332,10 +483,21 @@ macro_rules! smtp_client_commands {
         /// double) implements the same one method and gets the rest.
         ///
         /// The commands are coroutines over the [`Smtp`] vocabulary on
-        /// the stream [`handle`] names, [`HANDLE`] by default.
+        /// the stream [`handle`] names, [`HANDLE`] by default. They read
+        /// with no timeout, leaving the deadline to the implementation,
+        /// as [`SmtpClientStd`] does with its read timeout.
+        ///
+        /// SMTP has no tags, so a command failing after its write can
+        /// leave the rest of its reply on the stream, where it would
+        /// answer the next command. An implementation of [`run`] on its
+        /// own host must do what [`SmtpClientStd`] does: once a command
+        /// failed with an error whose [`is_connection_lost`] is true,
+        /// refuse every command on that stream, with
+        /// [`SmtpClientError::ConnectionLost`], until it is reconnected.
         ///
         /// [`run`]: Self::run
         /// [`handle`]: Self::handle
+        /// [`is_connection_lost`]: SmtpClientError::is_connection_lost
         pub trait SmtpClient {
             /// Runs a coroutine to completion, answering its reads and
             /// writes against the transport.
@@ -365,6 +527,10 @@ macro_rules! smtp_client_commands {
         /// The coroutines know nothing of the runtime: [`run`] answers
         /// their requests with the transport's own futures between two
         /// resumes. The `Send` bounds keep every command spawnable.
+        ///
+        /// An implementation of [`run`] bounds the reads asking no
+        /// timeout and refuses every command once one lost the
+        /// connection, as [`SmtpClient`] says.
         ///
         /// [`run`]: Self::run
         pub trait SmtpClientAsync: Send {
@@ -617,6 +783,14 @@ smtp_client_commands! {
     }
 }
 
+/// How long a read of [`SmtpClientStd`] waits for the server, by default:
+/// 60 s, what the streams of pimalaya-stream waited before.
+///
+/// It bounds the connect, the TLS handshake of a connect or an upgrade,
+/// and each write to a server not reading as well, as the connect and
+/// write timeouts of pimalaya-stream's [`NetHost`].
+pub const SMTP_READ_TIMEOUT: Duration = Duration::from_secs(60);
+
 const READ_BUFFER_SIZE: usize = 16 * 1024;
 
 /// Twice the longest reply, so that a reply too long fails in its
@@ -637,10 +811,18 @@ pub use crate::session::{default_alpn, default_port};
 /// the next command, and a TLS upgrade asked while any is unread is
 /// refused before the host sees it: plaintext never passes for bytes read
 /// over TLS.
+///
+/// Once a command failed with an error whose
+/// [`is_connection_lost`](SmtpClientError::is_connection_lost) is true,
+/// every command is refused unwritten with
+/// [`SmtpClientError::ConnectionLost`]: what is left of a reply on the
+/// stream would answer it. A new client from
+/// [`connect`](Self::connect) reconnects.
 pub struct SmtpClientStd {
     host: NetHost,
     handle: Handle,
     buffer: ReadBuffer,
+    lost: bool,
 }
 
 impl SmtpClient for SmtpClientStd {
@@ -649,8 +831,21 @@ impl SmtpClient for SmtpClientStd {
         F: Future<Output = Result<T, E>>,
         SmtpClientError: From<E>,
     {
+        if self.lost {
+            return Err(SmtpClientError::ConnectionLost);
+        }
+
         let coroutine = pin!(coroutine);
-        Ok(self.pump(coroutine)?)
+        let output = self.pump(coroutine).map_err(SmtpClientError::from);
+
+        if output
+            .as_ref()
+            .is_err_and(SmtpClientError::is_connection_lost)
+        {
+            self.lost = true;
+        }
+
+        output
     }
 
     fn handle(&self) -> Handle {
@@ -665,6 +860,7 @@ impl SmtpClientStd {
             host,
             handle,
             buffer: ReadBuffer::new(READ_BUFFER_SIZE, READ_BUFFER_LIMIT),
+            lost: false,
         }
     }
 
@@ -693,7 +889,8 @@ impl SmtpClientStd {
     }
 
     /// Runs a coroutine to completion, each arm of the [`Smtp`]
-    /// vocabulary answered by its [`NetHost`] method.
+    /// vocabulary answered by its [`NetHost`] method, a read asking no
+    /// timeout waiting the host's read timeout at most.
     ///
     /// The coroutine comes behind a trait object, so this loop compiles
     /// once per output type, not once per command.

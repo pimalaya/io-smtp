@@ -34,7 +34,12 @@
 //!     rfc5321::SmtpEhloDomain,
 //!     rfc7677::auth_scram_sha_256::{SmtpAuthScramSha256Options, smtp_auth_scram_sha256},
 //! };
-//! use io_free::{buffer::ReadBuffer, io::Io, net::Handle, pump::{Pump, PumpState}};
+//! use io_free::{
+//!     buffer::ReadBuffer,
+//!     io::Io,
+//!     net::Handle,
+//!     pump::{Pump, PumpState},
+//! };
 //!
 //! // Ready stream needed (TCP-connected, TLS-negociated, EHLO consumed)
 //! let mut stream = TcpStream::connect("localhost:25").unwrap();
@@ -68,7 +73,7 @@
 //!                     let n = stream.read(spare).unwrap();
 //!                     answer.filled(handle, n);
 //!                 }
-//!                 _ => unreachable!("AUTH SCRAM-SHA-256 only reads and writes"),
+//!                 _ => unreachable!("SCRAM only reads and writes"),
 //!             }
 //!         }
 //!         PumpState::Complete(output) => break output,

@@ -15,7 +15,12 @@
 //!     message::{SmtpMessageSendOptions, smtp_message_send},
 //!     rfc5321::{SmtpForwardPath, SmtpMailbox, SmtpReversePath},
 //! };
-//! use io_free::{buffer::ReadBuffer, io::Io, net::Handle, pump::{Pump, PumpState}};
+//! use io_free::{
+//!     buffer::ReadBuffer,
+//!     io::Io,
+//!     net::Handle,
+//!     pump::{Pump, PumpState},
+//! };
 //!
 //! // Ready stream needed (TCP-connected, TLS-negociated, AUTH consumed)
 //! let mut stream = TcpStream::connect("localhost:25").unwrap();
@@ -52,7 +57,7 @@
 //!                     let n = stream.read(spare).unwrap();
 //!                     answer.filled(handle, n);
 //!                 }
-//!                 _ => unreachable!("sending a message only reads and writes"),
+//!                 _ => unreachable!("a send only reads and writes"),
 //!             }
 //!         }
 //!         PumpState::Complete(output) => break output,

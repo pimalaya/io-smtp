@@ -10,7 +10,12 @@
 //!     coroutine::{Smtp, SmtpYield},
 //!     rfc5321::greeting::smtp_greeting_get,
 //! };
-//! use io_free::{buffer::ReadBuffer, io::Io, net::Handle, pump::{Pump, PumpState}};
+//! use io_free::{
+//!     buffer::ReadBuffer,
+//!     io::Io,
+//!     net::Handle,
+//!     pump::{Pump, PumpState},
+//! };
 //!
 //! // Ready stream needed (TCP-connected, TLS-negociated if implicit)
 //! let mut stream = TcpStream::connect("localhost:25").unwrap();

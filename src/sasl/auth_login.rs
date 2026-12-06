@@ -29,7 +29,12 @@
 //!     rfc5321::SmtpEhloDomain,
 //!     sasl::auth_login::{SmtpAuthLoginOptions, smtp_auth_login},
 //! };
-//! use io_free::{buffer::ReadBuffer, io::Io, net::Handle, pump::{Pump, PumpState}};
+//! use io_free::{
+//!     buffer::ReadBuffer,
+//!     io::Io,
+//!     net::Handle,
+//!     pump::{Pump, PumpState},
+//! };
 //!
 //! // Ready stream needed (TCP-connected, TLS-negociated, EHLO consumed)
 //! let mut stream = TcpStream::connect("localhost:25").unwrap();

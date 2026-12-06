@@ -4,6 +4,8 @@
 //! coroutines cannot make for themselves: drawing a SCRAM client nonce
 //! when the caller supplied none.
 
+use core::time::Duration;
+
 use alloc::{borrow::Cow, vec::Vec};
 
 use io_sasl::mechanism::Sasl;
@@ -15,7 +17,7 @@ use rand::{RngExt, distr::Alphanumeric, rng};
 use url::Url;
 
 use crate::{
-    client::{HANDLE, IO, SmtpClient, SmtpClientError, SmtpClientStd},
+    client::{HANDLE, IO, SMTP_READ_TIMEOUT, SmtpClient, SmtpClientError, SmtpClientStd},
     rfc5321::SmtpEhloDomain,
     session::*,
 };
@@ -23,9 +25,9 @@ use crate::{
 /// Optional settings for [`SmtpClientStd::connect`].
 ///
 /// The default uses the TLS backend default, resolves the proxy from
-/// the environment, skips authentication and follows the session
-/// defaults.
-#[derive(Clone, Debug, Default)]
+/// the environment, skips authentication, follows the session defaults
+/// and waits [`SMTP_READ_TIMEOUT`] at most for a read.
+#[derive(Clone, Debug)]
 pub struct SmtpClientStdConnectOptions {
     /// How the TLS transports are secured, implicit or via STARTTLS
     /// (see [`SmtpSessionOpenOptions::starttls`]).
@@ -55,6 +57,31 @@ pub struct SmtpClientStdConnectOptions {
     pub sasl: Option<Sasl>,
     /// The protocol options handed to [`smtp_session_open`].
     pub session: SmtpSessionOpenOptions,
+    /// How long a read waits for the server, `None` waiting for ever.
+    ///
+    /// Defaults to [`SMTP_READ_TIMEOUT`]: a server gone silent mid-reply,
+    /// or a connection a middle-box dropped, fails the read rather than
+    /// blocking it, and loses the connection. It bounds the connect too,
+    /// through a proxy or not, the TLS handshake of the connect or of an
+    /// upgrade, and each write to a server not reading, as the read,
+    /// connect and write timeouts of pimalaya-stream's [`NetHost`]. Each
+    /// socket operation has the whole timeout (the TCP connect to each
+    /// resolved address, each handshake read or write), not the connect
+    /// as a whole. The name resolution and the connect of a Unix-domain
+    /// socket wait for ever.
+    pub read_timeout: Option<Duration>,
+}
+
+impl Default for SmtpClientStdConnectOptions {
+    fn default() -> Self {
+        Self {
+            tls: Tls::default(),
+            proxy: Proxy::default(),
+            sasl: None,
+            session: SmtpSessionOpenOptions::default(),
+            read_timeout: Some(SMTP_READ_TIMEOUT),
+        }
+    }
 }
 
 impl SmtpClientStd {
@@ -86,6 +113,7 @@ impl SmtpClientStd {
             proxy,
             sasl,
             mut session,
+            read_timeout,
         } = opts;
 
         if session.alpn.is_empty() {
@@ -99,7 +127,11 @@ impl SmtpClientStd {
 
         let transport = SmtpSessionTransport::from_url(url)?;
         let sasl = sasl.map(with_client_nonce);
-        let mut client = Self::with_host(NetHost::new(tls, proxy), HANDLE);
+        let mut host = NetHost::new(tls, proxy);
+        host.set_read_timeout(read_timeout);
+        host.set_connect_timeout(read_timeout);
+        host.set_write_timeout(read_timeout);
+        let mut client = Self::with_host(host, HANDLE);
         let open = smtp_session_open(IO, &transport, &domain, sasl, &session);
         let (handle, data) = client.run(open)?;
         client.handle = handle;

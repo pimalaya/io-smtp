@@ -65,8 +65,13 @@
 //!     match pump.resume() {
 //!         PumpState::Yielded { request: ask, mut answer } => {
 //!             match ask {
-//!                 SmtpYield::Connect(NetConnectTo { endpoint: NetEndpoint::Tcp { host, port }, .. }) => {
-//!                     stream = Some(TcpStream::connect((host.as_str(), port)).unwrap());
+//!                 SmtpYield::Connect(NetConnectTo { endpoint, .. }) => {
+//!                     let NetEndpoint::Tcp { host, port } = endpoint else {
+//!                         unreachable!("plain TCP");
+//!                     };
+//!
+//!                     let tcp = TcpStream::connect((host.as_str(), port));
+//!                     stream = Some(tcp.unwrap());
 //!                     answer.reply(SmtpOutput::Connect(Ok(Handle(0))));
 //!                 }
 //!                 SmtpYield::Write((_, bytes)) => {
@@ -74,7 +79,8 @@
 //!                     answer.reply(SmtpOutput::Write(Ok(())));
 //!                 }
 //!                 SmtpYield::Read((handle, _)) => {
-//!                     let n = stream.as_mut().unwrap().read(answer.spare(handle).unwrap()).unwrap();
+//!                     let spare = answer.spare(handle).unwrap();
+//!                     let n = stream.as_mut().unwrap().read(spare).unwrap();
 //!                     answer.filled(handle, n);
 //!                 }
 //!                 _ => unreachable!("plain TCP without STARTTLS"),
@@ -417,8 +423,8 @@ pub async fn smtp_session_open<V: SmtpSessionIo>(
 ///
 /// The connect is a request like reads and writes: the host answers it
 /// with its own sockets and inherits the ordering, with the settings of
-/// `opts.profile`. An implicit TLS session offers `opts.alpn`. STARTTLS asked of a transport that cannot
-/// take it is refused before connecting.
+/// `opts.profile`. An implicit TLS session offers `opts.alpn`. STARTTLS
+/// asked of a transport that cannot take it is refused before connecting.
 pub async fn smtp_session_connect<V: SmtpSessionIo>(
     io: Io<V>,
     transport: &SmtpSessionTransport,

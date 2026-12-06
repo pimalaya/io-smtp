@@ -16,7 +16,12 @@
 //!     coroutine::{Smtp, SmtpOutput, SmtpYield},
 //!     rfc3207::starttls::smtp_start_tls,
 //! };
-//! use io_free::{buffer::ReadBuffer, io::Io, net::Handle, pump::{Pump, PumpState}};
+//! use io_free::{
+//!     buffer::ReadBuffer,
+//!     io::Io,
+//!     net::Handle,
+//!     pump::{Pump, PumpState},
+//! };
 //!
 //! // Ready stream needed (TCP-connected, plain SMTP, greeting + EHLO done)
 //! let mut stream = TcpStream::connect("localhost:25").unwrap();

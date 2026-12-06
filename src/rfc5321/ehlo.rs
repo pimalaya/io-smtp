@@ -14,7 +14,12 @@
 //!     coroutine::{Smtp, SmtpOutput, SmtpYield},
 //!     rfc5321::{SmtpEhloDomain, ehlo::smtp_ehlo},
 //! };
-//! use io_free::{buffer::ReadBuffer, io::Io, net::Handle, pump::{Pump, PumpState}};
+//! use io_free::{
+//!     buffer::ReadBuffer,
+//!     io::Io,
+//!     net::Handle,
+//!     pump::{Pump, PumpState},
+//! };
 //!
 //! // Ready stream needed (TCP-connected, TLS-negociated, greeting consumed)
 //! let mut stream = TcpStream::connect("localhost:25").unwrap();
