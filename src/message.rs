@@ -93,7 +93,7 @@ const LF: u8 = b'\n';
 const CRLF: &[u8] = b"\r\n";
 
 /// The reply code of a server closing the connection.
-const CLOSING: u16 = 421;
+pub(crate) const CLOSING: u16 = 421;
 
 /// Failure causes during the SMTP send composite coroutine.
 ///

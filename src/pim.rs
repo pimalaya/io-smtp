@@ -24,6 +24,8 @@ use io_pim::{
     pim_impl,
     secret::{PimSecret, PimSecretError},
 };
+#[cfg(feature = "scram")]
+use io_sasl::rfc5802::SaslScramError;
 use io_sasl::{
     login::SaslLoginCreds, mechanism::Sasl, rfc4505::anonymous::SaslAnonymousCreds,
     rfc4616::plain::SaslPlainCreds, rfc7628::oauthbearer::SaslOauthbearerCreds,
@@ -35,12 +37,19 @@ use log::debug;
 #[cfg(all(feature = "scram", feature = "std"))]
 use rand::{RngExt, distr::Alphanumeric, rng};
 
+#[cfg(feature = "scram")]
+use crate::rfc7677::auth_scram_sha_256::SmtpAuthScramSha256Error;
 use crate::{
     coroutine::SmtpSessionIo,
     message::{SmtpMessageSendOptions, smtp_message_send},
     rfc5321::{
         SmtpEhloDomain, SmtpForwardPath, SmtpMailbox, SmtpReversePath, SmtpSyntaxError,
         quit::smtp_quit, rset::smtp_rset,
+    },
+    rfc7628::auth_oauthbearer::SmtpAuthOauthbearerError,
+    sasl::{
+        auth_login::SmtpAuthLoginError, auth_plain::SmtpAuthPlainError,
+        auth_xoauth2::SmtpAuthXoauth2Error,
     },
     session::{
         SmtpSessionOpenError, SmtpSessionOpenOptions, SmtpSessionTransport, smtp_session_connect,
@@ -322,16 +331,74 @@ fn smtp_pim_sasl_forget<S: PimSecret<V>, V>(sasl: &SmtpPimSasl<S>) {
     }
 }
 
-/// Whether the server refused the credentials of a session.
+/// Whether the server refused the credentials of a session: its AUTH
+/// exchange ended on a refusal reply, or on a SCRAM server-final-message
+/// reporting `invalid-proof` or `unknown-user` (RFC 5802 §7).
+///
+/// Any other failure of the exchange (the network, a reply that does not
+/// parse, a challenge, the mechanism) says nothing of the secret.
+///
+/// Refs: <https://datatracker.ietf.org/doc/html/rfc5802#section-7>
 fn smtp_pim_auth_refused(err: &SmtpSessionOpenError) -> bool {
+    use SmtpSessionOpenError as Session;
+
     match err {
-        SmtpSessionOpenError::AuthLogin(_)
-        | SmtpSessionOpenError::AuthPlain(_)
-        | SmtpSessionOpenError::AuthOauthbearer(_)
-        | SmtpSessionOpenError::AuthXoauth2(_) => true,
+        Session::AuthLogin(err) => match err {
+            SmtpAuthLoginError::Rejected { .. } => true,
+            SmtpAuthLoginError::ExpectedContinuationRequest
+            | SmtpAuthLoginError::Challenge(_)
+            | SmtpAuthLoginError::Mechanism(_)
+            | SmtpAuthLoginError::Send(_)
+            | SmtpAuthLoginError::Ehlo(_) => false,
+        },
+        Session::AuthPlain(err) => match err {
+            SmtpAuthPlainError::Rejected { .. } => true,
+            SmtpAuthPlainError::ExpectedContinuationRequest
+            | SmtpAuthPlainError::Challenge(_)
+            | SmtpAuthPlainError::Mechanism(_)
+            | SmtpAuthPlainError::Send(_)
+            | SmtpAuthPlainError::Ehlo(_) => false,
+        },
+        Session::AuthOauthbearer(err) => match err {
+            SmtpAuthOauthbearerError::Rejected { .. }
+            | SmtpAuthOauthbearerError::RejectedWithError { .. } => true,
+            SmtpAuthOauthbearerError::ExpectedContinuationRequest
+            | SmtpAuthOauthbearerError::Challenge(_)
+            | SmtpAuthOauthbearerError::Mechanism(_)
+            | SmtpAuthOauthbearerError::Send(_)
+            | SmtpAuthOauthbearerError::Ehlo(_) => false,
+        },
+        Session::AuthXoauth2(err) => match err {
+            SmtpAuthXoauth2Error::Rejected { .. }
+            | SmtpAuthXoauth2Error::RejectedWithError { .. } => true,
+            SmtpAuthXoauth2Error::ExpectedContinuationRequest
+            | SmtpAuthXoauth2Error::Challenge(_)
+            | SmtpAuthXoauth2Error::Mechanism(_)
+            | SmtpAuthXoauth2Error::Send(_)
+            | SmtpAuthXoauth2Error::Ehlo(_) => false,
+        },
         #[cfg(feature = "scram")]
-        SmtpSessionOpenError::AuthScramSha256(_) => true,
-        _ => false,
+        Session::AuthScramSha256(err) => match err {
+            SmtpAuthScramSha256Error::Rejected { .. } => true,
+            SmtpAuthScramSha256Error::Mechanism(SaslScramError::ServerError(error)) => {
+                matches!(error.as_str(), "invalid-proof" | "unknown-user")
+            }
+            SmtpAuthScramSha256Error::Mechanism(_)
+            | SmtpAuthScramSha256Error::Challenge(_)
+            | SmtpAuthScramSha256Error::Send(_)
+            | SmtpAuthScramSha256Error::Ehlo(_) => false,
+        },
+        Session::StartTlsOverTls
+        | Session::StartTlsOverUnix
+        | Session::StartTlsInjection
+        | Session::UnsupportedMechanism(_)
+        | Session::Net(_)
+        | Session::Greeting(_)
+        | Session::Ehlo(_)
+        | Session::StartTls(_)
+        | Session::AuthAnonymous(_) => false,
+        #[cfg(feature = "url")]
+        Session::UrlMissingHost(_) | Session::UrlUnsupportedScheme(..) => false,
     }
 }
 

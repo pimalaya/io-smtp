@@ -294,25 +294,33 @@ impl SmtpClientError {
     /// the implementor's transport, and
     /// [`ConnectionLost`](Self::ConnectionLost) itself.
     ///
-    /// A refusal read whole loses nothing, and neither does a refusal
-    /// before any write.
+    /// A command refused with 421 loses the connection too, whatever the
+    /// command: the server is closing it (RFC 5321 §3.8). Any other
+    /// refusal read whole loses nothing, and neither does a refusal before
+    /// any write.
+    ///
+    /// Refs: <https://datatracker.ietf.org/doc/html/rfc5321#section-3.8>
     ///
     /// [`SMTP_MAX_REPLY_LEN`]: crate::send::SMTP_MAX_REPLY_LEN
     pub fn is_connection_lost(&self) -> bool {
         match self {
-            Self::Greeting(err) => !matches!(err, SmtpGreetingGetError::Rejected { .. }),
+            Self::Greeting(err) => greeting_lost(err),
             Self::Ehlo(err) => ehlo_lost(err),
-            Self::Helo(err) => matches!(err, SmtpHeloError::Send(_)),
+            Self::Helo(SmtpHeloError::Rejected { code, .. }) => *code == CLOSING,
+            Self::Helo(SmtpHeloError::Send(_)) => true,
             Self::StartTls(err) => start_tls_lost(err),
             Self::Authenticate(err) => authenticate_lost(err),
             Self::SessionOpen(err) => session_open_lost(err),
-            Self::Mail(err) => matches!(err, SmtpMailError::Send(_)),
-            Self::Rcpt(err) => matches!(err, SmtpRcptError::Send(_)),
+            Self::Mail(err) => mail_lost(err),
+            Self::Rcpt(err) => rcpt_lost(err),
             Self::Data(err) => data_lost(err),
-            Self::Noop(err) => matches!(err, SmtpNoopError::Send(_)),
+            Self::Noop(SmtpNoopError::Rejected { code, .. }) => *code == CLOSING,
+            Self::Noop(SmtpNoopError::Send(_)) => true,
             Self::Raw(SmtpRawError::Send(_)) => true,
-            Self::Rset(err) => matches!(err, SmtpRsetError::Send(_)),
-            Self::Quit(err) => matches!(err, SmtpQuitError::Send(_)),
+            Self::Rset(SmtpRsetError::Rejected { code, .. }) => *code == CLOSING,
+            Self::Rset(SmtpRsetError::Send(_)) => true,
+            Self::Quit(SmtpQuitError::Rejected { code, .. }) => *code == CLOSING,
+            Self::Quit(SmtpQuitError::Send(_)) => true,
             Self::MessageSend(err) => message_send_lost(err),
             Self::AlpnConflict { .. } | Self::ProfileUnsupported(_) => false,
             Self::Transport(_) | Self::ConnectionLost => true,
@@ -320,29 +328,68 @@ impl SmtpClientError {
     }
 }
 
-/// Whether an EHLO failure lost the connection: anything but a refusal
-/// read whole.
+/// Whether a greeting failure lost the connection: the 421 of a server
+/// closing it, and anything but a refusal read whole.
+fn greeting_lost(err: &SmtpGreetingGetError) -> bool {
+    match err {
+        SmtpGreetingGetError::Rejected { code, .. } => *code == CLOSING,
+        _ => true,
+    }
+}
+
+/// Whether an EHLO failure lost the connection: the 421 of a server
+/// closing it, and anything but a refusal read whole.
 fn ehlo_lost(err: &SmtpEhloError) -> bool {
-    !matches!(err, SmtpEhloError::Rejected { .. })
+    match err {
+        SmtpEhloError::Rejected { code, .. } => *code == CLOSING,
+        _ => true,
+    }
 }
 
-/// Whether a STARTTLS failure lost the connection: anything but a
-/// refusal read whole.
+/// Whether a STARTTLS failure lost the connection: the 421 of a server
+/// closing it, and anything but a refusal read whole.
 fn start_tls_lost(err: &SmtpStartTlsError) -> bool {
-    !matches!(err, SmtpStartTlsError::Rejected { .. })
+    match err {
+        SmtpStartTlsError::Rejected { code, .. } => *code == CLOSING,
+        SmtpStartTlsError::Injection | SmtpStartTlsError::Send(_) => true,
+    }
 }
 
-/// Whether a DATA failure lost the connection: anything but a refusal
-/// of the command or of the body, read whole.
+/// Whether a MAIL FROM failure lost the connection: the 421 of a server
+/// closing it, and anything but a refusal read whole.
+fn mail_lost(err: &SmtpMailError) -> bool {
+    match err {
+        SmtpMailError::Rejected { code, .. } => *code == CLOSING,
+        SmtpMailError::Send(_) => true,
+    }
+}
+
+/// Whether a RCPT TO failure lost the connection: the 421 of a server
+/// closing it, and anything but a refusal read whole.
+fn rcpt_lost(err: &SmtpRcptError) -> bool {
+    match err {
+        SmtpRcptError::Rejected { code, .. } => *code == CLOSING,
+        SmtpRcptError::Send(_) => true,
+    }
+}
+
+/// Whether a DATA failure lost the connection: the 421 of a server
+/// closing it, and anything but a refusal of the command or of the body,
+/// read whole.
 fn data_lost(err: &SmtpDataError) -> bool {
-    matches!(err, SmtpDataError::Send(_) | SmtpDataError::Unconfirmed(_))
+    match err {
+        SmtpDataError::CommandRejected { code, .. } | SmtpDataError::BodyRejected { code, .. } => {
+            *code == CLOSING
+        }
+        SmtpDataError::Send(_) | SmtpDataError::Unconfirmed(_) => true,
+    }
 }
 
 /// Whether a message send lost the connection, step by step.
 fn message_send_lost(err: &SmtpMessageSendError) -> bool {
     match err {
-        SmtpMessageSendError::MailFrom(err) => matches!(err, SmtpMailError::Send(_)),
-        SmtpMessageSendError::RcptTo { error, .. } => matches!(error, SmtpRcptError::Send(_)),
+        SmtpMessageSendError::MailFrom(err) => mail_lost(err),
+        SmtpMessageSendError::RcptTo { error, .. } => rcpt_lost(error),
         SmtpMessageSendError::NoRecipient(_) => false,
         SmtpMessageSendError::Data(err) => data_lost(err),
         SmtpMessageSendError::ResetFailed { .. } => true,
@@ -376,7 +423,7 @@ fn session_open_lost(err: &SmtpSessionOpenError) -> bool {
         #[cfg(feature = "url")]
         Session::UrlMissingHost(_) | Session::UrlUnsupportedScheme(..) => false,
         Session::StartTlsInjection | Session::Net(_) => true,
-        Session::Greeting(err) => !matches!(err, SmtpGreetingGetError::Rejected { .. }),
+        Session::Greeting(err) => greeting_lost(err),
         Session::Ehlo(err) => ehlo_lost(err),
         Session::StartTls(err) => start_tls_lost(err),
         Session::AuthAnonymous(err) => err.lost(),
@@ -392,20 +439,23 @@ fn session_open_lost(err: &SmtpSessionOpenError) -> bool {
 /// The failure of an AUTH exchange, told apart for
 /// [`SmtpClientError::is_connection_lost`].
 trait SmtpAuthLost {
-    /// Whether the exchange lost the connection: anything but a refusal
-    /// read whole, or a success where a challenge was expected.
+    /// Whether the exchange lost the connection: the 421 of a server
+    /// closing it, and anything but a refusal read whole or a success
+    /// where a challenge was expected.
     fn lost(&self) -> bool;
 }
 
-/// Implements [`SmtpAuthLost`] for AUTH errors whose refusals are the
-/// variants named.
+/// Implements [`SmtpAuthLost`] for AUTH errors whose refusals, each with
+/// its reply code, are the variants named, then the success read where
+/// a challenge was expected when the mechanism has one.
 macro_rules! smtp_auth_lost {
-    ($($err:ty => $($refusal:ident)|+;)+) => {
+    ($($err:ty => $($refusal:ident)|+ $(, $success:ident)?;)+) => {
         $(
             impl SmtpAuthLost for $err {
                 fn lost(&self) -> bool {
                     match self {
-                        $(Self::$refusal { .. })|+ => false,
+                        $(Self::$refusal { code, .. })|+ => *code == CLOSING,
+                        $(Self::$success => false,)?
                         Self::Ehlo(err) => ehlo_lost(err),
                         _ => true,
                     }
@@ -416,11 +466,11 @@ macro_rules! smtp_auth_lost {
 }
 
 smtp_auth_lost! {
-    SmtpAuthAnonymousError => Rejected | ExpectedContinuationRequest;
-    SmtpAuthLoginError => Rejected | ExpectedContinuationRequest;
-    SmtpAuthPlainError => Rejected | ExpectedContinuationRequest;
-    SmtpAuthOauthbearerError => Rejected | RejectedWithError | ExpectedContinuationRequest;
-    SmtpAuthXoauth2Error => Rejected | RejectedWithError | ExpectedContinuationRequest;
+    SmtpAuthAnonymousError => Rejected, ExpectedContinuationRequest;
+    SmtpAuthLoginError => Rejected, ExpectedContinuationRequest;
+    SmtpAuthPlainError => Rejected, ExpectedContinuationRequest;
+    SmtpAuthOauthbearerError => Rejected | RejectedWithError, ExpectedContinuationRequest;
+    SmtpAuthXoauth2Error => Rejected | RejectedWithError, ExpectedContinuationRequest;
 }
 
 #[cfg(feature = "scram")]

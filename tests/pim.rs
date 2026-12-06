@@ -14,11 +14,13 @@ use std::{
     slice,
     sync::{Arc, Mutex},
     thread,
+    time::Duration,
 };
 
+use base64_codec::codec::Base64Codec;
 use io_free::{
     buffer::ReadBuffers,
-    net::NetYield,
+    net::{NetError, NetYield},
     process::{ProcessExec, ProcessOutput},
     pump::{Pump, PumpState},
     vocab,
@@ -36,10 +38,17 @@ use io_pim::{
         raw::PimSecretRaw,
     },
 };
+#[cfg(feature = "scram")]
+use io_sasl::rfc5802::SaslScramError;
+#[cfg(feature = "scram")]
+use io_smtp::rfc7677::auth_scram_sha_256::SmtpAuthScramSha256Error;
 use io_smtp::{
+    message::SmtpMessageSendError,
     pim::{SmtpPimBackend, SmtpPimConfig, SmtpPimSasl},
-    rfc5321::SmtpEhloDomain,
-    session::{SmtpSessionOpenOptions, SmtpSessionTransport},
+    rfc5321::{SmtpEhloDomain, mail::SmtpMailError},
+    sasl::auth_plain::SmtpAuthPlainError,
+    send::SmtpCommandSendError,
+    session::{SmtpSessionOpenError, SmtpSessionOpenOptions, SmtpSessionTransport},
 };
 use pimalaya_stream::{net::NetHost, proxy::Proxy, tls::Tls};
 
@@ -72,8 +81,18 @@ const PASSWORD: &str = "s3cret";
 struct Script {
     /// Refuse every authentication.
     refuse_auth: bool,
+    /// Close the connection at an authentication, unanswered.
+    close_at_auth: bool,
+    /// Leave every authentication unanswered.
+    mute_at_auth: bool,
     /// Close the first connection once its first message is queued.
     drop_after_first: bool,
+    /// Answer the first `MAIL FROM` of the first connection with 421,
+    /// then close it.
+    closing_at_first_mail: bool,
+    /// End every SCRAM exchange on a server-final-message reporting this
+    /// error.
+    scram_error: Option<&'static str>,
 }
 
 /// What the server received, one list of lines per connection.
@@ -97,6 +116,7 @@ fn serve(script: Script) -> (SocketAddr, Received) {
             };
             let all = all.clone();
             let drop_after_data = script.drop_after_first && n == 0;
+            let closing_at_mail = script.closing_at_first_mail && n == 0;
 
             thread::spawn(move || {
                 let mut writer = stream.try_clone().unwrap();
@@ -125,6 +145,43 @@ fn serve(script: Script) -> (SocketAddr, Received) {
                     all.lock().unwrap()[index].push(line.trim_end().to_owned());
                     data = line.starts_with("DATA");
 
+                    if line.starts_with("AUTH") && script.close_at_auth {
+                        break;
+                    }
+
+                    if line.starts_with("AUTH") && script.mute_at_auth {
+                        continue;
+                    }
+
+                    if line.starts_with("MAIL") && closing_at_mail {
+                        writer.write_all(b"421 4.3.2 closing\r\n").unwrap();
+                        break;
+                    }
+
+                    if let Some(error) = script.scram_error
+                        && let Some(first) = line.strip_prefix("AUTH SCRAM-SHA-256 ")
+                    {
+                        let mut client_first = Vec::new();
+                        let first = first.trim_end().as_bytes();
+                        assert!(Base64Codec::default().decode_vec(first, &mut client_first));
+                        let client_first = String::from_utf8(client_first).unwrap();
+                        let nonce = client_first.rsplit("r=").next().unwrap();
+
+                        let server_first = format!("r={nonce}server,s=QSXCR+Q6sek8bf92,i=4096");
+                        writer.write_all(&challenge(&server_first)).unwrap();
+                        line.clear();
+                        reader.read_line(&mut line).unwrap();
+
+                        let server_final = format!("e={error}");
+                        writer.write_all(&challenge(&server_final)).unwrap();
+                        line.clear();
+                        reader.read_line(&mut line).unwrap();
+                        assert_eq!(line, "*\r\n");
+
+                        writer.write_all(b"501 5.7.0 cancelled\r\n").unwrap();
+                        continue;
+                    }
+
                     let reply: &[u8] = match line.get(..4).unwrap_or_default() {
                         "EHLO" => b"250-localhost\r\n250 AUTH PLAIN\r\n",
                         "AUTH" if script.refuse_auth => b"535 refused\r\n",
@@ -147,6 +204,13 @@ fn serve(script: Script) -> (SocketAddr, Received) {
     (addr, received)
 }
 
+/// The 334 reply carrying `message` as its challenge.
+fn challenge(message: &str) -> Vec<u8> {
+    let mut payload = Vec::new();
+    Base64Codec::default().encode_vec(message.as_bytes(), &mut payload);
+    [b"334 ", payload.as_slice(), b"\r\n"].concat()
+}
+
 /// The lines of every connection, each cut to its command word.
 fn commands(received: &Received) -> Vec<Vec<String>> {
     let received = received.lock().unwrap();
@@ -164,13 +228,27 @@ fn commands(received: &Received) -> Vec<Vec<String>> {
 /// An SMTP backend of `addr` authenticating with PLAIN, its password
 /// printed by `pass` and kept in `memo`.
 fn backend(addr: SocketAddr, memo: &Arc<PimSecretMemo>) -> AppBackend {
-    let passwd = AppSecret::Command(PimSecretMemoCommand {
+    let sasl = SmtpPimSasl::Plain {
+        authzid: None,
+        authcid: String::from("alice"),
+        passwd: password(memo),
+    };
+
+    backend_with(addr, sasl)
+}
+
+/// The password printed by `pass` and kept in `memo`.
+fn password(memo: &Arc<PimSecretMemo>) -> AppSecret {
+    AppSecret::Command(PimSecretMemoCommand {
         memo: memo.clone(),
         command: PimSecretCommand {
             argv: vec!["pass".into(), "show".into(), "smtp".into()],
         },
-    });
+    })
+}
 
+/// An SMTP backend of `addr` authenticating with `sasl`.
+fn backend_with(addr: SocketAddr, sasl: SmtpPimSasl<AppSecret>) -> AppBackend {
     AppBackend::Smtp(SmtpPimBackend::new(SmtpPimConfig {
         transport: SmtpSessionTransport::Tcp {
             host: addr.ip().to_string(),
@@ -178,11 +256,7 @@ fn backend(addr: SocketAddr, memo: &Arc<PimSecretMemo>) -> AppBackend {
         },
         domain: SmtpEhloDomain::try_from("localhost").unwrap(),
         session: SmtpSessionOpenOptions::default(),
-        sasl: Some(SmtpPimSasl::Plain {
-            authzid: None,
-            authcid: String::from("alice"),
-            passwd,
-        }),
+        sasl: Some(sasl),
     }))
 }
 
@@ -309,6 +383,42 @@ fn a_session_the_server_dropped_is_reopened() {
     assert_eq!(host.runs, 1);
 }
 
+/// A server answering 421 is closing the connection: the submission
+/// fails, its session is not kept, and the next one opens another.
+#[test]
+fn a_session_the_server_is_closing_is_not_kept() {
+    let script = Script {
+        closing_at_first_mail: true,
+        ..Default::default()
+    };
+    let (addr, received) = serve(script);
+    let memo = Arc::new(PimSecretMemo::default());
+    let mut backend = backend(addr, &memo);
+    let mut host = Host::new();
+
+    let err = host.send(&mut backend, 1).unwrap_err();
+    let cause = err.backend().and_then(|err| err.downcast_ref());
+    assert!(
+        matches!(
+            cause,
+            Some(SmtpMessageSendError::MailFrom(SmtpMailError::Rejected {
+                code: 421,
+                ..
+            }))
+        ),
+        "{err:?}"
+    );
+    assert_eq!(host.closed, 1);
+
+    host.send(&mut backend, 2).unwrap();
+
+    let commands = commands(&received);
+    assert_eq!(commands.len(), 2);
+    assert_eq!(commands[0], ["EHLO", "AUTH", "MAIL"]);
+    assert_eq!(commands[1], ["EHLO", "AUTH", "MAIL", "RCPT", "DATA"]);
+    assert_eq!(host.runs, 1);
+}
+
 #[test]
 fn a_session_failing_to_start_closes_its_handle_and_forgets_the_password() {
     let script = Script {
@@ -333,6 +443,128 @@ fn a_session_failing_to_start_closes_its_handle_and_forgets_the_password() {
     assert!(host.send(&mut backend, 2).is_err());
     assert_eq!(host.runs, 2);
     assert_eq!(commands(&received).len(), 2);
+}
+
+/// A connection ending in the middle of an authentication refuses no
+/// password: the memo keeps it, and the next session runs no program.
+#[test]
+fn an_authentication_cut_by_the_end_of_the_stream_keeps_the_password() {
+    let script = Script {
+        close_at_auth: true,
+        ..Default::default()
+    };
+    let (addr, received) = serve(script);
+    let memo = Arc::new(PimSecretMemo::default());
+    let mut backend = backend(addr, &memo);
+    let mut host = Host::new();
+
+    for n in 1..=2 {
+        let err = host.send(&mut backend, n).unwrap_err();
+        let cause = err.backend().and_then(|err| err.downcast_ref());
+        assert!(
+            matches!(
+                cause,
+                Some(SmtpSessionOpenError::AuthPlain(SmtpAuthPlainError::Send(
+                    SmtpCommandSendError::Eof
+                )))
+            ),
+            "{err:?}"
+        );
+    }
+
+    assert_eq!(host.runs, 1);
+    assert_eq!(host.closed, 2);
+    assert_eq!(commands(&received), [["EHLO", "AUTH"], ["EHLO", "AUTH"]]);
+}
+
+/// A server saying nothing to an authentication, the read timing out,
+/// refuses no password either.
+#[test]
+fn an_authentication_cut_by_a_timeout_keeps_the_password() {
+    let script = Script {
+        mute_at_auth: true,
+        ..Default::default()
+    };
+    let (addr, received) = serve(script);
+    let memo = Arc::new(PimSecretMemo::default());
+    let mut backend = backend(addr, &memo);
+    let mut host = Host::new();
+    host.net.set_read_timeout(Some(Duration::from_millis(200)));
+
+    for n in 1..=2 {
+        let err = host.send(&mut backend, n).unwrap_err();
+        let cause = err.backend().and_then(|err| err.downcast_ref());
+        assert!(
+            matches!(
+                cause,
+                Some(SmtpSessionOpenError::AuthPlain(SmtpAuthPlainError::Send(
+                    SmtpCommandSendError::Net(NetError::TimedOut)
+                )))
+            ),
+            "{err:?}"
+        );
+    }
+
+    assert_eq!(host.runs, 1);
+    assert_eq!(host.closed, 2);
+    assert_eq!(commands(&received).len(), 2);
+}
+
+/// How many times the password command ran over two submissions to a
+/// SCRAM server ending the exchange on a server-final-message reporting
+/// `error`, both failing in the mechanism with it.
+#[cfg(feature = "scram")]
+fn scram_password_runs(error: &'static str) -> usize {
+    let script = Script {
+        scram_error: Some(error),
+        ..Default::default()
+    };
+    let (addr, received) = serve(script);
+    let memo = Arc::new(PimSecretMemo::default());
+    let sasl = SmtpPimSasl::ScramSha256 {
+        username: String::from("alice"),
+        password: password(&memo),
+    };
+    let mut backend = backend_with(addr, sasl);
+    let mut host = Host::new();
+
+    for n in 1..=2 {
+        let err = host.send(&mut backend, n).unwrap_err();
+        let cause = err.backend().and_then(|err| err.downcast_ref());
+        assert!(
+            matches!(
+                cause,
+                Some(SmtpSessionOpenError::AuthScramSha256(
+                    SmtpAuthScramSha256Error::Mechanism(SaslScramError::ServerError(reported))
+                )) if reported == error
+            ),
+            "{err:?}"
+        );
+    }
+
+    assert_eq!(host.closed, 2);
+    assert_eq!(commands(&received).len(), 2);
+
+    host.runs
+}
+
+/// A SCRAM server reporting `invalid-proof` or `unknown-user` in its
+/// server-final-message (RFC 5802 section 7) refuses the password: the
+/// memo forgets it, and the next session runs the program again.
+#[cfg(feature = "scram")]
+#[test]
+fn a_scram_server_refusing_the_credentials_forgets_the_password() {
+    assert_eq!(scram_password_runs("invalid-proof"), 2);
+    assert_eq!(scram_password_runs("unknown-user"), 2);
+}
+
+/// Another error of a SCRAM server says nothing of the password: the memo
+/// keeps it.
+#[cfg(feature = "scram")]
+#[test]
+fn another_scram_server_error_keeps_the_password() {
+    assert_eq!(scram_password_runs("other-error"), 1);
+    assert_eq!(scram_password_runs("no-resources"), 1);
 }
 
 #[test]

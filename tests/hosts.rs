@@ -771,6 +771,152 @@ fn the_connection_is_lost_mid_reply_only() {
     }
 }
 
+/// A server closing the connection answers 421 (RFC 5321 section 3.8):
+/// whatever the command, its error loses the connection. Another 4xx or
+/// a 5xx, read whole, refuses the command and loses nothing.
+#[test]
+fn a_421_reply_loses_the_connection_whatever_the_command() {
+    use io_sasl::{
+        login::SaslLoginCreds, mechanism::Sasl, rfc4505::anonymous::SaslAnonymousCreds,
+        rfc4616::plain::SaslPlainCreds, rfc7628::oauthbearer::SaslOauthbearerCreds,
+        xoauth2::SaslXoauth2Creds,
+    };
+    use io_smtp::{
+        client::{HANDLE, IO},
+        rfc5321::SmtpDomain,
+        session::{SmtpSessionOpenOptions, SmtpSessionTransport, smtp_session_start},
+    };
+
+    type Command = fn(&mut Scripted) -> Result<(), SmtpClientError>;
+
+    const READY: &[u8] = b"220 localhost ESMTP\r\n";
+    const OK: &[u8] = b"250 ok\r\n";
+    const GO: &[u8] = b"354 go\r\n";
+
+    fn plain() -> Sasl {
+        Sasl::Plain(SaslPlainCreds {
+            authzid: None,
+            authcid: "alice".into(),
+            passwd: String::from("pencil").into(),
+        })
+    }
+
+    fn start(
+        client: &mut Scripted,
+        sasl: Option<Sasl>,
+        starttls: bool,
+    ) -> Result<(), SmtpClientError> {
+        let transport = SmtpSessionTransport::Tcp {
+            host: "localhost".into(),
+            port: 587,
+        };
+        let opts = SmtpSessionOpenOptions {
+            starttls,
+            ..Default::default()
+        };
+        let domain = domain();
+        let started = smtp_session_start(IO, HANDLE, &transport, &domain, sasl, &opts);
+
+        client.run(started).map(drop)
+    }
+
+    let send: Command = |c| {
+        let opts = SmtpMessageSendOptions::default();
+        c.message_send(from(), to(), MESSAGE, opts).map(drop)
+    };
+
+    let commands: Vec<(&str, &[&[u8]], Command)> = vec![
+        ("greeting", &[], |c| c.greeting().map(drop)),
+        ("ehlo", &[], |c| c.ehlo(domain()).map(drop)),
+        ("helo", &[], |c| {
+            c.helo(SmtpDomain::try_from("localhost").unwrap())
+        }),
+        ("starttls", &[], |c| c.starttls()),
+        ("auth anonymous", &[], |c| {
+            let sasl = Sasl::Anonymous(SaslAnonymousCreds { message: None });
+            c.authenticate(sasl, domain(), Default::default())
+        }),
+        ("auth login", &[], |c| {
+            let sasl = Sasl::Login(SaslLoginCreds {
+                username: "alice".into(),
+                password: String::from("pencil").into(),
+            });
+            c.authenticate(sasl, domain(), Default::default())
+        }),
+        ("auth plain", &[], |c| {
+            c.authenticate(plain(), domain(), Default::default())
+        }),
+        ("auth oauthbearer", &[], |c| {
+            let sasl = Sasl::Oauthbearer(SaslOauthbearerCreds {
+                username: "alice".into(),
+                host: "localhost".into(),
+                port: 587,
+                token: String::from("token").into(),
+            });
+            c.authenticate(sasl, domain(), Default::default())
+        }),
+        ("auth xoauth2", &[], |c| {
+            let sasl = Sasl::Xoauth2(SaslXoauth2Creds {
+                username: "alice".into(),
+                token: String::from("token").into(),
+            });
+            c.authenticate(sasl, domain(), Default::default())
+        }),
+        ("mail", &[], |c| c.mail(from(), Vec::new())),
+        ("rcpt", &[], |c| c.rcpt(to().remove(0), Vec::new())),
+        ("data", &[], |c| c.data(MESSAGE)),
+        ("data body", &[GO], |c| c.data(MESSAGE)),
+        ("rset", &[], |c| c.rset()),
+        ("noop", &[], |c| c.noop()),
+        ("quit", &[], |c| c.quit()),
+        ("send at mail", &[], send),
+        ("send at rcpt", &[OK], send),
+        ("send at data", &[OK, OK], send),
+        ("send at body", &[OK, OK, GO], send),
+        ("session at greeting", &[], |c| start(c, None, false)),
+        ("session at ehlo", &[READY], |c| start(c, None, false)),
+        ("session at starttls", &[READY, OK], |c| {
+            start(c, None, true)
+        }),
+        ("session at auth", &[READY, OK], |c| {
+            start(c, Some(plain()), false)
+        }),
+        #[cfg(feature = "scram")]
+        ("auth scram", &[], |c| {
+            use io_sasl::{rfc5801::SaslGs2ChannelBinding, rfc5802::SaslScramCreds};
+
+            let sasl = Sasl::ScramSha256(SaslScramCreds {
+                username: "alice".into(),
+                password: String::from("pencil").into(),
+                nonce: b"fyko+d2lbbFgONRv9qkxdawL".to_vec(),
+                channel_binding: SaslGs2ChannelBinding::Unsupported,
+            });
+            c.authenticate(sasl, domain(), Default::default())
+        }),
+    ];
+
+    let refusals: [(&[u8], bool); 3] = [
+        (b"421 4.3.2 closing\r\n", true),
+        (b"450 4.2.0 busy\r\n", false),
+        (b"550 5.7.1 no\r\n", false),
+    ];
+
+    for (name, accepted, command) in commands {
+        for (refusal, lost) in refusals {
+            let replies = accepted.iter().copied().chain([refusal, OK]);
+            let mut client = Scripted::new(replies);
+            let err = command(&mut client).unwrap_err();
+            let refusal = String::from_utf8_lossy(refusal);
+
+            assert_eq!(
+                err.is_connection_lost(),
+                lost,
+                "{name} answered {refusal:?}: {err:?}"
+            );
+        }
+    }
+}
+
 mod connect {
     use std::{
         env,
@@ -787,7 +933,7 @@ mod connect {
     use io_sasl::mechanism::Sasl;
     use io_smtp::{
         client::{IO, SmtpClient, SmtpClientError, SmtpClientStd, SmtpClientStdConnectOptions},
-        rfc5321::greeting::SmtpGreetingGetError,
+        rfc5321::{greeting::SmtpGreetingGetError, noop::SmtpNoopError},
         session::{SmtpSessionOpenError, SmtpSessionOpenOptions},
     };
     use pimalaya_stream::{
@@ -1265,6 +1411,60 @@ mod connect {
             "written after the connection was lost: {}",
             String::from_utf8_lossy(&rest)
         );
+    }
+
+    /// A server answering 421 is closing the connection: the next command
+    /// is refused unwritten, where it would have gone to a dead stream.
+    #[test]
+    fn a_command_after_a_421_reply_is_refused_unwritten() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut writer = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+
+            writer.write_all(b"220 localhost ESMTP\r\n").unwrap();
+            reader.read_line(&mut line).unwrap();
+            writer.write_all(b"250 localhost\r\n").unwrap();
+
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(line, "NOOP\r\n");
+            writer.write_all(b"421 4.3.2 closing\r\n").unwrap();
+
+            let mut rest = Vec::new();
+            let _ = reader.read_to_end(&mut rest);
+            rest
+        });
+
+        let url = Url::parse(&format!("smtp://127.0.0.1:{port}")).unwrap();
+        let (mut client, _) = SmtpClientStd::connect(&url, domain(), bounded()).unwrap();
+
+        let err = client.noop().unwrap_err();
+        assert!(
+            matches!(
+                err,
+                SmtpClientError::Noop(SmtpNoopError::Rejected { code: 421, .. })
+            ),
+            "{err:?}"
+        );
+
+        let again = client.noop();
+        assert!(
+            matches!(again, Err(SmtpClientError::ConnectionLost)),
+            "{again:?}"
+        );
+
+        drop(client);
+        let rest = server.join().unwrap();
+        assert!(
+            rest.is_empty(),
+            "written after the 421: {}",
+            String::from_utf8_lossy(&rest)
+        );
+        assert!(err.is_connection_lost(), "{err:?}");
     }
 
     /// A refused connect fails with the stream's own error.

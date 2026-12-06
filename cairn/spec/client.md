@@ -165,6 +165,11 @@ Once a command of `SmtpClientStd` failed with an error whose `SmtpClientError::i
 - WHEN it sends another `NOOP`
 - THEN it fails with `ConnectionLost` and the server receives nothing more
 
+### Scenario: A command after a 421
+- GIVEN an `SmtpClientStd` whose `NOOP` the server refused with `421`, the connection left open
+- WHEN it sends another `NOOP`
+- THEN it fails with `ConnectionLost` and the server receives nothing more
+
 ## Requirement: Only the network profile the std client holds
 
 `SmtpClientStd::connect` SHALL fail with `SmtpClientError::ProfileUnsupported`, naming the profile, when `session.profile` is not `NetProfile(0)`, before opening any socket: its `NetHost` holds the TLS and proxy of its options as profile 0 only. The error SHALL NOT tell a lost connection.
