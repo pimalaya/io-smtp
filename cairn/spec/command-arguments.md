@@ -12,7 +12,7 @@ What the caller puts in a command: the mailboxes of `MAIL FROM` and `RCPT TO`, t
 
 Every caller string reaching a `MAIL FROM`, `RCPT TO`, `EHLO`, `HELO`, `NOOP` or `AUTH` line SHALL pass a constructor enforcing its production and failing with `SmtpSyntaxError` otherwise: `SmtpLocalPart` (Dot-string or Quoted-string), `SmtpDomain` (Domain), `SmtpAddressLiteral` and `SmtpGeneralAddressLiteral` (RFC 5321 4.1.3), `SmtpParameter` (esmtp-keyword and esmtp-value), `SmtpString` (Atom or Quoted-string) and `SmtpAuthMechanism` (sasl-mech, RFC 4422 3.1). These types SHALL expose no writable field, so the six commands always serialise to one line, and their coroutines take them without a check of their own. The `AUTH` initial response is base64 and needs no check.
 
-`SmtpRaw` is the one exception: it SHALL send its line as given, a CR or LF included, which its documentation states.
+`smtp_raw` is the one exception: it SHALL send its line as given, a CR or LF included, which its documentation states.
 
 ### Scenario: A local part carrying a second command
 - GIVEN the address `a@x>\r\nRCPT TO:<eve@evil.example>@example.com`

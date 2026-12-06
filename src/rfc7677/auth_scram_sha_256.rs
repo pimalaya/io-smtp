@@ -427,7 +427,7 @@ mod tests {
 
     /// A success reply arriving in place of the server-final-message ends
     /// the exchange with the server signature unchecked, which the
-    /// mechanism refuses. This crate used to report it as a success.
+    /// mechanism refuses: it never reads as a success.
     #[test]
     fn success_without_server_final_returns_mechanism_error() {
         let ex = Exchange::new();

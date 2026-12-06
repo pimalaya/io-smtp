@@ -114,8 +114,8 @@ fn commands() -> Vec<(&'static str, Command)> {
         ("rset", |c| c.rset()),
         ("noop", |c| c.noop()),
         ("raw", |c| c.raw(Cow::Borrowed("VRFY bob")).map(drop)),
-        ("send", |c| {
-            c.send(
+        ("message_send", |c| {
+            c.message_send(
                 SmtpReversePath::SmtpMailbox(mailbox("a@localhost")),
                 vec![SmtpForwardPath(mailbox("b@localhost"))],
                 b"Subject: hi\r\n\r\nHello.\r\n",
@@ -198,7 +198,7 @@ fn a_failed_recipient_gives_its_step_as_source() {
     let mut client = Scripted::new([&b"250 OK\r\n"[..]]);
 
     let err = client
-        .send(
+        .message_send(
             SmtpReversePath::SmtpMailbox(mailbox("a@localhost")),
             vec![SmtpForwardPath(mailbox("b@localhost"))],
             b"Subject: hi\r\n\r\nHello.\r\n",

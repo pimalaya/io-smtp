@@ -106,7 +106,7 @@ fn oauth_xoauth2_rejected() {
     }
 }
 
-/// A whole message through `send`, the one-call MAIL FROM, RCPT TO and
+/// A whole message through `message_send`, the one-call MAIL FROM, RCPT TO and
 /// DATA exchange a mail client uses, its `Bcc:` header stripped on the
 /// way.
 #[test]
@@ -151,7 +151,7 @@ fn oauth_message_send() {
     .join("\r\n");
 
     client
-        .send(
+        .message_send(
             SmtpReversePath::SmtpMailbox(mailbox.clone()),
             vec![SmtpForwardPath(mailbox)],
             message.as_bytes(),

@@ -94,6 +94,20 @@ change: flat-io-feasibility
 
 ## Verdict
 
-- [ ] Write report.md: one section per question, its evidence, go or no go
-- [ ] On go: write the landing change (core crate, io-smtp migration, tests, docs, spec, changelog); on no go: archive this change with the reason
+- [x] Verdict (owner ruling, 2026-12-06): go, io-free is the answer. Written in proposal.md and cairn/log/2026-12-06-flat-io-feasibility.md instead of a report.md
+- [x] The landing changes: io-free's own repository, io-smtp's port (cairn/log 2026-12-05 and 2026-12-06), the family migration (io-free cairn/changes/family-migration)
 - [ ] No switch of io-imap to the core before io-smtp is green on every light (owner ruling 2026-12-04): every audit group landed; Miri in both models, the model-based and differential harnesses and the fuzz campaigns clean; coverage full or each uncovered line justified; the core renamed io-free and published, io-smtp pinned to it and released as its next minor; at least one app (himalaya) on it with its live suites green. Until then io-imap work stays on the scratch port (~/code/pimalaya/.flat-io/io-imap-flat) and in analysis.
+
+## Closure (2026-12-06)
+
+The study closed on the owner's go. The items left open above did not land here and are not done in this change; each moved, or was dropped with the design it measured:
+
+- Miri over the whole suite and a safe `relife`: `relife` and the waker slot went with the core to io-free, whose cairn carries its soundness work.
+- The pump fuzzer: io-free's concern, the protocol fuzz targets staying in fuzz/.
+- io-imap and io-managesieve taking the shape of `SmtpClientStd`: done by their own ports onto io-free.
+- The rustc `Send` reproduction (examples/rustc-send-bug) and its report to rust-lang/rust#110338: dropped with the lowering it reproduced, gone from the core since 2026-12-03; the example left the crate.
+- Concurrency: one pump per task, as the family ports run; no tagged requests in flight.
+- `NetHost` next to pimalaya-stream: done, `pimalaya_stream::net::NetHost` (cairn/log/2026-12-06-std-client-on-net-host.md); its loopback suite stays in tests/hosts.rs, run with the TLS backend of the dev-dependency.
+- The two-protocol application and two core versions in one build: io-free's family-migration and Himalaya.
+- Line counts, compiler errors, benches, future sizes, binary sizes and a `no_std` build of the core: io-free's concern, not measured here.
+- The experiment examples examples/send-backends, examples/std_jmap_levels.rs and examples/rustc-send-bug left the crate (cairn/changes/archive/pre-merge-review).

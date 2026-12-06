@@ -126,7 +126,7 @@ The methods of `SmtpClient` and `SmtpClientAsync` SHALL accept their paths, doma
 
 ### Scenario: Paths parsed from the caller's strings
 - GIVEN a reverse path and forward paths parsed from strings the caller owns
-- WHEN it calls `send` with them, then drops the strings
+- WHEN it calls `message_send` with them, then drops the strings
 - THEN the code compiles and the server receives `MAIL FROM`, `RCPT TO` and `DATA`
 
 ## Requirement: A write answered has reached the transport

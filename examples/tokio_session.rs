@@ -15,8 +15,10 @@
 //!
 //! `smtp://` opens plain TCP, `smtps://` implicit TLS and `unix://` a
 //! local socket. Setting `STARTTLS=1` on an `smtp://` URL takes the
-//! upgrade path. Omitting the credentials stops after the EHLO
-//! exchange, which is what a pre-authenticated socket proxy wants.
+//! upgrade path. The password is refused over plain TCP not upgraded,
+//! unless `ALLOW_CLEARTEXT_AUTH=1`. Omitting the credentials stops after
+//! the EHLO exchange, which is what a pre-authenticated socket proxy
+//! wants.
 
 use std::{borrow::Cow, env, error::Error, io, pin::pin, sync::Arc};
 
@@ -48,6 +50,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let url = Url::parse(&env::var("URL")?)?;
     let starttls = env::var("STARTTLS").is_ok();
+    let allow_cleartext_auth = env::var("ALLOW_CLEARTEXT_AUTH").is_ok();
 
     let domain = env::var("DOMAIN").unwrap_or_else(|_| "localhost".to_string());
     let domain = SmtpEhloDomain::try_from(domain.as_str())?;
@@ -69,6 +72,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let opts = SmtpSessionOpenOptions {
         starttls,
+        allow_cleartext_auth,
         alpn: default_alpn(),
         ..Default::default()
     };

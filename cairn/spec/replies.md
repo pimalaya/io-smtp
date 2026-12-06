@@ -45,7 +45,7 @@ Reply text SHALL accept HT, every byte from 0x20 but DEL, decoded as UTF-8 with 
 
 ## Requirement: A refused greeting or EHLO is a rejection
 
-`SmtpGreetingGet` and `SmtpEhlo` SHALL read their reply as any other reply, and SHALL complete with `Rejected { code, message }` when its code is not 220, respectively 250. `ParseResponse` SHALL be left to bytes that are no reply at all. A caller can so tell a transient refusal from a permanent one, and an `EHLO` the server does not know (500, 502) from the rest.
+`smtp_greeting_get` and `smtp_ehlo` SHALL read their reply as any other reply, and SHALL complete with `Rejected { code, message }` when its code is not 220, respectively 250. `ParseResponse` SHALL be left to bytes that are no reply at all. A caller can so tell a transient refusal from a permanent one, and an `EHLO` the server does not know (500, 502) from the rest.
 
 ### Scenario: A banner turning the client away
 - GIVEN a server greeting with `554-5.7.1 Service unavailable\r\n554 5.7.1 client host blocked\r\n`

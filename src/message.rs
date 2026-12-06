@@ -69,7 +69,7 @@
 
 use core::{error::Error, fmt};
 
-use alloc::{borrow::Cow, string::String, vec::Vec};
+use alloc::{borrow::Cow, boxed::Box, string::String, vec::Vec};
 
 use bounded_static::IntoBoundedStatic;
 use log::debug;
@@ -81,9 +81,10 @@ use crate::{
         data::{SmtpDataError, smtp_data},
         mail::{SmtpMailError, smtp_mail},
         rcpt::{SmtpRcptError, smtp_rcpt},
-        rset::smtp_rset,
+        rset::{SmtpRsetError, smtp_rset},
     },
     scan::position,
+    send::SmtpCommandSendError,
 };
 use io_free::{io::Io, net::Handle};
 
@@ -99,8 +100,9 @@ const CLOSING: u16 = 421;
 /// The message reached nobody, except after
 /// [`SmtpDataError::Unconfirmed`], where it may have. When the server
 /// refused a recipient or the DATA command, RSET was sent first, so the
-/// connection is ready for another transaction; after any other failure,
-/// drop it.
+/// connection is ready for another transaction, unless that RSET failed
+/// ([`ResetFailed`](Self::ResetFailed)); after any other failure, drop
+/// it.
 #[derive(Debug)]
 pub enum SmtpMessageSendError {
     /// The MAIL FROM step failed.
@@ -116,6 +118,14 @@ pub enum SmtpMessageSendError {
     NoRecipient(Vec<SmtpMessageSendRefusal>),
     /// The DATA step failed.
     Data(SmtpDataError),
+    /// The transaction was aborted after `failure`, and the RSET was not
+    /// written, or its reply not read whole: the stream is out of step.
+    ResetFailed {
+        /// Why the transaction was aborted.
+        failure: Box<SmtpMessageSendError>,
+        /// Why the RSET failed.
+        cause: SmtpCommandSendError,
+    },
 }
 
 impl fmt::Display for SmtpMessageSendError {
@@ -125,6 +135,9 @@ impl fmt::Display for SmtpMessageSendError {
             Self::RcptTo { forward_path, .. } => write!(f, "Recipient {forward_path}"),
             Self::NoRecipient(_) => f.write_str("SMTP server refused every recipient"),
             Self::Data(err) => fmt::Display::fmt(err, f),
+            Self::ResetFailed { failure, .. } => {
+                write!(f, "{failure}, and the RSET after it failed")
+            }
         }
     }
 }
@@ -136,6 +149,7 @@ impl Error for SmtpMessageSendError {
             Self::RcptTo { error, .. } => Some(error),
             Self::NoRecipient(_) => None,
             Self::Data(err) => err.source(),
+            Self::ResetFailed { cause, .. } => Some(cause),
         }
     }
 }
@@ -192,7 +206,8 @@ pub struct SmtpMessageSendOptions {
 /// [`SmtpMessageSendOptions::skip_refused_recipients`] is set: the
 /// refused recipients are then returned once the others got the
 /// message. When the server refused a recipient or the DATA command,
-/// `RSET` is sent before failing, whatever it answers.
+/// `RSET` is sent before failing, whatever it answers; an RSET whose reply
+/// never comes whole fails with [`SmtpMessageSendError::ResetFailed`].
 pub async fn smtp_message_send<V: SmtpIo>(
     io: Io<V>,
     handle: Handle,
@@ -269,19 +284,30 @@ pub async fn smtp_message_send<V: SmtpIo>(
 }
 
 /// Closes the transaction with `RSET` when `reset`, then fails with
-/// `error` whatever the server answered.
+/// `error`, whether the server accepted the RSET or refused it.
+///
+/// An RSET not written, or whose reply was not read whole, gives back
+/// [`SmtpMessageSendError::ResetFailed`] around `error`: the stream is out
+/// of step.
 async fn abort<V: SmtpIo>(
     io: Io<V>,
     handle: Handle,
     reset: bool,
     error: SmtpMessageSendError,
 ) -> SmtpMessageSendError {
-    if reset {
-        debug!("rset after: {error}");
-        let _ = smtp_rset(io, handle).await;
+    if !reset {
+        return error;
     }
 
-    error
+    debug!("rset after: {error}");
+
+    match smtp_rset(io, handle).await {
+        Err(SmtpRsetError::Send(cause)) => SmtpMessageSendError::ResetFailed {
+            failure: Box::new(error),
+            cause,
+        },
+        Ok(()) | Err(SmtpRsetError::Rejected { .. }) => error,
+    }
 }
 
 /// Removes every `Bcc` and `Resent-Bcc` field, folded lines included,
@@ -556,11 +582,24 @@ mod tests {
 
     #[test]
     fn keeps_the_first_error_when_rset_fails() {
-        for rset_reply in [b"500 what\r\n".as_slice(), b""] {
-            let replies = [OK, b"550 no such user\r\n", rset_reply];
-            let (_, result) = sent(&["c@x"], Default::default(), &replies);
-            assert!(matches!(result, Err(SmtpMessageSendError::RcptTo { .. })));
-        }
+        let replies = [OK, b"550 no such user\r\n", b"500 what\r\n"];
+        let (_, result) = sent(&["c@x"], Default::default(), &replies);
+        assert!(matches!(result, Err(SmtpMessageSendError::RcptTo { .. })));
+    }
+
+    /// An RSET whose reply never came whole leaves the stream out of
+    /// step, so the failure says so around the error it followed.
+    #[test]
+    fn a_lost_rset_wraps_the_first_error() {
+        let replies = [OK, b"550 no such user\r\n", b""];
+        let (_, result) = sent(&["c@x"], Default::default(), &replies);
+
+        let Err(SmtpMessageSendError::ResetFailed { failure, cause }) = result else {
+            panic!("expected SmtpMessageSendError::ResetFailed, got {result:?}");
+        };
+
+        assert!(matches!(*failure, SmtpMessageSendError::RcptTo { .. }));
+        assert!(matches!(cause, SmtpCommandSendError::Eof));
     }
 
     #[test]

@@ -14,7 +14,7 @@ use arbitrary::Arbitrary;
 use io_free::{
     buffer::ReadBuffer,
     io::Io,
-    net::Handle,
+    net::{Handle, NetOutput, NetYield},
     pump::{Pump, PumpState},
 };
 use io_sasl::{
@@ -131,10 +131,19 @@ fn check<F: Future>(coroutine: F, reads: &[Vec<u8>]) -> (usize, F::Output) {
                 request: ask,
                 answer,
             } => match ask {
-                SmtpYield::Write(_) => answer.reply(SmtpOutput::Write(Ok(()))),
-                SmtpYield::Connect(_) => answer.reply(SmtpOutput::Connect(Ok(HANDLE))),
-                SmtpYield::TlsUpgrade(_) => answer.reply(SmtpOutput::TlsUpgrade(Ok(()))),
-                SmtpYield::Read((handle, _)) => {
+                SmtpYield::Net(NetYield::Write(_)) => {
+                    answer.reply(SmtpOutput::Net(NetOutput::Write(Ok(()))))
+                }
+                SmtpYield::Net(NetYield::Connect(_)) => {
+                    answer.reply(SmtpOutput::Net(NetOutput::Connect(Ok(HANDLE))))
+                }
+                SmtpYield::Net(NetYield::TlsUpgrade(_)) => {
+                    answer.reply(SmtpOutput::Net(NetOutput::TlsUpgrade(Ok(()))))
+                }
+                SmtpYield::Net(NetYield::Close(_)) => {
+                    answer.reply(SmtpOutput::Net(NetOutput::Close(Ok(()))))
+                }
+                SmtpYield::Net(NetYield::Read((handle, _))) => {
                     if pending.is_empty() {
                         pending = reads.next().map(Vec::as_slice).unwrap_or_default();
                     }

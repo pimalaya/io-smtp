@@ -29,6 +29,15 @@ io-sasl computes more mechanisms than this crate frames. Credentials for one io-
 
 Given credentials, the `AUTH` exchange SHALL follow the STARTTLS upgrade and the second `EHLO` it requires, never precede them, so a mechanism carrying a password or a token is never framed over cleartext on a connection that was going to be upgraded.
 
+## Requirement: Cleartext credentials
+
+A mechanism disclosing a reusable credential, meaning PLAIN, LOGIN, OAUTHBEARER and XOAUTH2, SHALL be refused by `smtp_session_start` (and so `smtp_session_open` and `SmtpClientStd::connect`) with `SmtpSessionOpenError::CleartextAuth`, naming the mechanism, before `AUTH` is written over a plain TCP transport not upgraded with STARTTLS, unless `SmtpSessionOpenOptions::allow_cleartext_auth` is set. Implicit TLS, a connection after a STARTTLS upgrade and a local socket count as protected. SCRAM-SHA-256, ANONYMOUS and EXTERNAL are unaffected. The rule and its wording are io-managesieve's. `smtp_authenticate`, run by the caller itself, does not check: the transport is the session's knowledge.
+
+### Scenario: PLAIN over plain TCP
+- GIVEN an `smtp://` transport without STARTTLS and PLAIN credentials
+- WHEN the session opens with the default options
+- THEN it fails with `CleartextAuth(Plain)` after EHLO and writes no `AUTH`; with `allow_cleartext_auth` it authenticates
+
 ## Requirement: The advertised mechanisms are readable from the EHLO response
 
 `SmtpAuthCapability::parse` SHALL read the raw `AUTH` capability line, rejecting a line whose first token is not `AUTH`, and SHALL expose the advertised mechanism names through `has` (case-insensitive) and `mechanisms`. Both SHALL borrow from the capability line rather than allocating names, the response outliving the read.
@@ -45,7 +54,7 @@ OAUTHBEARER and XOAUTH2 SHALL each be exercised by an ignored live test against 
 
 ## Requirement: A rejected token and a whole message are verified live
 
-An ignored live test against Exchange Online SHALL connect with a token the server refuses and expect the failure at the XOAUTH2 step, refused outright with no error challenge. Another SHALL send one message through `SmtpClient::send`, the one-call exchange a mail client uses, to the authenticated mailbox only.
+An ignored live test against Exchange Online SHALL connect with a token the server refuses and expect the failure at the XOAUTH2 step, refused outright with no error challenge. Another SHALL send one message through `SmtpClient::message_send`, the one-call exchange a mail client uses, to the authenticated mailbox only.
 
 ## Requirement: The XOAUTH2 error challenge is verified live
 
@@ -67,6 +76,8 @@ The text of a SCRAM-SHA-256 success reply SHALL be read as the server-final-mess
 When a 334 challenge cannot be answered, its payload not being base64, the mechanism refusing it, or LOGIN being prompted a third time, every mechanism coroutine SHALL send the `*` line (RFC 4954 4), read one reply, and then fail with the error that made it give up, whatever that reply is and even when the connection ends under it. The server is so left expecting a command, not a response, and the caller may try another mechanism on the same connection.
 
 No `*` SHALL be sent where the server is not waiting: after a rejection, after a transport failure, or after a success reply the mechanism refuses (a server signature that does not verify in a 235, a success before the expected challenge). In that last case the server holds the session authenticated while the client does not trust it: the connection is not fit for further use.
+
+LOGIN prompted a third time is a refusal read whole, so when its `*` is not written or its reply not read whole the exchange SHALL fail with that failure (`SmtpAuthLoginError::Send`), telling the stream out of step, instead of the refusal.
 
 ### Scenario: A server-first message SCRAM refuses
 - GIVEN a SCRAM-SHA-256 exchange and a server answering `334 Zm9v`

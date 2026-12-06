@@ -67,6 +67,23 @@ pub(crate) async fn auth_cancel<V: SmtpIo, E>(io: Io<V>, handle: Handle, error: 
     error
 }
 
+/// Cancels the exchange after a refusal read whole; whatever the server
+/// answers, it fails with `error`, unless the cancellation was not
+/// written or its reply not read whole, which fails with that failure:
+/// the stream is then out of step.
+pub(crate) async fn auth_cancel_refused<V: SmtpIo, E>(io: Io<V>, handle: Handle, error: E) -> E
+where
+    E: From<SmtpCommandSendError>,
+{
+    debug!("cancel exchange");
+    let data: Vec<u8> = SmtpAuthData::Cancel.into();
+
+    match smtp_command_send_owned(io, handle, data).await {
+        Ok(_) => error,
+        Err(err) => err.into(),
+    }
+}
+
 /// Ends a successful exchange, refreshing the capabilities when asked.
 pub(crate) async fn auth_done<V: SmtpIo>(
     io: Io<V>,

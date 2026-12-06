@@ -177,7 +177,10 @@ fn backend(addr: SocketAddr, memo: &Arc<PimSecretMemo>) -> AppBackend {
             port: addr.port(),
         },
         domain: SmtpEhloDomain::try_from("localhost").unwrap(),
-        session: SmtpSessionOpenOptions::default(),
+        session: SmtpSessionOpenOptions {
+            allow_cleartext_auth: true,
+            ..Default::default()
+        },
         sasl: Some(SmtpPimSasl::Plain {
             authzid: None,
             authcid: String::from("alice"),

@@ -87,7 +87,9 @@ fuzz_target!(|input: Input| {
                     output.extend(bytes);
                     SmtpServerArg::None
                 }
-                SmtpCoroutineState::Yielded(SmtpServerYield::WantsTlsUpgrade) => SmtpServerArg::None,
+                SmtpCoroutineState::Yielded(SmtpServerYield::WantsTlsUpgrade) => {
+                    SmtpServerArg::None
+                }
                 SmtpCoroutineState::Yielded(yielded) => decide(&yielded),
             };
 
@@ -115,6 +117,9 @@ fuzz_target!(|input: Input| {
             && line[..3].iter().all(u8::is_ascii_digit)
             && matches!(line[3], b' ' | b'-' | b'\r');
         assert!(well_formed, "malformed reply line {line:?}");
-        assert!(!line[..line.len() - 1].contains(&b'\r'), "CR inside a reply line");
+        assert!(
+            !line[..line.len() - 1].contains(&b'\r'),
+            "CR inside a reply line"
+        );
     }
 });

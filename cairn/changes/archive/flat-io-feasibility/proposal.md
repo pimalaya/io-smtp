@@ -1,7 +1,7 @@
 ---
 cairn: change
 id: flat-io-feasibility
-status: active
+status: landed
 created: 2026-12-02
 ---
 
@@ -30,3 +30,9 @@ The server session (src/server/session.rs) keeps its hand-written state machine 
 ## Not in scope
 
 Tests, docs and spec of the crate itself, its release, and its consumers: all of them wait for the verdict.
+
+## Verdict (2026-12-06)
+
+Go, by owner ruling: io-free is the answer. The core this study extracted became the io-free crate, and the family moved onto it on its `coroutine-v2` branches, io-smtp first (cairn/log/2026-12-05 to 2026-12-06 of this repository, io-free cairn/changes/family-migration). The study's open questions did not stop the design and moved with it: soundness, Miri and the pump fuzzer to io-free; `NetHost` and its loopback suite to pimalaya-stream; the cross-crate application and the line counts to io-free's family-migration and Himalaya. No report.md was written: the verdict and where each open item went are in tasks.md and cairn/log/2026-12-06-flat-io-feasibility.md.
+
+The study's experiment examples (examples/send-backends, examples/std_jmap_levels.rs, examples/rustc-send-bug) left the crate with the verdict: they tested the design, not io-smtp, and send-backends no longer built against pimalaya-stream's `coroutine-v2` head.

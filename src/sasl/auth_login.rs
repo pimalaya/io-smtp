@@ -91,7 +91,9 @@ use crate::{
     rfc4954::{
         auth::{SmtpAuthCommand, SmtpAuthMechanism},
         auth_data::SmtpAuthChallengeError,
-        exchange::{auth_cancel, auth_continue, auth_done, sasl_answer, sasl_resume},
+        exchange::{
+            auth_cancel, auth_cancel_refused, auth_continue, auth_done, sasl_answer, sasl_resume,
+        },
     },
     rfc5321::{SmtpEhloDomain, SmtpReplyCode, SmtpResponse, ehlo::SmtpEhloError},
     send::{SmtpCommandSendError, smtp_command_send_owned},
@@ -252,7 +254,7 @@ pub async fn smtp_auth_login<V: SmtpIo>(
         let err = SmtpAuthLoginError::Rejected { code, message };
 
         if prompt {
-            return Err(auth_cancel(io, handle, err).await);
+            return Err(auth_cancel_refused(io, handle, err).await);
         }
 
         return Err(err);
@@ -432,6 +434,28 @@ mod tests {
             panic!("expected SmtpAuthLoginError::Rejected, got {err:?}");
         };
         assert_eq!(code, 334);
+    }
+
+    /// A cancellation never answered leaves the stream out of step, so
+    /// the exchange fails with the failure of the cancellation.
+    #[test]
+    fn third_prompt_cancelled_without_a_reply_returns_send_error() {
+        let steps = [
+            Write(AUTH),
+            Read(USERNAME_PROMPT),
+            Write(USERNAME),
+            Read(PASSWORD_PROMPT),
+            Write(PASSWORD),
+            Read(b"334 T1RQOg==\r\n"),
+            Write(b"*\r\n"),
+            Read(b""),
+        ];
+
+        let err = run(&SmtpAuthLoginOptions::default(), &steps).unwrap_err();
+
+        let SmtpAuthLoginError::Send(SmtpCommandSendError::Eof) = err else {
+            panic!("expected SmtpAuthLoginError::Send(Eof), got {err:?}");
+        };
     }
 
     #[test]

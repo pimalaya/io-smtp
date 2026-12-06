@@ -10,7 +10,7 @@ How the errors of this crate read once printed, link by link through `source()`.
 
 ## Requirement: An error names its cause once
 
-An error of this crate wrapping another error SHALL print its own level only and SHALL return the wrapped error from `source()`, or SHALL be transparent, printing the inner error's message and returning the inner error's source. No error SHALL print the message of an error it returns as a source. A variant holding a cause opaque to the caller (a parser's message, a reply's text, the payload of an error challenge) MAY print it. Every error message SHALL start with a capital and SHALL NOT end with a dot.
+An error of this crate wrapping another error SHALL print its own level only and SHALL return the wrapped error from `source()`, or SHALL be transparent, printing the inner error's message and returning the inner error's source. No error SHALL print the message of an error it returns as a source. Every error SHALL be written by hand, its own `Display` and `Error` impls, with no derive crate. A variant holding a cause opaque to the caller (a parser's message, a reply's text, the payload of an error challenge) MAY print it. Every error message SHALL start with a capital and SHALL NOT end with a dot.
 
 ### Scenario: A read fails under a command
 - GIVEN a client whose stream fails a read with `peer reset`
@@ -24,7 +24,7 @@ An error of this crate wrapping another error SHALL print its own level only and
 
 ## Requirement: A lost connection is told apart
 
-`SmtpClientError::is_connection_lost` SHALL be true for a failure that may leave a reply, or part of one, on the stream: a network failure or a deadline passed, the end of the stream, a reply past `SMTP_MAX_REPLY_LEN` or that does not parse, `SmtpDataError::Unconfirmed`, bytes past a STARTTLS reply (`Injection`, `StartTlsInjection`), an AUTH exchange failing on a challenge or in its mechanism, `Transport` and `ConnectionLost`. It SHALL be false for a refusal read whole, for a success reply where an AUTH challenge was expected, and for a refusal before any write (`AlpnConflict`, `ProfileUnsupported`, `StartTlsOverTls`, `StartTlsOverUnix`, `UnsupportedMechanism`, the URL errors). A refusal followed by a recovery the coroutine sends itself (the `*` cancelling an AUTH LOGIN prompt, the `RSET` of a message send) comes back as that refusal even when the recovery failed, so it is not told lost.
+`SmtpClientError::is_connection_lost` SHALL be true for a failure that may leave a reply, or part of one, on the stream: a network failure or a deadline passed, the end of the stream, a reply past `SMTP_MAX_REPLY_LEN` or that does not parse, `SmtpDataError::Unconfirmed`, bytes past a STARTTLS reply (`Injection`, `StartTlsInjection`), an AUTH exchange failing on a challenge or in its mechanism, a failed RSET after a refused transaction (`SmtpMessageSendError::ResetFailed`), `Transport` and `ConnectionLost`. It SHALL be false for a refusal read whole, for a success reply where an AUTH challenge was expected, and for a refusal before any write (`AlpnConflict`, `ProfileUnsupported`, `StartTlsOverTls`, `StartTlsOverUnix`, `UnsupportedMechanism`, `CleartextAuth`, the URL errors). No error reports bytes past a greeting, which stay unread for the next reply.
 
 ### Scenario: A NOOP timing out, then one refused
 - GIVEN a `NOOP` whose read timed out, and a `NOOP` refused with `550 no`

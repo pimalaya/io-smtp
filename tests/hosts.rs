@@ -164,7 +164,7 @@ fn blocking_std_host() {
     let mut client = connect(addr, domain());
 
     let options = SmtpMessageSendOptions::default();
-    let refused = client.send(from(), to(), MESSAGE, options).unwrap();
+    let refused = client.message_send(from(), to(), MESSAGE, options).unwrap();
     assert!(refused.is_empty());
     client.quit().unwrap();
 
@@ -212,7 +212,7 @@ fn blocking_std_host_with_borrowed_paths() {
     let mut client = connect(addr, envelope.domain());
 
     let options = SmtpMessageSendOptions::default();
-    let refused = client.send(envelope.from(), envelope.to(), MESSAGE, options);
+    let refused = client.message_send(envelope.from(), envelope.to(), MESSAGE, options);
     assert!(refused.unwrap().is_empty());
     client.quit().unwrap();
     drop(envelope);
@@ -304,7 +304,10 @@ async fn tokio_current_thread_host() {
     client.greeting().await.unwrap();
     client.ehlo(domain()).await.unwrap();
     let options = SmtpMessageSendOptions::default();
-    let refused = client.send(from(), to(), MESSAGE, options).await.unwrap();
+    let refused = client
+        .message_send(from(), to(), MESSAGE, options)
+        .await
+        .unwrap();
     assert!(refused.is_empty());
     client.quit().await.unwrap();
 
@@ -322,7 +325,7 @@ async fn tokio_current_thread_host_with_borrowed_paths() {
     client.greeting().await.unwrap();
     client.ehlo(envelope.domain()).await.unwrap();
     let options = SmtpMessageSendOptions::default();
-    let refused = client.send(envelope.from(), envelope.to(), MESSAGE, options);
+    let refused = client.message_send(envelope.from(), envelope.to(), MESSAGE, options);
     assert!(refused.await.unwrap().is_empty());
     client.quit().await.unwrap();
     drop(envelope);
@@ -355,7 +358,10 @@ async fn tokio_multi_thread_host_spawning_each_command() {
     let client = tokio::spawn(async move {
         let mut client = client;
         let options = SmtpMessageSendOptions::default();
-        let refused = client.send(from(), to(), MESSAGE, options).await.unwrap();
+        let refused = client
+            .message_send(from(), to(), MESSAGE, options)
+            .await
+            .unwrap();
         assert!(refused.is_empty());
         client
     });

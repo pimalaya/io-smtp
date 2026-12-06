@@ -1,9 +1,0 @@
-[package]
-name = "rustc-send-bug"
-description = "The rustc bug keeping primitives from being lowered"
-version = "0.0.0"
-edition = "2024"
-publish = false
-
-[features]
-value-capture = []
