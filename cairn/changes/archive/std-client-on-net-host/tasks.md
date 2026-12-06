@@ -15,7 +15,7 @@ change: std-client-on-net-host
 - [x] Examples: std_jmap_levels and send-backends bind pimalaya-stream's `NetHost` with an explicit match; send-backends depends on pimalaya-stream `net` + `rustls-ring` and io-smtp `std`
 - [x] CI: the live suites run without `--features rustls-ring`
 - [x] Docs: src/lib.rs header, client module docs, README, CHANGELOG
-- [ ] Owner review of this proposal and delta
-- [ ] Fold delta.md into cairn/spec/client.md and cairn/spec/auth.md, write the log entry, archive the change
-- [ ] Drop the pimalaya-stream path patch once pimalaya-stream with `net` is released, and bump the dependency to that version
+- [x] Owner review: landing accepted on 2026-12-06, the owner reviewing the folded spec diff
+- [x] Fold delta.md into cairn/spec/client.md and cairn/spec/auth.md, write the log entry, archive the change (2026-12-06, with connect-profiles, pim-backend and deadlines-and-lost-connection; the auth.md requirement is the one family-alignment wrote since)
+- [ ] Drop the pimalaya-stream patch once pimalaya-stream with `net` is released, and bump the dependency to that version (open past landing: the patch is a git pin on pimalaya-stream's `coroutine-v2` branch, per io-free's family-migration rulings, until the family release)
 - [x] `new(stream)` dropped with `NetHost::adopt`: replies.rs, error_chain.rs and the failed read of hosts.rs over tests/scripted (a client implementing `SmtpClient` on a script); the std client's own behaviours (send, STARTTLS injection, buffer limit) over `connect` against a loopback server; `an_adopted_stream_is_never_upgraded`, `a_write_answered_has_reached_the_peer` and the example std_client_light removed, their subject gone

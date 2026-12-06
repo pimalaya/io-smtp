@@ -12,6 +12,6 @@ change: deadlines-and-lost-connection
 - [x] `the_connection_is_lost_mid_reply_only`: the classification, lost and kept
 - [x] `starttls_plaintext_blocks_the_upgrade_after_it` kept under its name: the upgrade asked after the injection in another run is now refused with `ConnectionLost`, so the `TlsUpgradeUnread(14)` assertion moved to an upgrade asked in the same run as the STARTTLS, on a second connection; every assertion kept
 - [x] CHANGELOG
-- [ ] Owner review of this proposal and delta
-- [ ] Carry the failure of a recovery (AUTH cancel, RSET after a refusal) so `is_connection_lost` sees it (see the proposal, "Found, not fixed here")
-- [ ] Fold into cairn/spec/client.md and cairn/spec/errors.md with std-client-on-net-host, log, archive
+- [x] Owner review: landing accepted on 2026-12-06, the owner reviewing the folded spec diff
+- [ ] Carry the failure of a recovery (AUTH cancel, RSET after a refusal) so `is_connection_lost` sees it (see the proposal, "Found, not fixed here"; open past landing, a follow-up with its own trigger, the gap stated in cairn/spec/errors.md)
+- [x] Fold into cairn/spec/client.md and cairn/spec/errors.md with std-client-on-net-host, log, archive (2026-12-06)

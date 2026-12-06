@@ -21,3 +21,12 @@ An error of this crate wrapping another error SHALL print its own level only and
 - GIVEN a client whose server accepts `MAIL FROM`, then whose stream fails a read with `peer reset`
 - WHEN it sends a message to `b@localhost`
 - THEN the error chain reads `Recipient <b@localhost>`, `SMTP RCPT TO failed`, `SMTP command failed`, `Network request failed`, `peer reset`
+
+## Requirement: A lost connection is told apart
+
+`SmtpClientError::is_connection_lost` SHALL be true for a failure that may leave a reply, or part of one, on the stream: a network failure or a deadline passed, the end of the stream, a reply past `SMTP_MAX_REPLY_LEN` or that does not parse, `SmtpDataError::Unconfirmed`, bytes past a STARTTLS reply (`Injection`, `StartTlsInjection`), an AUTH exchange failing on a challenge or in its mechanism, `Transport` and `ConnectionLost`. It SHALL be false for a refusal read whole, for a success reply where an AUTH challenge was expected, and for a refusal before any write (`AlpnConflict`, `ProfileUnsupported`, `StartTlsOverTls`, `StartTlsOverUnix`, `UnsupportedMechanism`, the URL errors). A refusal followed by a recovery the coroutine sends itself (the `*` cancelling an AUTH LOGIN prompt, the `RSET` of a message send) comes back as that refusal even when the recovery failed, so it is not told lost.
+
+### Scenario: A NOOP timing out, then one refused
+- GIVEN a `NOOP` whose read timed out, and a `NOOP` refused with `550 no`
+- WHEN `is_connection_lost` reads their errors
+- THEN it is true for the first and false for the second

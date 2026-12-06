@@ -1,7 +1,7 @@
 ---
 cairn: change
 id: std-client-on-net-host
-status: active
+status: landed
 created: 2026-12-04
 ---
 

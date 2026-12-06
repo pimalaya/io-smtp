@@ -1,7 +1,7 @@
 ---
 cairn: change
 id: connect-profiles
-status: active
+status: landed
 created: 2026-12-05
 ---
 

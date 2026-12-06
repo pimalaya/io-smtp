@@ -14,7 +14,7 @@ io-smtp SHALL frame ANONYMOUS (RFC 4505), LOGIN, PLAIN (RFC 4616), OAUTHBEARER (
 
 `rfc4954::authenticate::smtp_authenticate` SHALL run the coroutine of the mechanism the credentials (io-sasl's `Sasl`) name, with `SmtpAuthenticateOptions`, and SHALL be the only SASL method of the client traits, `authenticate(sasl, domain, opts)`, and the SASL step of `smtp_session_open`.
 
-The `scram` feature SHALL NOT pull `rand`: the coroutine takes the client nonce with the credentials, so the coroutine layer with `scram` builds without std. `rand` SHALL come with the `std` feature, the connect it gates being the only code drawing a nonce, and without its default features beyond `thread_rng`.
+The `scram` feature SHALL NOT pull `rand`: the coroutine takes the client nonce with the credentials, so the coroutine layer with `scram` builds without std. `rand` SHALL come with the `std` feature, `SmtpClientStd::connect` and the `pim` backend being the only code drawing a nonce, and without its default features beyond `thread_rng`.
 
 io-sasl computes more mechanisms than this crate frames. Credentials for one io-smtp has no coroutine for SHALL fail `smtp_authenticate` with `SmtpAuthenticateError::UnsupportedMechanism`, and a session with `SmtpSessionOpenError::UnsupportedMechanism`, naming the mechanism, before anything is written, rather than skipping the exchange silently: a caller learns which of its credentials this crate cannot use. A mechanism io-sasl gains under a feature this crate does not enable falls into that same arm, so a build combining the two cannot authenticate by accident.
 
@@ -25,7 +25,7 @@ io-sasl computes more mechanisms than this crate frames. Credentials for one io-
 
 ## Requirement: A session authenticates at most once, after any upgrade
 
-`SmtpSessionOpen` SHALL take an `Option<Sasl>` and, given `None`, SHALL stop after the `EHLO` exchange, sending no `AUTH` command at all. That is the unauthenticated relay, and it SHALL NOT be reported as an error.
+`smtp_session_open` and `smtp_session_start` SHALL take an `Option<Sasl>` and, given `None`, SHALL stop after the `EHLO` exchange, sending no `AUTH` command at all. That is the unauthenticated relay, and it SHALL NOT be reported as an error.
 
 Given credentials, the `AUTH` exchange SHALL follow the STARTTLS upgrade and the second `EHLO` it requires, never precede them, so a mechanism carrying a password or a token is never framed over cleartext on a connection that was going to be upgraded.
 
@@ -75,7 +75,7 @@ No `*` SHALL be sent where the server is not waiting: after a rejection, after a
 
 ## Requirement: The SCRAM iteration count is bounded
 
-The iteration count a server announces in its server-first-message SHALL be checked against a floor and a ceiling before any key is derived, the derivation running inside one resume for as long as the count says. The bounds SHALL default to those of io-sasl, 4096 and five million, and SHALL be reachable at every layer running the exchange: `SmtpAuthScramSha256Options::scram`, `SmtpSessionOpenOptions::scram_min_iterations` and `scram_max_iterations`, which `SmtpClientStd::connect` hands over with the rest of the session options, and the options argument of `auth_scram_sha256` on both client traits.
+The iteration count a server announces in its server-first-message SHALL be checked against a floor and a ceiling before any key is derived, the derivation running inside one resume for as long as the count says. The bounds SHALL default to those of io-sasl, 4096 and five million, and SHALL be reachable at every layer running the exchange: `SmtpAuthScramSha256Options::scram`, `SmtpSessionOpenOptions::scram_min_iterations` and `scram_max_iterations`, which `SmtpClientStd::connect` hands over with the rest of the session options, and `SmtpAuthenticateOptions::scram`, the options argument of `authenticate` on both client traits.
 
 The two session fields SHALL exist in every build, so that a struct literal of the session options does not depend on the `scram` feature; without the feature nothing reads them.
 

@@ -1,7 +1,7 @@
 ---
 cairn: change
 id: deadlines-and-lost-connection
-status: active
+status: landed
 created: 2026-12-06
 ---
 
