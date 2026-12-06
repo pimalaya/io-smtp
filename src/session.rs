@@ -55,10 +55,7 @@
 //!     passwd: String::from("secret").into(),
 //! };
 //!
-//! let opts = SmtpSessionOpenOptions {
-//!     allow_cleartext_auth: true,
-//!     ..Default::default()
-//! };
+//! let opts = SmtpSessionOpenOptions::default();
 //! let coroutine = pin!(smtp_session_open(Io::<Smtp>::new(), &transport, &domain, Some(sasl), &opts));
 //! let buffer = ReadBuffer::new(4096, 128 * 1024);
 //! let mut pump = Pump::<Smtp, _, _>::new(coroutine, buffer);
@@ -149,15 +146,6 @@ pub enum SmtpSessionOpenError {
     /// ones left out are named rather than silently skipped, so a
     /// caller learns which of its credentials this crate cannot use.
     UnsupportedMechanism(SaslMechanism),
-    /// Credentials that a passive observer could reuse were about to
-    /// travel over a cleartext connection.
-    ///
-    /// PLAIN and LOGIN send the password, OAUTHBEARER and XOAUTH2 send
-    /// a bearer token, and RFC 4954 section 4 asks servers to carry a
-    /// configuration refusing plaintext passwords without an encryption
-    /// layer. This client carries it as its default; see
-    /// [`SmtpSessionOpenOptions::allow_cleartext_auth`].
-    CleartextAuth(SaslMechanism),
     /// The host failed to connect or to upgrade the stream to TLS.
     Net(NetError),
     /// The URL carries no host to connect to.
@@ -202,11 +190,6 @@ impl fmt::Display for SmtpSessionOpenError {
             Self::UnsupportedMechanism(mechanism) => write!(
                 f,
                 "{} SASL mechanism is not supported by this crate",
-                mechanism.as_str()
-            ),
-            Self::CleartextAuth(mechanism) => write!(
-                f,
-                "{} SASL mechanism refuses to travel over a cleartext connection",
                 mechanism.as_str()
             ),
             Self::Net(_) => f.write_str("SMTP session failed"),
@@ -357,17 +340,6 @@ pub enum SmtpSessionTransport {
     Unix(String),
 }
 
-impl SmtpSessionTransport {
-    /// Whether the transport protects what travels over it before any
-    /// upgrade.
-    ///
-    /// A local socket counts: it does not cross a network, and the
-    /// proxy behind it is what the caller pointed at.
-    fn is_protected(&self) -> bool {
-        !matches!(self, Self::Tcp { .. })
-    }
-}
-
 #[cfg(feature = "url")]
 impl SmtpSessionTransport {
     /// Reads the transport out of an SMTP URL.
@@ -427,23 +399,14 @@ fn url_location(url: &Url) -> String {
 
 /// Policy options for [`smtp_session_open`].
 ///
-/// The default upgrades nothing and refuses to send a reusable
-/// credential in the clear, which is what an `smtps://` transport and a
-/// local socket proxy both want unchanged.
+/// The default upgrades nothing, which is what an `smtps://` transport
+/// and a local socket proxy both want unchanged.
 #[derive(Clone, Debug, Default)]
 pub struct SmtpSessionOpenOptions {
     /// Whether to upgrade the connection with `STARTTLS` after the
     /// first EHLO. Only valid on a cleartext transport, since
     /// [`SmtpSessionTransport::Tls`] is already encrypted.
     pub starttls: bool,
-    /// Whether a mechanism disclosing a reusable credential may run
-    /// over a cleartext connection.
-    ///
-    /// PLAIN, LOGIN, OAUTHBEARER and XOAUTH2 hand a passive observer
-    /// something it can replay, so the session refuses them by default.
-    /// SCRAM discloses no password and is unaffected, and so are
-    /// ANONYMOUS and EXTERNAL, which send no credential at all.
-    pub allow_cleartext_auth: bool,
     /// The lowest iteration count a SCRAM exchange accepts from the
     /// server, `None` being the io-sasl default.
     pub scram_min_iterations: Option<u32>,
@@ -530,10 +493,8 @@ pub async fn smtp_session_connect<V: SmtpSessionIo>(
 /// because RFC 3207 §4.2 invalidates the capabilities learnt before, and
 /// the upgrade is refused when the server sent bytes past its 220 reply.
 /// `sasl` of `None` stops after EHLO, which is what a pre-authenticated
-/// socket proxy wants. A mechanism disclosing a reusable credential is
-/// refused over plain TCP not upgraded, unless
-/// `opts.allow_cleartext_auth`. A SCRAM exchange draws nothing: its nonce
-/// travels with the credentials.
+/// socket proxy wants. A SCRAM exchange draws nothing: its nonce travels
+/// with the credentials.
 pub async fn smtp_session_start<V: SmtpSessionIo>(
     io: Io<V>,
     handle: Handle,
@@ -549,8 +510,6 @@ pub async fn smtp_session_start<V: SmtpSessionIo>(
 
     debug!("send ehlo");
     let mut capabilities = smtp_ehlo(io, handle, domain).await?;
-
-    let upgraded = starttls.is_some();
 
     if let Some(host) = starttls {
         debug!("send starttls");
@@ -573,29 +532,9 @@ pub async fn smtp_session_start<V: SmtpSessionIo>(
         return Ok(SmtpSessionOpenData { capabilities });
     };
 
-    let sasl = sasl.into();
-    let mechanism = sasl.mechanism();
-    let protected = upgraded || transport.is_protected();
-
-    if !protected && !opts.allow_cleartext_auth && discloses_credential(mechanism) {
-        return Err(SmtpSessionOpenError::CleartextAuth(mechanism));
-    }
-
-    auth(io, handle, sasl, domain, opts).await?;
+    auth(io, handle, sasl.into(), domain, opts).await?;
 
     Ok(SmtpSessionOpenData { capabilities })
-}
-
-/// Whether `mechanism` hands a passive observer a credential it can
-/// replay.
-fn discloses_credential(mechanism: SaslMechanism) -> bool {
-    matches!(
-        mechanism,
-        SaslMechanism::Plain
-            | SaslMechanism::Login
-            | SaslMechanism::OAuthBearer
-            | SaslMechanism::XOAuth2
-    )
 }
 
 /// The host STARTTLS upgrades to, when `opts.starttls`, refusing a
@@ -1158,150 +1097,6 @@ mod tests {
             matches!(err, SmtpSessionOpenError::UnsupportedMechanism(_)),
             "{err:?}"
         );
-    }
-
-    /// The AUTH PLAIN line of alice with password secret.
-    const AUTH_PLAIN: &[u8] = b"AUTH PLAIN AGFsaWNlAHNlY3JldA==\r\n";
-
-    fn plain() -> Sasl {
-        Sasl::Plain(SaslPlainCreds {
-            authzid: None,
-            authcid: "alice".to_string(),
-            passwd: "secret".to_string().into(),
-        })
-    }
-
-    fn tcp() -> SmtpSessionTransport {
-        SmtpSessionTransport::Tcp {
-            host: "localhost".to_string(),
-            port: 25,
-        }
-    }
-
-    /// The connect, greeting and EHLO of a session over plain TCP.
-    fn tcp_hello() -> [Step<'static>; 4] {
-        [
-            Connect(NetEndpoint::Tcp {
-                host: "localhost".into(),
-                port: 25,
-            }),
-            Read(b"220 server.example.org ready\r\n"),
-            Write(b"EHLO client.example.org\r\n"),
-            Read(b"250 AUTH ANONYMOUS PLAIN LOGIN OAUTHBEARER XOAUTH2\r\n"),
-        ]
-    }
-
-    #[test]
-    fn plain_over_cleartext_is_refused_and_allowed_on_demand() {
-        let err = open(&tcp(), Some(plain()), &Default::default(), &tcp_hello()).unwrap_err();
-
-        assert!(
-            matches!(
-                err,
-                SmtpSessionOpenError::CleartextAuth(SaslMechanism::Plain)
-            ),
-            "{err:?}"
-        );
-
-        let opts = SmtpSessionOpenOptions {
-            allow_cleartext_auth: true,
-            ..Default::default()
-        };
-        let exchange = [Write(AUTH_PLAIN), Read(b"235 2.7.0 accepted\r\n")];
-        let steps = [&tcp_hello()[..], &exchange].concat();
-
-        open(&tcp(), Some(plain()), &opts, &steps).unwrap();
-    }
-
-    #[test]
-    fn every_mechanism_disclosing_a_credential_is_refused_over_cleartext() {
-        let replayable = [
-            plain(),
-            Sasl::Login(SaslLoginCreds {
-                username: "alice".to_string(),
-                password: "secret".to_string().into(),
-            }),
-            Sasl::Oauthbearer(SaslOauthbearerCreds {
-                username: "alice".to_string(),
-                host: "localhost".to_string(),
-                port: 25,
-                token: "vF9dft4qmT".to_string().into(),
-            }),
-            Sasl::Xoauth2(SaslXoauth2Creds {
-                username: "alice".to_string(),
-                token: "vF9dft4qmT".to_string().into(),
-            }),
-        ];
-
-        for sasl in replayable {
-            let mechanism = sasl.mechanism();
-            let err = open(&tcp(), Some(sasl), &Default::default(), &tcp_hello()).unwrap_err();
-
-            assert!(
-                matches!(err, SmtpSessionOpenError::CleartextAuth(refused) if refused == mechanism),
-                "expected CleartextAuth for {mechanism:?}, got {err:?}"
-            );
-        }
-
-        let anonymous = Sasl::Anonymous(SaslAnonymousCreds { message: None });
-        let exchange = [
-            Write(b"AUTH ANONYMOUS =\r\n"),
-            Read(b"235 2.7.0 accepted\r\n"),
-        ];
-        let steps = [&tcp_hello()[..], &exchange].concat();
-
-        open(&tcp(), Some(anonymous), &Default::default(), &steps)
-            .expect("ANONYMOUS discloses nothing, so the session authenticates");
-    }
-
-    /// A local socket, implicit TLS and a connection upgraded with
-    /// STARTTLS each carry PLAIN with the default options.
-    #[test]
-    fn a_protected_transport_carries_plain_without_asking() {
-        let hello = [
-            Read(b"220 server.example.org ready\r\n"),
-            Write(b"EHLO client.example.org\r\n"),
-            Read(b"250 AUTH PLAIN\r\n"),
-        ];
-        let exchange = [Write(AUTH_PLAIN), Read(b"235 2.7.0 accepted\r\n")];
-
-        let unix = SmtpSessionTransport::Unix("/run/sirup.sock".to_string());
-        let connect = [Connect(NetEndpoint::Unix("/run/sirup.sock".into()))];
-        let steps = [&connect[..], &hello, &exchange].concat();
-        open(&unix, Some(plain()), &Default::default(), &steps).unwrap();
-
-        let tls = SmtpSessionTransport::Tls {
-            host: "localhost".to_string(),
-            port: 465,
-        };
-        let connect = [Connect(NetEndpoint::Tls {
-            host: "localhost".into(),
-            port: 465,
-            alpn: Vec::new(),
-        })];
-        let steps = [&connect[..], &hello, &exchange].concat();
-        open(&tls, Some(plain()), &Default::default(), &steps).unwrap();
-
-        let opts = SmtpSessionOpenOptions {
-            starttls: true,
-            ..Default::default()
-        };
-        let upgrade = [
-            Read(b"220 server.example.org ready\r\n"),
-            Write(b"EHLO client.example.org\r\n"),
-            Read(b"250 STARTTLS\r\n"),
-            Write(b"STARTTLS\r\n"),
-            Read(b"220 go ahead\r\n"),
-            TlsUpgrade("localhost", &[]),
-            Write(b"EHLO client.example.org\r\n"),
-            Read(b"250 AUTH PLAIN\r\n"),
-        ];
-        let connect = [Connect(NetEndpoint::Tcp {
-            host: "localhost".into(),
-            port: 25,
-        })];
-        let steps = [&connect[..], &upgrade, &exchange].concat();
-        open(&tcp(), Some(plain()), &opts, &steps).unwrap();
     }
 
     /// A URL without a host, or of a scheme with IPv4 hosts that is not

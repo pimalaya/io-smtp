@@ -833,10 +833,7 @@ mod client {
             port: 25,
         };
         let domain = SmtpEhloDomain::try_from("bar.com").unwrap();
-        let opts = SmtpSessionOpenOptions {
-            allow_cleartext_auth: true,
-            ..Default::default()
-        };
+        let opts = SmtpSessionOpenOptions::default();
         let io = Io::<Smtp>::new();
         let mut wire = Wire::new();
 

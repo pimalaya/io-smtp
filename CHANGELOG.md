@@ -26,10 +26,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **BREAKING**: Added `SmtpClientError::ProfileUnsupported(NetProfile)`: `SmtpClientStd::connect` refuses session options naming a network profile other than 0 before opening any socket, its host holding the TLS and proxy of its options as profile 0 only. A caller matching the enum exhaustively adds the arm.
 - Added `rfc4954::authenticate::smtp_authenticate`, `SmtpAuthenticateOptions` and `SmtpAuthenticateError`: one coroutine running the AUTH exchange of the mechanism the io-sasl credentials name, `UnsupportedMechanism` naming one this crate does not frame before anything is written.
-- **BREAKING**: Added the refusal to send a replayable credential over a cleartext connection, `SmtpSessionOpenError::CleartextAuth` and `SmtpSessionOpenOptions::allow_cleartext_auth`.
-
-  PLAIN, LOGIN, OAUTHBEARER and XOAUTH2 hand a passive observer something it can reuse, so the session refuses them before writing AUTH over plain TCP not upgraded with STARTTLS, as io-managesieve does. Implicit TLS, a STARTTLS upgrade and a unix socket count as protected; SCRAM, ANONYMOUS and EXTERNAL are unaffected. A caller authenticating over an `smtp://` URL without `starttls` sets `allow_cleartext_auth` for a link it trusts. A caller building the options as a struct literal adds the field or `..Default::default()`, and one matching the error exhaustively adds the arm.
-
 - **BREAKING**: Added `SmtpMessageSendError::ResetFailed { failure, cause }`: the RSET recovering from a refused recipient or DATA command that was not written, or whose reply was not read whole, wraps the refusal, and `SmtpClientError::is_connection_lost` tells it lost. A refused RSET still leaves the refusal as is. A caller matching the enum exhaustively adds the arm.
 
 ### Changed

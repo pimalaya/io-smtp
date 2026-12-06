@@ -370,10 +370,9 @@ fn session_open_lost(err: &SmtpSessionOpenError) -> bool {
     use SmtpSessionOpenError as Session;
 
     match err {
-        Session::StartTlsOverTls
-        | Session::StartTlsOverUnix
-        | Session::UnsupportedMechanism(_)
-        | Session::CleartextAuth(_) => false,
+        Session::StartTlsOverTls | Session::StartTlsOverUnix | Session::UnsupportedMechanism(_) => {
+            false
+        }
         #[cfg(feature = "url")]
         Session::UrlMissingHost(_) | Session::UrlUnsupportedScheme(..) => false,
         Session::StartTlsInjection | Session::Net(_) => true,

@@ -24,3 +24,7 @@ The final coherence review of the io-* family before `coroutine-v2` is squash-me
 ## Not in scope
 
 The MSRV: `rust-version` stays 1.89, the question being the owner's (the merge review found the `std` client failing to compile on 1.89 to 1.91). The io-oauth 0.7 dev-dependency from crates.io (merge review item 7) stays: its live tests use the pre-port API, and a move to the branch io-oauth means porting them.
+
+## Withdrawn
+
+- The cleartext refusal (`SmtpSessionOpenError::CleartextAuth`, `SmtpSessionOpenOptions::allow_cleartext_auth`) was withdrawn by the owner the same day, 2026-12-06: a user who writes `smtp://` without STARTTLS chose cleartext, and the library does what the configuration says, as on master. See cairn/log/2026-12-06-cleartext-refusal-withdrawn.md.

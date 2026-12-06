@@ -18,3 +18,4 @@ change: pre-merge-review
 - [x] No trace carries a request body: only replies are traced (send.rs, greeting.rs, ehlo.rs, data.rs, raw.rs), nothing written is logged
 - [x] CHANGELOG `[Unreleased]` folded: the thiserror churn gone, one entry per change, past-tense openers
 - [x] Checks (see the log entry)
+- [x] Cleartext refusal withdrawn by the owner the same day (2026-12-06): a user who writes `smtp://` without STARTTLS chose cleartext, so the session does what the configuration says, as on master; the variant, the option, the check, their three tests and every opt-in are gone (cairn/log/2026-12-06-cleartext-refusal-withdrawn.md)
