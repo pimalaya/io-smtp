@@ -1,29 +1,22 @@
+//! # Stalwart
+//!
+//! Live runs against a local Stalwart on port 25, unauthenticated, ignored by
+//! default: start it with tests/stalwart.sh, then pass `--ignored`.
+
 #![cfg(feature = "std")]
 
 mod common;
 
 use crate::common::{Auth, run_client, run_smtp};
 
-/// End-to-end test against a local Stalwart SMTP server.
-///
-/// Start a local Stalwart instance and run with:
-///
-/// ```sh
-/// ./tests/stalwart.sh
-/// cargo test --test stalwart -- --ignored
-/// ```
-///
-/// The test uses the default admin credentials and the loopback
-/// address.  Stalwart listens on port 25 (SMTP) for submissions by
-/// default.
+/// The raw flow.
 #[test]
 #[ignore = "requires a running Stalwart instance on localhost:25 and --ignored"]
 fn stalwart() {
     run_smtp("localhost", Auth::None, "test@pimalaya.org");
 }
 
-/// End-to-end test of the client layer against a local Stalwart SMTP
-/// server, unauthenticated.
+/// The std client flow.
 #[test]
 #[ignore = "requires a running Stalwart instance on localhost:25 and --ignored"]
 fn stalwart_client() {

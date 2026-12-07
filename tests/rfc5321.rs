@@ -31,8 +31,7 @@ fn greeting_220() {
     }
 }
 
-/// No CRLF: the coroutine asks for more bytes, then gets EOF, which
-/// must end in an error.
+/// No CRLF: the coroutine asks for more bytes, then EOF ends it in an error.
 #[test]
 fn greeting_incomplete_rejected() {
     let steps = [Read(b"220 smtp.example.com"), Read(b"")];
@@ -120,8 +119,7 @@ mod greeting {
         assert_eq!(g.domain.as_ref(), "server.example.com");
     }
 
-    /// The line is 64 bytes, the scripted buffer's first capacity, so
-    /// every read fits the free space while the buffer doubles.
+    /// Lines of 64 bytes, the first buffer capacity, fit each read as it grows.
     #[test]
     fn endless_greeting_returns_too_large() {
         let line = [b"220-".as_slice(), &[b'x'; 58], b"\r\n"].concat();
@@ -248,8 +246,7 @@ mod ehlo {
         assert!(caps.is_empty());
     }
 
-    /// The reply comes in two reads, the first one filling the scripted
-    /// buffer's 64 bytes of first capacity.
+    /// Two reads, the first filling the 64 bytes of the first buffer capacity.
     #[test]
     fn multi_line_success_returns_capabilities() {
         let domain = ehlo_domain();
@@ -263,8 +260,7 @@ mod ehlo {
         assert!(caps.iter().any(|c| c.as_ref() == "SIZE 10485760"));
     }
 
-    /// The line is 64 bytes, the scripted buffer's first capacity, so
-    /// every read fits the free space while the buffer doubles.
+    /// Lines of 64 bytes, the first buffer capacity, fit each read as it grows.
     #[test]
     fn endless_response_returns_too_large() {
         let domain = ehlo_domain();
@@ -544,7 +540,7 @@ mod rcpt {
 mod data {
     use core::{error::Error, pin::pin};
 
-    use alloc::vec::Vec;
+    use alloc::{vec, vec::Vec};
 
     use io_free::{
         buffer::ReadBuffer,
@@ -614,8 +610,9 @@ mod data {
         assert_eq!(body, b"a\r\nb\r\nc\r\nd\r\n.\r\n");
     }
 
-    /// A bare CR or LF before a dot cannot end the data early on a server
-    /// reading bare line endings.
+    /// A dot after a bare CR or LF cannot end the data early.
+    ///
+    /// A server reading bare line endings would take it for the terminator.
     #[test]
     fn dot_stuffs_after_bare_line_endings() {
         let body = prepare_body(b"a\r.\r\nb\n.\nc");
@@ -647,10 +644,10 @@ mod data {
         }
     }
 
-    /// Messages longer than the vector blocks of the line-ending search
-    /// (`memchr2`), so that line endings fall anywhere in its blocks and
-    /// across them: a seeded stream of mostly CRLF lines, with bare endings
-    /// and leading dots.
+    /// Seeded messages of CRLF lines, bare endings and leading dots.
+    ///
+    /// Longer than the vector blocks of `memchr2`, so line endings fall
+    /// anywhere in its blocks and across them.
     #[test]
     fn matches_a_byte_by_byte_rewrite_on_long_messages() {
         let mut state = 0x2545_f491_4f6c_dd1du64;
@@ -718,9 +715,10 @@ mod data {
         out
     }
 
-    /// For every length around the first two chunk boundaries, a failed
-    /// body write returns `Send` and a reply failed after the last one
-    /// returns `Unconfirmed`, wherever the terminator was cut.
+    /// Lengths around the first two chunk boundaries, the terminator anywhere.
+    ///
+    /// A failed body write returns `Send`, a reply failed after the last write
+    /// `Unconfirmed`.
     #[test]
     fn only_a_failure_past_the_terminator_returns_unconfirmed() {
         let around = |n: usize| n * WRITE_CHUNK - 8..n * WRITE_CHUNK + 8;
@@ -728,7 +726,7 @@ mod data {
 
         for len in lens {
             for ending in [&b""[..], b"\r\n", b"\r"] {
-                let mut message = alloc::vec![b'x'; len];
+                let mut message = vec![b'x'; len];
                 message.extend_from_slice(ending);
 
                 let (writes, err) = data_failing(&message, usize::MAX);
@@ -752,9 +750,9 @@ mod data {
         }
     }
 
-    /// Sends `message` after a 354, failing body write number `at`, or
-    /// meeting EOF on the reply once every write succeeded: returns the
-    /// number of body writes asked and the error.
+    /// Sends `message` after a 354, failing body write `at`, else the reply.
+    ///
+    /// Returns the number of body writes asked, and the error.
     fn data_failing(message: &[u8], at: usize) -> (usize, SmtpDataError) {
         let data = pin!(smtp_data(Io::<Smtp>::new(), HANDLE, message));
         let mut pump = Pump::<Smtp, _, _>::new(data, ReadBuffer::new(4096, 4096));
@@ -811,12 +809,10 @@ mod data {
         ));
     }
 
-    /// A body over two chunks reaches the host in full chunks, each handed
-    /// over whole and the next one started afresh, then the rest with the
-    /// terminator, its reply read last.
+    /// Full chunks, each handed over whole, then the rest with the terminator.
     #[test]
     fn a_long_body_is_written_in_full_chunks() {
-        let message = alloc::vec![b'x'; 2 * WRITE_CHUNK + 10];
+        let message = vec![b'x'; 2 * WRITE_CHUNK + 10];
         let body = prepare_body(&message);
         let coroutine = pin!(smtp_data(Io::<Smtp>::new(), HANDLE, &message));
         let mut pump = Pump::<Smtp, _, _>::new(coroutine, ReadBuffer::new(64, 1024));
@@ -854,11 +850,10 @@ mod data {
         assert_eq!(writes[1..].concat(), body);
     }
 
-    /// A message larger than a chunk fails at its first chunk: the rest is
-    /// never written.
+    /// A message over a chunk fails at its first: the rest is never written.
     #[test]
     fn a_failed_chunk_returns_net_error() {
-        let message = alloc::vec![b'x'; WRITE_CHUNK + 1];
+        let message = vec![b'x'; WRITE_CHUNK + 1];
         let steps = [
             Write(b"DATA\r\n"),
             Read(b"354 send body\r\n"),
@@ -1143,8 +1138,9 @@ mod message {
         assert!(matches!(result, Err(SmtpMessageSendError::RcptTo { .. })));
     }
 
-    /// An RSET whose reply never came whole leaves the stream out of
-    /// step, so the failure says so around the error it followed.
+    /// An RSET without its whole reply puts the stream out of step.
+    ///
+    /// The failure says so, around the error the RSET followed.
     #[test]
     fn a_lost_rset_wraps_the_first_error() {
         let replies = [OK, b"550 no such user\r\n", b""];
@@ -1262,8 +1258,7 @@ mod message {
         SmtpForwardPath(SmtpMailbox::try_from(address).unwrap())
     }
 
-    /// Runs the send of one message against canned replies, returning
-    /// every write.
+    /// Sends one message against canned replies, returning every write.
     fn transmitted(raw: &[u8], options: SmtpMessageSendOptions) -> Vec<Vec<u8>> {
         let replies = [OK, OK, b"354 go\r\n", OK];
         let (written, result) = run(&["c@x"], raw, options, &replies);
@@ -1271,8 +1266,7 @@ mod message {
         written
     }
 
-    /// Runs a send to the given recipients against canned replies,
-    /// returning every write and how it completed.
+    /// Sends to `recipients` against canned replies, with writes and result.
     fn sent(
         recipients: &[&'static str],
         options: SmtpMessageSendOptions,
@@ -1281,9 +1275,9 @@ mod message {
         run(recipients, b"body\r\n", options, replies)
     }
 
-    /// Drives the send over a host recording every write, its pieces
-    /// joined, and answering each read with the next canned reply, an
-    /// empty one meaning EOF.
+    /// Runs the send over a host recording every write.
+    ///
+    /// Each read gets the next canned reply, an empty one meaning EOF.
     fn run(
         recipients: &[&'static str],
         raw: &[u8],

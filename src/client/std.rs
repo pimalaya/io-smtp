@@ -33,25 +33,14 @@ use crate::{
 
 const READ_BUFFER_SIZE: usize = 16 * 1024;
 
-/// Twice the longest reply, so that a reply too long fails in its
-/// coroutine, past [`SMTP_MAX_REPLY_LEN`], before the buffer is full.
+/// Twice the longest reply, so a reply too long fails in its coroutine first.
 const READ_BUFFER_LIMIT: usize = 2 * SMTP_MAX_REPLY_LEN;
 
-/// Std-blocking SMTP client: pimalaya-stream's [`NetHost`], the handle of
-/// the stream its commands run on, and the buffer the coroutines read its
-/// replies in.
+/// Std-blocking SMTP client over pimalaya-stream's [`NetHost`].
 ///
-/// The buffer outlives every command, so bytes a reply left unread reach
-/// the next command, and a TLS upgrade asked while any is unread is
-/// refused before the host sees it: plaintext never passes for bytes read
-/// over TLS.
-///
-/// Once a command failed with an error whose
-/// [`is_connection_lost`](SmtpClientError::is_connection_lost) is true,
-/// every command is refused unwritten with
-/// [`SmtpClientError::ConnectionLost`]: what is left of a reply on the
-/// stream would answer it. A new client from
-/// [`connect`](Self::connect) reconnects.
+/// Its read buffer outlives every command, so a TLS upgrade asked while bytes
+/// are unread is refused: plaintext never passes for TLS. After a lost
+/// connection, it refuses every command till a new [`connect`](Self::connect).
 pub struct SmtpClientStd {
     host: NetHost,
     handle: Handle,
@@ -60,25 +49,11 @@ pub struct SmtpClientStd {
 }
 
 impl SmtpClientStd {
-    /// End-to-end connect: TCP/TLS, greeting, EHLO, optional STARTTLS
-    /// with a second EHLO, optional SASL.
+    /// End-to-end connect: transport, greeting, EHLO, STARTTLS, SASL.
     ///
-    /// `smtp://` is plain TCP (25), `smtps://` is implicit TLS (465),
-    /// `unix://` is a local socket reaching a proxy such as sirup.
-    /// `opts.session.starttls = true` is only valid on a cleartext
-    /// transport. `domain` is the client identifier sent in EHLO,
-    /// typically the sending host name or an address literal.
-    ///
-    /// Every protocol decision belongs to [`smtp_session_open`], every
-    /// check before a socket opens to
-    /// [`SmtpClientConnectOptions::prepare`]; this method builds a
-    /// [`NetHost`] from the prepared settings and pumps the session with
-    /// it. The commands then run on the handle the session opened.
-    ///
-    /// Returns the authenticated client and the capability lines
-    /// reported by the last EHLO.
-    ///
-    /// [`smtp_session_open`]: crate::session::smtp_session_open
+    /// `smtp://` is plain TCP (25), `smtps://` implicit TLS (465), `unix://` a
+    /// local socket. Returns the client, on the handle its session opened, and
+    /// the capability lines of the last EHLO.
     pub fn connect(
         url: &Url,
         domain: SmtpEhloDomain<'_>,
@@ -113,12 +88,10 @@ impl SmtpClientStd {
         }
     }
 
-    /// Runs a coroutine to completion, each network request of the
-    /// [`Smtp`] vocabulary answered by its [`NetHost`], a read asking no
-    /// timeout waiting the host's read timeout at most.
+    /// Runs a coroutine to completion, its requests answered by the host.
     ///
-    /// The coroutine comes behind a trait object, so this loop compiles
-    /// once per output type, not once per command.
+    /// Behind a trait object, this loop compiles once per output type, not
+    /// once per command.
     fn pump<O>(&mut self, coroutine: Pin<&mut dyn Future<Output = O>>) -> O {
         let Self { host, buffer, .. } = self;
         let mut pump = Pump::<Smtp, _, _>::new(coroutine, buffer);

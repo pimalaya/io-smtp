@@ -1,15 +1,10 @@
-//! SMTP SASL PLAIN coroutine; supports both the non-IR and SASL-IR
-//! (RFC 4954 §4) flows.
+//! # AUTH PLAIN
 //!
-//! The mechanism itself lives in io-sasl: this coroutine holds the SMTP
-//! half of the exchange, the `AUTH PLAIN` command, the 334 challenge,
-//! the final reply and the capability refresh, and asks [`SaslPlain`]
-//! what to put in each response. So the NUL-separated triple, and the
-//! refusal of a challenge once it has been sent, are the mechanism's
-//! business, and nothing here knows what PLAIN puts on the wire.
+//! The PLAIN mechanism (RFC 4616) over AUTH (RFC 4954), its credentials inline
+//! (SASL-IR) or answering an empty challenge.
 //!
-//! PLAIN: <https://www.rfc-editor.org/rfc/rfc4616>
-//! AUTH:  <https://www.rfc-editor.org/rfc/rfc4954>
+//! [`SaslPlain`] from io-sasl computes every response, the NUL-separated
+//! triple and the refusal of a late challenge included: this module frames.
 //!
 //! # Example
 //!
@@ -34,7 +29,7 @@
 //!     pump::{Pump, PumpState},
 //! };
 //!
-//! // Ready stream needed (TCP-connected, TLS-negociated, EHLO consumed)
+//! // A ready stream: connected, TLS negotiated, EHLO done.
 //! let mut stream = TcpStream::connect("localhost:25").unwrap();
 //!
 //! let password = SecretString::from("secret".to_string());
@@ -74,6 +69,7 @@ use core::{error::Error, fmt};
 
 use alloc::string::{String, ToString};
 
+use io_free::{io::Io, net::Handle};
 use io_sasl::rfc4616::plain::{SaslPlain, SaslPlainCreds, SaslPlainError};
 use secrecy::SecretString;
 
@@ -86,32 +82,11 @@ use crate::{
     rfc5321::{ehlo::SmtpEhloError, ehlo_domain::SmtpEhloDomain},
     send::SmtpCommandSendError,
 };
-use io_free::{io::Io, net::Handle};
 
-/// The SASL mechanism name as it appears on the wire.
+/// The mechanism name, as on the wire.
 pub const PLAIN: &str = "PLAIN";
 
-/// Options for [`smtp_auth_plain`].
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SmtpAuthPlainOptions {
-    /// `true` selects SASL-IR (inline credentials); `false` selects
-    /// the non-IR challenge-response flow.
-    pub initial_request: bool,
-    /// Whether to refresh capabilities with an `EHLO` after a successful auth.
-    /// Disabled by default because the mechanism does not add a security layer.
-    pub ensure_capabilities: bool,
-}
-
-impl Default for SmtpAuthPlainOptions {
-    fn default() -> Self {
-        Self {
-            initial_request: true,
-            ensure_capabilities: false,
-        }
-    }
-}
-
-/// Failure causes during the SMTP AUTH PLAIN exchange.
+/// The failure of [`smtp_auth_plain`].
 #[derive(Debug)]
 pub enum SmtpAuthPlainError {
     /// The server rejected the authentication.
@@ -127,13 +102,12 @@ pub enum SmtpAuthPlainError {
     Challenge(SmtpAuthChallengeError),
     /// The mechanism refused the exchange.
     ///
-    /// A challenge arriving once PLAIN has sent its credentials lands
-    /// here rather than in a framing error of this crate's, only the
-    /// mechanism knowing how many messages it exchanges.
+    /// A challenge arriving after the credentials lands here: only the
+    /// mechanism knows how many messages it exchanges.
     Mechanism(SaslPlainError),
     /// The underlying command exchange failed.
     Send(SmtpCommandSendError),
-    /// The post-authentication capability refresh failed.
+    /// The capability refresh after success failed.
     Ehlo(SmtpEhloError),
 }
 
@@ -190,12 +164,40 @@ impl From<SmtpEhloError> for SmtpAuthPlainError {
     }
 }
 
-/// Authenticates with `AUTH PLAIN` (RFC 4616).
+impl SmtpAuthFailure<SaslPlain> for SmtpAuthPlainError {
+    fn rejected(_: &mut SaslPlain, code: u16, message: String) -> Self {
+        Self::Rejected { code, message }
+    }
+
+    fn expected_continuation() -> Self {
+        Self::ExpectedContinuationRequest
+    }
+}
+
+/// Options of [`smtp_auth_plain`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SmtpAuthPlainOptions {
+    /// Sends the credentials inline (SASL-IR) rather than after a challenge.
+    pub initial_request: bool,
+    /// Refreshes the capabilities with an EHLO after success.
+    ///
+    /// Off by default: PLAIN adds no security layer.
+    pub ensure_capabilities: bool,
+}
+
+impl Default for SmtpAuthPlainOptions {
+    fn default() -> Self {
+        Self {
+            initial_request: true,
+            ensure_capabilities: false,
+        }
+    }
+}
+
+/// Authenticates with AUTH PLAIN.
 ///
 /// `authzid` is the optional authorization identity, `authcid` the
-/// authentication identity (typically the username). Depending on
-/// `opts.initial_request`, the credentials go inline with the AUTH
-/// command (SASL-IR) or answer the server's empty challenge.
+/// authentication one (usually the username).
 pub async fn smtp_auth_plain<V: SmtpIo>(
     io: Io<V>,
     handle: Handle,
@@ -221,14 +223,4 @@ pub async fn smtp_auth_plain<V: SmtpIo>(
         opts.ensure_capabilities,
     )
     .await
-}
-
-impl SmtpAuthFailure<SaslPlain> for SmtpAuthPlainError {
-    fn rejected(_: &mut SaslPlain, code: u16, message: String) -> Self {
-        Self::Rejected { code, message }
-    }
-
-    fn expected_continuation() -> Self {
-        Self::ExpectedContinuationRequest
-    }
 }

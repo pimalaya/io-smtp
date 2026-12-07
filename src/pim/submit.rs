@@ -46,11 +46,10 @@ impl Error for SmtpPimAddressError {
     }
 }
 
-/// Submits a message: refuses an envelope address SMTP cannot carry
-/// before any I/O, then sends it on the session the backend keeps, or on
-/// one it opens.
+/// Submits a message on the kept session, or on one it opens.
 ///
-/// A failed send closes the session: the next submission opens another.
+/// An envelope address SMTP cannot carry is refused before any I/O; a failed
+/// send closes the session, the next submission opening another.
 pub(crate) async fn smtp_pim_submit<S: PimSecret<V>, V: SmtpPimVocab>(
     backend: &mut SmtpPimBackend<S, V>,
     params: &PimMailSubmitParams<'_>,

@@ -1,9 +1,9 @@
 //! # SMTP EHLO (RFC 5321 §4.1.1.1)
 //!
-//! The EHLO coroutine returns the raw capability lines the server
-//! advertises in its multi-line `250` reply, read as a [`SmtpEhloResponse`].
+//! Sends EHLO and reads the capabilities of its multi-line `250` reply into a
+//! [`SmtpEhloResponse`].
 //!
-//! # Example
+//! ## Example
 //!
 //! ```rust,no_run
 //! use std::{
@@ -23,7 +23,7 @@
 //!     pump::{Pump, PumpState},
 //! };
 //!
-//! // Ready stream needed (TCP-connected, TLS-negociated, greeting consumed)
+//! // A connected stream, TLS done, greeting read
 //! let mut stream = TcpStream::connect("localhost:25").unwrap();
 //!
 //! let domain = SmtpEhloDomain::try_from("example.com").unwrap();
@@ -80,22 +80,7 @@ use crate::{
     send::{SmtpCommandSendError, response_read},
 };
 
-/// The EHLO command (RFC 5321 §4.1.1.1).
-pub struct SmtpEhloCommand<'a> {
-    /// The client's domain or address literal.
-    pub domain: SmtpEhloDomain<'a>,
-}
-
-impl<'a> From<SmtpEhloCommand<'a>> for Vec<u8> {
-    fn from(cmd: SmtpEhloCommand<'a>) -> Vec<u8> {
-        let mut buf = String::from("EHLO ");
-        buf.push_str(&cmd.domain.to_string());
-        buf.push_str("\r\n");
-        buf.into_bytes()
-    }
-}
-
-/// Failure causes during the SMTP EHLO exchange.
+/// The failure of [`smtp_ehlo`].
 #[derive(Clone, Debug)]
 pub enum SmtpEhloError {
     /// The server answered with another code than 250.
@@ -141,16 +126,28 @@ impl From<NetError> for SmtpEhloError {
     }
 }
 
-/// EHLO response containing server capabilities.
+/// The EHLO command (RFC 5321 §4.1.1.1).
+pub struct SmtpEhloCommand<'a> {
+    /// The client's domain or address literal.
+    pub domain: SmtpEhloDomain<'a>,
+}
+
+impl<'a> From<SmtpEhloCommand<'a>> for Vec<u8> {
+    fn from(cmd: SmtpEhloCommand<'a>) -> Vec<u8> {
+        let mut buf = String::from("EHLO ");
+        buf.push_str(&cmd.domain.to_string());
+        buf.push_str("\r\n");
+        buf.into_bytes()
+    }
+}
+
+/// The EHLO response: the server name, its greeting and its capabilities.
 ///
-/// Each capability is stored as a raw string exactly as advertised by
-/// the server (e.g. `"AUTH PLAIN LOGIN"`, `"SIZE 10485760"`,
-/// `"STARTTLS"`).  Individual RFC modules are responsible for parsing
-/// the parameters of their own capability.
+/// Each capability is the raw line as advertised (`AUTH PLAIN LOGIN`), which
+/// the module of its RFC parses.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, ToStatic)]
 pub struct SmtpEhloResponse<'a> {
-    /// The name the server gives itself, taken as given: the first
-    /// word of the first line, empty when the line is
+    /// The server name, the first word of the first line, taken as given.
     pub domain: SmtpText<'a>,
     /// Optional greeting text on the first line.
     pub greet: Option<SmtpText<'a>>,
@@ -183,30 +180,22 @@ impl<'a> SmtpEhloResponse<'a> {
 }
 
 impl SmtpEhloResponse<'_> {
-    /// Returns true if `buf` contains a complete EHLO response.
-    ///
-    /// It completes as any response does, see [`SmtpResponse::is_complete`].
+    /// Same as [`SmtpResponse::is_complete`].
     pub fn is_complete(buf: &[u8]) -> bool {
         SmtpResponse::is_complete(buf)
     }
 
-    /// Returns true if the server advertised the given capability keyword.
+    /// Returns true if the server advertised `keyword`, case-insensitive.
     ///
-    /// The comparison is case-insensitive and matches only the keyword part
-    /// (e.g. `"AUTH"` matches `"AUTH PLAIN LOGIN"`).
+    /// Only the keyword part matches: `AUTH` matches `AUTH PLAIN LOGIN`.
     pub fn has_capability(&self, keyword: &str) -> bool {
         self.get_capability(keyword).is_some()
     }
 
-    /// Returns the full capability line for the given keyword, if
-    /// advertised.
+    /// The whole line of capability `keyword`, case-insensitive, if advertised.
     ///
-    /// The returned string is the raw line including the keyword and
-    /// any parameters (e.g. `"AUTH PLAIN LOGIN"`, `"SIZE 52428800"`).
-    /// Parse capability-specific values with `str::parse::<T>()`
-    /// using the type from the relevant RFC module.
-    ///
-    /// The keyword comparison is case-insensitive.
+    /// Keyword and parameters (`SIZE 52428800`), for the type of the RFC module
+    /// to parse.
     pub fn get_capability(&self, keyword: &str) -> Option<&str> {
         self.capabilities
             .iter()

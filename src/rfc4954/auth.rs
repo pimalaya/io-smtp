@@ -1,4 +1,6 @@
-//! The SMTP AUTH command (RFC 4954 §4).
+//! # AUTH command
+//!
+//! The AUTH command (RFC 4954 §4) and the SASL mechanism name it carries.
 
 use core::fmt;
 
@@ -10,13 +12,11 @@ use secrecy::{ExposeSecret, SecretBox};
 
 use crate::rfc5321::syntax_error::SmtpSyntaxError;
 
-/// The AUTH command (RFC 4954 §4).
-///
-/// Serializes to `AUTH <mechanism> [<base64-ir>]\r\n`.
+/// The AUTH command, `AUTH <mechanism> [<base64-ir>]\r\n` (RFC 4954 §4).
 pub struct SmtpAuthCommand<'a> {
-    /// The SASL mechanism name as it appears on the wire (e.g. `"PLAIN"`).
+    /// The SASL mechanism, as on the wire.
     pub mechanism: SmtpAuthMechanism<'a>,
-    /// Optional initial response (base64-encoded on serialization).
+    /// The initial response, base64-encoded on the wire.
     pub initial_response: Option<SecretBox<[u8]>>,
 }
 

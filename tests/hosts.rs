@@ -1,7 +1,8 @@
-//! One scenario (greeting, EHLO, a message sent, QUIT) run by three hosts
-//! against a local server on the loopback: a blocking std host, a tokio
-//! current-thread host, and a tokio multi-thread host spawning each
-//! command on its own task.
+//! # Hosts
+//!
+//! One scenario (greeting, EHLO, a message, QUIT) run by three hosts against
+//! a loopback server: blocking std, tokio current-thread, and tokio
+//! multi-thread spawning each command on its own task.
 
 #![cfg(feature = "std")]
 
@@ -39,6 +40,7 @@ use io_smtp::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
+    spawn,
 };
 use url::Url;
 
@@ -46,8 +48,7 @@ use crate::scripted::Replies;
 
 const MESSAGE: &[u8] = b"Subject: hi\r\n\r\nHello.\r\n";
 
-/// Serves one connection on the loopback, replying by the first word of
-/// each line, and returns what the client sent.
+/// Serves one loopback connection, replying by first word, keeping each line.
 fn serve() -> (SocketAddr, thread::JoinHandle<Vec<String>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -98,9 +99,9 @@ fn serve() -> (SocketAddr, thread::JoinHandle<Vec<String>>) {
     (addr, server)
 }
 
-/// Serves one connection on the loopback: the greeting, a reply to EHLO,
-/// then `then` with the stream, its reader and its writer, the
-/// connection kept open until the client closes it.
+/// Serves one loopback connection: the greeting, an EHLO reply, then `then`.
+///
+/// The connection stays open until the client closes it.
 fn serve_then<F>(then: F) -> SocketAddr
 where
     F: FnOnce(&std::net::TcpStream, &mut BufReader<std::net::TcpStream>, &mut std::net::TcpStream)
@@ -129,8 +130,7 @@ where
     addr
 }
 
-/// Connects the std client to the server at `addr`, greeting it with
-/// `domain`.
+/// Connects the std client to `addr`, greeting with `domain`.
 fn connect(addr: SocketAddr, domain: SmtpEhloDomain<'_>) -> SmtpClientStd {
     let url = Url::parse(&format!("smtp://{addr}")).unwrap();
     let opts = SmtpClientConnectOptions::default();
@@ -176,8 +176,7 @@ fn blocking_std_host() {
     assert_eq!(server.join().unwrap(), expected());
 }
 
-/// The addresses a caller holds, as an application reads them from its
-/// own envelope.
+/// The addresses a caller holds, as an application reads them.
 struct Envelope {
     domain: String,
     from: String,
@@ -207,9 +206,9 @@ impl Envelope {
     }
 }
 
-/// The commands borrow their arguments for the length of the call: a
-/// caller sends with paths parsed from its own strings, without making
-/// them `'static`.
+/// The commands borrow their arguments for the length of the call.
+///
+/// A caller sends with paths parsed from its own strings, never `'static`.
 #[test]
 fn blocking_std_host_with_borrowed_paths() {
     let (addr, server) = serve();
@@ -319,8 +318,7 @@ async fn tokio_current_thread_host() {
     assert_eq!(server.join().unwrap(), expected());
 }
 
-/// The async twin borrows the same way: the command future holds the
-/// caller's paths, not copies of them.
+/// The async twin borrows too: the future holds the caller's paths, no copy.
 #[tokio::test(flavor = "current_thread")]
 async fn tokio_current_thread_host_with_borrowed_paths() {
     let (addr, server) = serve();
@@ -338,21 +336,22 @@ async fn tokio_current_thread_host_with_borrowed_paths() {
     assert_eq!(server.join().unwrap(), expected());
 }
 
-/// Each command moves the client onto a task of its own and back: the
-/// command futures must be `Send` and `'static`.
+/// Each command moves the client onto a task of its own and back.
+///
+/// The command futures must be `Send` and `'static`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tokio_multi_thread_host_spawning_each_command() {
     let (addr, server) = serve();
     let client = SmtpClientTokio::connect(addr).await;
 
-    let client = tokio::spawn(async move {
+    let client = spawn(async move {
         let mut client = client;
         client.greeting().await.unwrap();
         client
     });
     let client = client.await.unwrap();
 
-    let client = tokio::spawn(async move {
+    let client = spawn(async move {
         let mut client = client;
         let capabilities: Vec<Cow<'static, str>> = client.ehlo(domain()).await.unwrap();
         assert!(capabilities.iter().any(|c| c == "8BITMIME"));
@@ -360,7 +359,7 @@ async fn tokio_multi_thread_host_spawning_each_command() {
     });
     let client = client.await.unwrap();
 
-    let client = tokio::spawn(async move {
+    let client = spawn(async move {
         let mut client = client;
         let options = SmtpMessageSendOptions::default();
         let refused = client
@@ -372,7 +371,7 @@ async fn tokio_multi_thread_host_spawning_each_command() {
     });
     let client = client.await.unwrap();
 
-    tokio::spawn(async move {
+    spawn(async move {
         let mut client = client;
         client.quit().await.unwrap();
     })
@@ -387,8 +386,9 @@ fn other_transport() -> NetError {
     NetError::failed(io::Error::other("SMTP command asked for another transport"))
 }
 
-/// A client tracking the handle its session opened, answering every read
-/// with `250 ok` and recording the handle each request names.
+/// A client on a tracked handle, recording the handle each request names.
+///
+/// Every read gets `250 ok`.
 struct Tracked {
     handle: Handle,
     buffer: ReadBuffer,
@@ -497,8 +497,7 @@ async fn async_commands_run_on_the_handle_the_client_tracks() {
     assert_eq!(client.asked, [Handle(3), Handle(3)]);
 }
 
-/// The host answers the failed read to the coroutine, which returns it
-/// in its own error, the stream's error whole.
+/// The failed read comes back in the command error, the host's error whole.
 #[test]
 fn a_failed_read_comes_back_in_the_command_error() {
     let mut client = Replies::new([]);
@@ -519,19 +518,18 @@ fn a_failed_read_comes_back_in_the_command_error() {
     );
 }
 
-/// An ALPN list set on the TLS options only still reaches the server: the
-/// std client offers it on the session's behalf. The loopback server reads
-/// the ClientHello and hangs up, so the connect fails after it.
+/// An ALPN list set on the TLS options only is offered by the std client.
+///
+/// The loopback server reads the ClientHello and hangs up, so the connect
+/// fails after it.
 #[test]
 fn an_alpn_list_set_on_the_tls_options_is_offered() {
     use std::io::Read;
 
-    use io_smtp::client::connect::SmtpClientConnectOptions;
     use pimalaya_stream::{
         proxy::Proxy,
         tls::{Rustls, Tls, TlsProvider},
     };
-    use url::Url;
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -569,13 +567,11 @@ fn an_alpn_list_set_on_the_tls_options_is_offered() {
     assert!(offered, "no smtp ALPN in the ClientHello");
 }
 
-/// ALPN lists set both on the TLS options and on the session, and
-/// different, fail the connect before any socket opens.
+/// Two different ALPN lists, TLS options and session, fail before any socket.
 #[test]
 fn conflicting_alpn_lists_fail_before_connecting() {
-    use io_smtp::{client::connect::SmtpClientConnectOptions, session::SmtpSessionOpenOptions};
+    use io_smtp::session::SmtpSessionOpenOptions;
     use pimalaya_stream::tls::{Rustls, Tls};
-    use url::Url;
 
     let tls = Tls {
         rustls: Rustls {
@@ -606,12 +602,11 @@ fn conflicting_alpn_lists_fail_before_connecting() {
     assert_eq!((tls, session), (vec!["smtp".into()], vec!["lmtp".into()]));
 }
 
-/// Plaintext sent past the 220 reply to STARTTLS fails the command and
-/// loses the connection, so the client refuses the upgrade asked next on
-/// its stream. The bytes stay in the client's buffer, which outlives the
-/// command: an upgrade asked after them, in the same run, is refused for
-/// those bytes before its host sees it, so none passes for a byte read
-/// over TLS.
+/// Plaintext past the 220 to STARTTLS fails it and loses the connection.
+///
+/// The bytes stay in the buffer, which outlives the command: an upgrade asked
+/// after them, even in the same run, is refused before its host sees it, so
+/// none passes for a byte read over TLS.
 #[test]
 fn starttls_plaintext_blocks_the_upgrade_after_it() {
     use io_free::net::TlsUpgradeUnread;
@@ -670,8 +665,9 @@ fn starttls_plaintext_blocks_the_upgrade_after_it() {
     assert_eq!(format!("{client:?}"), "SmtpClientStd { .. }");
 }
 
-/// Bytes a coroutine never consumes fill the client's buffer: the read
-/// after it fails with `BufferFull`, the stream not read past the limit.
+/// Bytes a coroutine never consumes fill the client's buffer.
+///
+/// The next read fails with `BufferFull`, the stream not read past the limit.
 #[test]
 fn unconsumed_bytes_past_the_buffer_limit_fail_the_read() {
     use io_smtp::{client::IO, send::SMTP_MAX_REPLY_LEN, session::error::SmtpSessionOpenError};
@@ -700,8 +696,9 @@ fn unconsumed_bytes_past_the_buffer_limit_fail_the_read() {
     );
 }
 
-/// Only a failure that may leave a reply, or part of one, on the stream
-/// loses the connection: a refusal read whole does not.
+/// Only a failure that may leave a reply on the stream loses the connection.
+///
+/// A refusal read whole does not, a reply half read does.
 #[test]
 fn the_connection_is_lost_mid_reply_only() {
     use io_smtp::{
@@ -777,9 +774,9 @@ fn the_connection_is_lost_mid_reply_only() {
     }
 }
 
-/// A server closing the connection answers 421 (RFC 5321 section 3.8):
-/// whatever the command, its error loses the connection. Another 4xx or
-/// a 5xx, read whole, refuses the command and loses nothing.
+/// A 421 (RFC 5321 §3.8) loses the connection, whatever the command.
+///
+/// Another 4xx or a 5xx, read whole, refuses the command and loses nothing.
 #[test]
 fn a_421_reply_loses_the_connection_whatever_the_command() {
     use io_sasl::{
@@ -932,7 +929,10 @@ mod connect {
         net::TcpListener,
         os::unix::net::UnixListener,
         path::PathBuf,
-        process, thread,
+        process,
+        sync::mpsc,
+        thread,
+        time::{Duration, Instant},
     };
 
     use io_free::net::NetError;
@@ -954,8 +954,10 @@ mod connect {
 
     use crate::domain;
 
-    /// Replies by the first word of each line until QUIT or EOF, and
-    /// returns the lines received.
+    /// The read deadline the deadline tests give a client.
+    const DEADLINE: Duration = Duration::from_millis(200);
+
+    /// Replies by first word till QUIT or EOF, returning the lines received.
     fn talk(reader: impl Read, mut writer: impl Write) -> Vec<String> {
         let mut reader = BufReader::new(reader);
         let mut received = Vec::new();
@@ -993,8 +995,7 @@ mod connect {
         }
     }
 
-    /// A plain session over the loopback: greeting, EHLO, then a client
-    /// holding the stream for the next commands.
+    /// Greeting and EHLO over the loopback, then a client holding the stream.
     #[test]
     fn connect_opens_a_session_over_tcp() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1031,8 +1032,9 @@ mod connect {
         let _ = fs::remove_file(path);
     }
 
-    /// The std client holds the settings of network profile 0 only: session
-    /// options naming another fail the connect before any socket opens.
+    /// The std client holds the settings of network profile 0 only.
+    ///
+    /// Session options naming another fail the connect before any socket.
     #[test]
     fn a_profile_other_than_the_default_fails_the_connect_unopened() {
         use io_free::net::NetProfile;
@@ -1063,14 +1065,15 @@ mod connect {
 
         let accepted = listener.accept().map(drop);
         assert!(
-            matches!(&accepted, Err(err) if err.kind() == std::io::ErrorKind::WouldBlock),
+            matches!(&accepted, Err(err) if err.kind() == io::ErrorKind::WouldBlock),
             "{accepted:?}"
         );
     }
 
-    /// The vocabulary embeds io-free's whole network group, so the host
-    /// answers a close as it answers the commands, and the stream is gone
-    /// for the next one.
+    /// The vocabulary embeds io-free's whole network group.
+    ///
+    /// The host answers a close as it answers the commands, and the stream is
+    /// gone for the next one.
     #[test]
     fn a_connected_client_closes_its_stream_through_run() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1096,16 +1099,11 @@ mod connect {
         assert!(err.is_connection_lost(), "{err:?}");
     }
 
-    /// A read asking a timeout gets it from the client's host: against a
-    /// peer saying nothing past the session, it times out at the timeout
-    /// instead of waiting for the peer.
+    /// A read asking a timeout gets it from the client's host.
+    ///
+    /// Against a peer silent past the session, it times out at the timeout.
     #[test]
     fn a_read_asking_a_timeout_times_out_at_it() {
-        use std::{
-            sync::mpsc,
-            time::{Duration, Instant},
-        };
-
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let (hang_up, hung_up) = mpsc::channel::<()>();
@@ -1154,8 +1152,9 @@ mod connect {
         assert!(elapsed >= timeout, "{elapsed:?}");
     }
 
-    /// An empty SCRAM nonce is drawn at connect time, a fresh one each
-    /// time; a nonce the caller gave is sent as is.
+    /// An empty SCRAM nonce is drawn afresh at each connect.
+    ///
+    /// A nonce the caller gave is sent as is.
     #[cfg(feature = "scram")]
     #[test]
     fn an_empty_scram_nonce_is_drawn_and_a_given_one_kept() {
@@ -1171,8 +1170,7 @@ mod connect {
             })
         }
 
-        /// The client nonce of the SCRAM client-first message an AUTH
-        /// line carries.
+        /// The client nonce in the client-first-message of an AUTH line.
         fn nonce_of(auth: &str) -> String {
             let encoded = auth.rsplit(' ').next().unwrap();
             let mut decoded = Vec::new();
@@ -1207,9 +1205,10 @@ mod connect {
         assert_eq!(nonces[2], "fyko+d2lbbFgONRv9qkxdawL");
     }
 
-    /// A peer speaking plaintext where TLS is expected: it greets, or
-    /// accepts STARTTLS when `starttls`, then answers the handshake with
-    /// plaintext.
+    /// A peer speaking plaintext where TLS is expected.
+    ///
+    /// It greets, or accepts STARTTLS when `starttls`, then answers the
+    /// handshake with plaintext.
     fn plaintext_peer(starttls: bool) -> (u16, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -1250,10 +1249,10 @@ mod connect {
         }
     }
 
-    /// The handshake runs inside the connect under implicit TLS and inside
-    /// the upgrade after STARTTLS: against a peer speaking plaintext, each
-    /// fails the session with the stream's error before any command goes
-    /// over TLS.
+    /// A plaintext peer fails the session at the handshake, before any command.
+    ///
+    /// The handshake runs in the connect under implicit TLS, in the upgrade
+    /// after STARTTLS; each fails with the stream's error.
     #[test]
     fn a_plaintext_peer_fails_the_handshake() {
         for starttls in [false, true] {
@@ -1274,8 +1273,9 @@ mod connect {
         }
     }
 
-    /// A TLS setting that cannot be loaded fails the connect, or the
-    /// upgrade after STARTTLS, before any byte is sent over TLS.
+    /// A TLS setting that cannot load fails the connect, or the upgrade.
+    ///
+    /// No byte is sent over TLS.
     #[test]
     fn an_unreadable_certificate_fails_the_connect_and_the_upgrade() {
         let tls = Tls {
@@ -1303,16 +1303,10 @@ mod connect {
         }
     }
 
-    /// The read deadline the deadline tests give a client.
-    const DEADLINE: std::time::Duration = std::time::Duration::from_millis(200);
-
-    /// Runs `f` on its own thread and gives what it answered and how long
-    /// it took, failing the test when it is still running 10 s later.
-    fn within<T: Send + 'static>(
-        f: impl FnOnce() -> T + Send + 'static,
-    ) -> (T, std::time::Duration) {
-        use std::{sync::mpsc, time::Instant};
-
+    /// Runs `f` on its own thread, returning its output and how long it took.
+    ///
+    /// Fails the test when `f` is still running 10 s later.
+    fn within<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> (T, Duration) {
         let (done, wait) = mpsc::channel();
         let start = Instant::now();
 
@@ -1320,7 +1314,7 @@ mod connect {
             let _ = done.send(f());
         });
 
-        match wait.recv_timeout(std::time::Duration::from_secs(10)) {
+        match wait.recv_timeout(Duration::from_secs(10)) {
             Ok(out) => (out, start.elapsed()),
             Err(_) => panic!("still blocked 10 s past a read deadline of {DEADLINE:?}"),
         }
@@ -1335,15 +1329,14 @@ mod connect {
         }
     }
 
-    /// A server accepting the connection and never greeting fails the
-    /// connect at the read deadline, the connection lost.
+    /// A server never greeting: the connection is lost at the read deadline.
     #[test]
     fn a_silent_server_fails_the_connect_at_its_read_deadline() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
-            thread::sleep(std::time::Duration::from_secs(12));
+            thread::sleep(Duration::from_secs(12));
             drop(stream);
         });
 
@@ -1367,13 +1360,12 @@ mod connect {
         drop(server);
     }
 
-    /// A server going silent after a command fails it at the read
-    /// deadline; the next command is refused unwritten, though the late
-    /// reply came in the meantime and would have answered it.
+    /// A server going silent after a command fails it at the read deadline.
+    ///
+    /// The next command is refused unwritten, though the late reply came in
+    /// the meantime and would have answered it.
     #[test]
     fn a_command_after_a_lost_connection_is_refused_unwritten() {
-        use std::sync::mpsc;
-
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let (timed_out, wait_timed_out) = mpsc::channel::<()>();
@@ -1409,7 +1401,7 @@ mod connect {
         assert!(elapsed >= DEADLINE, "{elapsed:?}");
 
         timed_out.send(()).unwrap();
-        thread::sleep(std::time::Duration::from_millis(100));
+        thread::sleep(Duration::from_millis(100));
 
         let again = client.noop();
         assert!(
@@ -1426,8 +1418,9 @@ mod connect {
         );
     }
 
-    /// A server answering 421 is closing the connection: the next command
-    /// is refused unwritten, where it would have gone to a dead stream.
+    /// A 421 means the server is closing the connection.
+    ///
+    /// The next command is refused unwritten, not sent to a dead stream.
     #[test]
     fn a_command_after_a_421_reply_is_refused_unwritten() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

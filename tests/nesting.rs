@@ -1,3 +1,5 @@
+//! # Nesting
+//!
 //! SMTP spoken through layers (relays forwarding everything, a XOR cipher
 //! answering reads and writes itself), against a server sending each reply
 //! once in one segment, as a socket does, then waiting.
@@ -6,6 +8,7 @@
 
 use std::{
     future::Future,
+    io,
     pin::{Pin, pin},
 };
 
@@ -33,8 +36,17 @@ use io_smtp::{
 
 const IO: Io<Smtp> = Io::new();
 
-/// A layer passing every request of `inner`, pinned by the caller, down,
-/// over `buffer`.
+const STARTTLS: &[u8] = b"220 go ahead\r\n";
+
+/// An EHLO reply larger than a relay buffer of 64 bytes.
+const EHLO: &[u8] = b"250-localhost greets you, with a long enough line\r\n\
+    250-PIPELINING\r\n250-8BITMIME\r\n250-SIZE 35882577\r\n\
+    250-STARTTLS\r\n250-ENHANCEDSTATUSCODES\r\n250 SMTPUTF8\r\n";
+
+/// An EHLO reply fitting a relay buffer of 64 bytes.
+const SHORT_EHLO: &[u8] = b"250-localhost\r\n250 STARTTLS\r\n";
+
+/// A layer passing every request of `inner` down, over `buffer`.
 async fn relay<F: Future, B: HostBuffers>(inner: Pin<&mut F>, buffer: B) -> F::Output {
     let mut pump = Pump::<Smtp, _, _>::new(inner, buffer);
 
@@ -51,8 +63,7 @@ async fn relay<F: Future, B: HostBuffers>(inner: Pin<&mut F>, buffer: B) -> F::O
     }
 }
 
-/// A layer ciphering what `inner` writes and deciphering what it reads
-/// with `key`, passing the rest down, `inner` pinned by the caller.
+/// A layer ciphering the writes of `inner` and deciphering its reads.
 async fn xor<F: Future>(inner: Pin<&mut F>, key: u8) -> F::Output {
     let mut pump = Pump::<Smtp, _, _>::new(inner, ReadBuffer::new(64, 1024));
 
@@ -103,8 +114,7 @@ async fn xor<F: Future>(inner: Pin<&mut F>, key: u8) -> F::Output {
     }
 }
 
-/// Opens a session upgrading with STARTTLS, returning the capabilities of
-/// the EHLO sent over TLS.
+/// Opens a session with STARTTLS, returning the EHLO capabilities over TLS.
 async fn open<V: SmtpSessionIo>(io: Io<V>) -> Result<(Handle, Vec<String>), SmtpSessionOpenError> {
     let transport = SmtpSessionTransport::Tcp {
         host: "localhost".into(),
@@ -144,20 +154,17 @@ async fn session<V: SmtpSessionIo>(io: Io<V>) -> Result<Vec<String>, String> {
 struct Seen {
     /// Every line the server read, deciphered.
     lines: Vec<String>,
-    /// Reads asked while the server had nothing to send: on a socket,
-    /// each blocks forever, the server waiting for a command.
+    /// Reads asked with nothing to send, each blocking forever on a socket.
     stalled: usize,
     /// TLS upgrades performed.
     upgrades: usize,
 }
 
-/// A server ciphering with `key` (0 for none), sending its replies in
-/// reads of at most `chunk` bytes, `ehlo` to EHLO and `starttls` to
-/// STARTTLS. Over TLS it answers EHLO with `250-localhost` and `250 SIZE`.
+/// A server ciphering with `key` (0 for none), in reads of `chunk` bytes.
 ///
-/// A read with nothing to send is a stall, answered `Interrupted`. An
-/// upgrade over bytes still in the socket fails, as a TLS library reading
-/// plaintext as a record would.
+/// It answers `ehlo` to EHLO, `starttls` to STARTTLS, `SIZE` to EHLO over TLS.
+/// A read with nothing to send is a stall (`Interrupted`); an upgrade over
+/// unread bytes fails, as TLS reading plaintext as a record would.
 fn serve<F: Future>(
     coroutine: F,
     key: u8,
@@ -185,7 +192,7 @@ fn serve<F: Future>(
                     answer.reply(SmtpOutput::Net(NetOutput::TlsUpgrade(Ok(()))));
                 }
                 SmtpYield::Net(NetYield::TlsUpgrade(_)) => {
-                    let err = std::io::Error::other("plaintext read as a TLS record");
+                    let err = io::Error::other("plaintext read as a TLS record");
                     answer.fail::<NetTlsUpgrade>(NetError::failed(err));
                 }
                 SmtpYield::Net(NetYield::Read(_)) if outbox.is_empty() => {
@@ -244,19 +251,10 @@ fn serve<F: Future>(
     (output, seen)
 }
 
-const STARTTLS: &[u8] = b"220 go ahead\r\n";
-
-/// An EHLO reply larger than a relay buffer of 64 bytes.
-const EHLO: &[u8] = b"250-localhost greets you, with a long enough line\r\n\
-    250-PIPELINING\r\n250-8BITMIME\r\n250-SIZE 35882577\r\n\
-    250-STARTTLS\r\n250-ENHANCEDSTATUSCODES\r\n250 SMTPUTF8\r\n";
-
-/// An EHLO reply fitting a relay buffer of 64 bytes.
-const SHORT_EHLO: &[u8] = b"250-localhost\r\n250 STARTTLS\r\n";
-
-/// A whole session through a relay whose buffer starts smaller than the
-/// EHLO reply: the session must take the rest of the reply from below,
-/// never wait on a server that already sent it.
+/// The relay's buffer starts smaller than the EHLO reply.
+///
+/// The session takes the rest from below, never waiting on a server that
+/// already sent it.
 #[test]
 fn session_through_a_relay_with_whole_replies() {
     let inner = pin!(session(IO));
@@ -268,9 +266,9 @@ fn session_through_a_relay_with_whole_replies() {
     assert_eq!(seen.lines.last().map(String::as_str), Some("QUIT\r\n"));
 }
 
-/// The same session up to three layers deep, relays and ciphers mixed,
-/// for reads of 1, 3, 64 and 4096 bytes: the server sees the same lines
-/// as with no layer, and never a stall.
+/// Up to three layers, relays and ciphers mixed, reads of 1 to 4096 bytes.
+///
+/// The server sees the same lines as with no layer, and never a stall.
 #[test]
 fn session_through_stacked_layers_whatever_the_chunking() {
     let (direct, seen) = serve(session(IO), 0, 4096, EHLO, STARTTLS);
@@ -302,11 +300,10 @@ fn session_through_stacked_layers_whatever_the_chunking() {
     }
 }
 
-/// A `220` to STARTTLS padded to fill the relay's buffer exactly, then a
-/// forged EHLO reply in the same segment (the attacker sits before TLS):
-/// the bytes past the `220` must refuse the upgrade, at the relay's
-/// initial capacity as at its limit, never be read as if they came over
-/// TLS (the CVE-2011-0411 class).
+/// A `220` filling the relay's buffer, then a forged EHLO reply behind it.
+///
+/// The bytes past the `220` refuse the upgrade, at the relay's initial
+/// capacity as at its limit, never read as if over TLS (CVE-2011-0411).
 #[test]
 fn starttls_injection_through_a_relay_is_refused() {
     let pad = "x".repeat(64 - b"220 \r\n".len());
@@ -335,13 +332,11 @@ impl Rng {
     }
 }
 
-/// Whatever the length of the `220`, the read sizes, the stack of layers
-/// (none, a relay, a cipher, a relay over a cipher, a relay between two
-/// ciphers), the relay's buffer and how much of a forged EHLO reply
-/// follows the `220`, the session never takes plaintext for TLS: with
-/// bytes past the `220` it fails, without it reports the capabilities the
-/// server sends over TLS alone (or fails on a relay buffer too small for
-/// a reply).
+/// A seeded sweep of `220` lengths, reads, layers, buffers and forged bytes.
+///
+/// With bytes past the `220` the session fails; without, it reports the
+/// capabilities sent over TLS alone, or fails on a relay buffer too small
+/// for a reply.
 #[test]
 fn no_split_reads_plaintext_as_tls() {
     const INJECTED: &[u8] = b"250-injected\r\n250-AUTH PLAIN\r\n";

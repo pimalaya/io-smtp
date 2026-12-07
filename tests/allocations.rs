@@ -1,6 +1,8 @@
-//! What the client holds on the heap, seen by a global allocator counting
-//! per thread: a command is held whole in one buffer only, and a DATA body
-//! is copied a bounded chunk at a time, whatever its lines.
+//! # Allocations
+//!
+//! What the client holds on the heap, counted per thread by a global
+//! allocator: a command lives in one buffer, a DATA body a bounded chunk at a
+//! time, whatever its lines.
 
 #![cfg(feature = "client")]
 
@@ -9,6 +11,7 @@ use std::{
     cell::Cell,
     future::Future,
     pin::pin,
+    slice,
 };
 
 use io_free::{
@@ -38,9 +41,38 @@ use io_smtp::{
 };
 use secrecy::SecretString;
 
-/// Counts the live and peak heap bytes of the current thread, and the
-/// freed blocks holding its needle.
+const H: Handle = Handle(0);
+
+#[global_allocator]
+static GLOBAL: Counting = Counting;
+
+/// Counts heap bytes per thread, and the freed blocks holding the needle.
 struct Counting;
+
+// SAFETY: forwards to System, reads only the blocks it gets, never allocates.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        grow(layout.size() as isize);
+        // SAFETY: the caller's layout, forwarded as is.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        grow(-(layout.size() as isize));
+        // SAFETY: the block being freed, of its layout's size.
+        unsafe { scan(ptr, layout.size()) };
+        // SAFETY: the caller's block and layout, forwarded as is.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        grow(size as isize - layout.size() as isize);
+        // SAFETY: the block being moved, of its layout's size.
+        unsafe { scan(ptr, layout.size()) };
+        // SAFETY: the caller's block, layout and size, forwarded as is.
+        unsafe { System.realloc(ptr, layout, size) }
+    }
+}
 
 thread_local! {
     static LIVE: Cell<isize> = const { Cell::new(0) };
@@ -69,40 +101,12 @@ unsafe fn scan(ptr: *mut u8, len: usize) {
     }
 
     // SAFETY: a live block of `len` bytes, per the caller.
-    let block = unsafe { std::slice::from_raw_parts(ptr, len) };
+    let block = unsafe { slice::from_raw_parts(ptr, len) };
 
     if block.windows(needle.len()).any(|w| w == needle) {
         let _ = FOUND.try_with(|found| found.set(found.get() + 1));
     }
 }
-
-// SAFETY: forwards to System, reads only the blocks it gets, never allocates.
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        grow(layout.size() as isize);
-        // SAFETY: the caller's layout, forwarded as is.
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        grow(-(layout.size() as isize));
-        // SAFETY: the block being freed, of its layout's size.
-        unsafe { scan(ptr, layout.size()) };
-        // SAFETY: the caller's block and layout, forwarded as is.
-        unsafe { System.dealloc(ptr, layout) }
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        grow(size as isize - layout.size() as isize);
-        // SAFETY: the block being moved, of its layout's size.
-        unsafe { scan(ptr, layout.size()) };
-        // SAFETY: the caller's block, layout and size, forwarded as is.
-        unsafe { System.realloc(ptr, layout, size) }
-    }
-}
-
-#[global_allocator]
-static GLOBAL: Counting = Counting;
 
 /// The peak heap bytes `f` held above what was live when it started.
 fn peak<T>(f: impl FnOnce() -> T) -> (T, usize) {
@@ -121,10 +125,9 @@ fn held<T>(needle: &'static [u8], f: impl FnOnce() -> T) -> (T, usize) {
     (out, FOUND.get())
 }
 
-const H: Handle = Handle(0);
-
-/// Answers each write with the next of `replies`, dropping the written
-/// bytes at once, and returns how many bytes were written.
+/// Answers each write with the next of `replies`, returning the bytes written.
+///
+/// The host drops the written bytes at once, so it holds none of them.
 fn host<F: Future>(coroutine: F, replies: &[&[u8]]) -> (F::Output, usize) {
     let mut buffer = ReadBuffer::new(4096, 128 * 1024);
     let _ = buffer.spare(H);
@@ -166,8 +169,9 @@ fn host<F: Future>(coroutine: F, replies: &[&[u8]]) -> (F::Output, usize) {
     (output, written)
 }
 
-/// The bytes of a command reach the host in the buffer they were built
-/// in, so the heap never holds them twice: credentials least of all.
+/// A command reaches the host in the buffer it was built in.
+///
+/// The heap never holds its bytes twice, credentials least of all.
 #[test]
 fn a_command_is_held_in_one_buffer() {
     let io = Io::<Smtp>::new();
@@ -230,9 +234,9 @@ fn a_command_is_held_in_one_buffer() {
     assert_eq!(n, 1, "AUTH LOGIN continuation");
 }
 
-/// A DATA body holds at most a couple of chunks on the heap (the host's
-/// read buffer included), so a message of short lines needing CRLF or
-/// dot-stuffing costs no more than plain text.
+/// A DATA body holds two chunks on the heap at most, read buffer included.
+///
+/// Short lines needing CRLF or dot-stuffing cost no more than plain text.
 #[test]
 fn data_holds_a_bounded_copy_whatever_the_lines() {
     let size = 1 << 20;

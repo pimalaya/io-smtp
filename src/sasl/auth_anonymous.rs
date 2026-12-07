@@ -1,13 +1,7 @@
-//! SMTP SASL ANONYMOUS coroutine; supports both the non-IR and
-//! SASL-IR (RFC 4954 §4) flows.
+//! # AUTH ANONYMOUS
 //!
-//! The mechanism itself lives in io-sasl: this coroutine holds the SMTP
-//! half of the exchange, the `AUTH ANONYMOUS` command, the 334
-//! challenge, the final reply and the capability refresh, and asks
-//! [`SaslAnonymous`] what to put in each response.
-//!
-//! ANONYMOUS: <https://www.rfc-editor.org/rfc/rfc4505>
-//! AUTH:      <https://www.rfc-editor.org/rfc/rfc4954>
+//! The ANONYMOUS mechanism (RFC 4505) over AUTH (RFC 4954), its trace inline
+//! (SASL-IR) or answering an empty challenge, computed by [`SaslAnonymous`].
 //!
 //! # Example
 //!
@@ -30,7 +24,7 @@
 //!     pump::{Pump, PumpState},
 //! };
 //!
-//! // Ready stream needed (TCP-connected, TLS-negociated, EHLO consumed)
+//! // A ready stream: connected, TLS negotiated, EHLO done.
 //! let mut stream = TcpStream::connect("localhost:25").unwrap();
 //!
 //! let domain = SmtpEhloDomain::try_from("client.example.org").unwrap();
@@ -69,6 +63,7 @@ use core::{error::Error, fmt};
 
 use alloc::string::{String, ToString};
 
+use io_free::{io::Io, net::Handle};
 use io_sasl::rfc4505::anonymous::{SaslAnonymous, SaslAnonymousCreds, SaslAnonymousError};
 
 use crate::{
@@ -80,32 +75,11 @@ use crate::{
     rfc5321::{ehlo::SmtpEhloError, ehlo_domain::SmtpEhloDomain},
     send::SmtpCommandSendError,
 };
-use io_free::{io::Io, net::Handle};
 
-/// The SASL mechanism name as it appears on the wire.
+/// The mechanism name, as on the wire.
 pub const ANONYMOUS: &str = "ANONYMOUS";
 
-/// Options for [`smtp_auth_anonymous`].
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SmtpAuthAnonymousOptions {
-    /// `true` selects SASL-IR (inline trace); `false` selects the
-    /// non-IR challenge-response flow.
-    pub initial_request: bool,
-    /// Whether to refresh capabilities with an `EHLO` after a successful auth.
-    /// Disabled by default because the mechanism does not add a security layer.
-    pub ensure_capabilities: bool,
-}
-
-impl Default for SmtpAuthAnonymousOptions {
-    fn default() -> Self {
-        Self {
-            initial_request: true,
-            ensure_capabilities: false,
-        }
-    }
-}
-
-/// Failure causes during the SMTP AUTH ANONYMOUS exchange.
+/// The failure of [`smtp_auth_anonymous`].
 #[derive(Debug)]
 pub enum SmtpAuthAnonymousError {
     /// The server rejected the authentication.
@@ -121,13 +95,12 @@ pub enum SmtpAuthAnonymousError {
     Challenge(SmtpAuthChallengeError),
     /// The mechanism refused the exchange.
     ///
-    /// A challenge arriving once ANONYMOUS has sent its trace lands
-    /// here rather than in a framing error of this crate's, only the
-    /// mechanism knowing how many messages it exchanges.
+    /// A challenge arriving after the trace lands here: only the mechanism
+    /// knows how many messages it exchanges.
     Mechanism(SaslAnonymousError),
     /// The underlying command exchange failed.
     Send(SmtpCommandSendError),
-    /// The post-authentication capability refresh failed.
+    /// The capability refresh after success failed.
     Ehlo(SmtpEhloError),
 }
 
@@ -184,10 +157,40 @@ impl From<SmtpEhloError> for SmtpAuthAnonymousError {
     }
 }
 
-/// Authenticates with `AUTH ANONYMOUS` (RFC 4505).
+impl SmtpAuthFailure<SaslAnonymous> for SmtpAuthAnonymousError {
+    fn rejected(_: &mut SaslAnonymous, code: u16, message: String) -> Self {
+        Self::Rejected { code, message }
+    }
+
+    fn expected_continuation() -> Self {
+        Self::ExpectedContinuationRequest
+    }
+}
+
+/// Options of [`smtp_auth_anonymous`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SmtpAuthAnonymousOptions {
+    /// Sends the trace inline (SASL-IR) rather than after a challenge.
+    pub initial_request: bool,
+    /// Refreshes the capabilities with an EHLO after success.
+    ///
+    /// Off by default: ANONYMOUS adds no security layer.
+    pub ensure_capabilities: bool,
+}
+
+impl Default for SmtpAuthAnonymousOptions {
+    fn default() -> Self {
+        Self {
+            initial_request: true,
+            ensure_capabilities: false,
+        }
+    }
+}
+
+/// Authenticates with AUTH ANONYMOUS.
 ///
-/// The optional trace token is sent in cleartext for server-side
-/// logging; do not put credentials in it.
+/// The optional trace goes in cleartext for the server's logs: never put a
+/// credential in it.
 pub async fn smtp_auth_anonymous<V: SmtpIo>(
     io: Io<V>,
     handle: Handle,
@@ -209,14 +212,4 @@ pub async fn smtp_auth_anonymous<V: SmtpIo>(
         opts.ensure_capabilities,
     )
     .await
-}
-
-impl SmtpAuthFailure<SaslAnonymous> for SmtpAuthAnonymousError {
-    fn rejected(_: &mut SaslAnonymous, code: u16, message: String) -> Self {
-        Self::Rejected { code, message }
-    }
-
-    fn expected_continuation() -> Self {
-        Self::ExpectedContinuationRequest
-    }
 }

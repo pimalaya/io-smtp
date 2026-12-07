@@ -1,31 +1,21 @@
-//! Live end-to-end tests against the Exchange Online (Microsoft 365)
-//! submission service; ignored by default, need credentials in the
-//! environment.
+//! # Outlook
 //!
-//! Exchange Online takes STARTTLS on port 587 only, and of the OAuth
-//! mechanisms advertises `XOAUTH2` alone. A token minted by hand, with
-//! the `https://outlook.office.com/SMTP.Send` scope, goes in
-//! `SMTP_MICROSOFT_ACCESS_TOKEN`. Otherwise an app registration trades
-//! its client secret for an app-only token through the client
-//! credentials grant, so the run needs no human:
+//! Live runs against Exchange Online's submission service, ignored by default
+//! (pass `--ignored`). It takes STARTTLS on port 587 only, and advertises
+//! XOAUTH2 alone of the OAuth mechanisms.
 //!
-//! ```sh
-//! SMTP_MICROSOFT_TENANT_ID=… \
-//! SMTP_MICROSOFT_CLIENT_ID=… \
-//! SMTP_MICROSOFT_CLIENT_SECRET=… \
-//! cargo test --test outlook -- --ignored
-//! ```
+//! `SMTP_MICROSOFT_ACCESS_TOKEN` takes a token minted by hand, with the
+//! `https://outlook.office.com/SMTP.Send` scope. Otherwise an app registration
+//! trades its secret for an app-only token, so the run needs no human
+//! (`SMTP_MICROSOFT_TENANT_ID`, `_CLIENT_ID` and `_CLIENT_SECRET`).
 //!
-//! The app needs the `SMTP.SendAsApp` application permission of Office
-//! 365 Exchange Online, its service principal registered in Exchange
-//! with full access to the mailbox, `SMTP_MICROSOFT_USER`
-//! (`microsoft@pimalaya.onmicrosoft.com` by default, the Pimalaya test
-//! mailbox), and SMTP AUTH enabled on that mailbox.
+//! The app needs the `SMTP.SendAsApp` permission, its service principal full
+//! access to the mailbox `SMTP_MICROSOFT_USER` (default
+//! `microsoft@pimalaya.onmicrosoft.com`), and SMTP AUTH on that mailbox.
 //!
-//! Every run sends one message to the mailbox itself, and it stays in
-//! that inbox: deleting it would need Microsoft Graph, which io-smtp
-//! does not depend on. Sweep `io-smtp integration test` from time to
-//! time, by hand or with an Outlook rule.
+//! Each run sends one message to the mailbox, left in that inbox (deleting it
+//! would need Microsoft Graph): sweep `io-smtp integration test` by hand from
+//! time to time.
 
 #![cfg(feature = "std")]
 
@@ -52,15 +42,13 @@ use url::Url;
 
 use crate::common::run_client;
 
-/// The scope of an app-only Exchange token: every Office 365 Exchange
-/// Online application permission the app was granted.
+/// The scope of an app-only token: every permission the app was granted.
 const EXCHANGE_SCOPE: &str = "https://outlook.office365.com/.default";
 
 /// The Pimalaya test mailbox.
 const DEFAULT_USER: &str = "microsoft@pimalaya.onmicrosoft.com";
 
-/// End-to-end test of the client layer against the Exchange Online
-/// submission service, over STARTTLS, with SASL `XOAUTH2`.
+/// The client flow over STARTTLS, with XOAUTH2.
 #[test]
 #[ignore = "requires SMTP_MICROSOFT_ACCESS_TOKEN or app credentials, and --ignored"]
 fn oauth_xoauth2() {
@@ -78,9 +66,7 @@ fn oauth_xoauth2() {
     );
 }
 
-/// A token Exchange refuses fails the connection cleanly: the server's
-/// error challenge is answered and the failure surfaces as the XOAUTH2
-/// step's, not as a hang or a protocol error.
+/// A refused token fails as the XOAUTH2 step, not as a hang or a parse error.
 #[test]
 #[ignore = "requires network access and --ignored"]
 fn oauth_xoauth2_rejected() {
@@ -110,9 +96,7 @@ fn oauth_xoauth2_rejected() {
     }
 }
 
-/// A whole message through `message_send`, the one-call MAIL FROM, RCPT TO and
-/// DATA exchange a mail client uses, its `Bcc:` header stripped on the
-/// way.
+/// A whole message through `message_send`, its `Bcc:` header stripped.
 #[test]
 #[ignore = "requires SMTP_MICROSOFT_ACCESS_TOKEN or app credentials, and --ignored"]
 fn oauth_message_send() {
@@ -170,10 +154,10 @@ fn user() -> String {
     env::var("SMTP_MICROSOFT_USER").unwrap_or_else(|_| String::from(DEFAULT_USER))
 }
 
-/// Returns an access token for the run.
+/// An access token for the run.
 ///
-/// `SMTP_MICROSOFT_ACCESS_TOKEN` short-circuits everything. Otherwise
-/// the app's client secret is traded for an app-only token.
+/// `SMTP_MICROSOFT_ACCESS_TOKEN` as is, else an app-only token traded for the
+/// app's client secret.
 fn token() -> String {
     if let Ok(token) = env::var("SMTP_MICROSOFT_ACCESS_TOKEN") {
         return token;
@@ -199,8 +183,7 @@ fn token() -> String {
     )
 }
 
-/// Trades the app's client secret for an app-only Exchange token (RFC
-/// 6749 section 4.4).
+/// Trades the app's client secret for an app-only token (RFC 6749 §4.4).
 fn mint_token(tenant: &str, client_id: &str, secret: String) -> String {
     let token_uri: Url = format!("https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token")
         .parse()

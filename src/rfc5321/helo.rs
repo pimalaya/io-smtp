@@ -1,8 +1,9 @@
-//! SMTP HELO coroutine; legacy handshake. Prefer
-//! [`crate::rfc5321::ehlo::smtp_ehlo`] and fall back to HELO only when the
-//! server rejects EHLO with `500`/`502`.
+//! # SMTP HELO (RFC 5321 §4.1.1.1)
 //!
-//! # Example
+//! The legacy handshake, only for a server rejecting EHLO with 500 or 502:
+//! prefer [`smtp_ehlo`](crate::rfc5321::ehlo::smtp_ehlo).
+//!
+//! ## Example
 //!
 //! ```rust,no_run
 //! use std::{
@@ -22,7 +23,7 @@
 //!     pump::{Pump, PumpState},
 //! };
 //!
-//! // Ready stream needed (TCP-connected, TLS-negociated, greeting consumed)
+//! // A connected stream, TLS done, greeting read
 //! let mut stream = TcpStream::connect("localhost:25").unwrap();
 //!
 //! let domain = SmtpDomain::try_from("example.com").unwrap();
@@ -55,6 +56,7 @@
 
 use alloc::{string::String, vec::Vec};
 
+use io_free::{io::Io, net::Handle};
 use log::debug;
 
 use crate::{
@@ -62,7 +64,6 @@ use crate::{
     rfc5321::{domain::SmtpDomain, reply_code::SmtpReplyCode},
     send::{SmtpCommandError, smtp_command_reply, smtp_command_send},
 };
-use io_free::{io::Io, net::Handle};
 
 /// The HELO command (RFC 5321 §4.1.1.1).
 pub struct SmtpHeloCommand<'a> {

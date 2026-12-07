@@ -1,8 +1,7 @@
 //! # SMTP client connect
 //!
-//! The part of a connect no runtime changes: the options, the URL read
-//! into a transport, the ALPN lists reconciled, the SCRAM nonce drawn, the
-//! session coroutine built. A runtime builds its host from what
+//! The part of a connect no runtime changes, from the options to the session
+//! coroutine: a runtime builds its host from what
 //! [`SmtpClientConnectOptions::prepare`] returns and pumps the session.
 
 use core::{future::Future, time::Duration};
@@ -25,11 +24,7 @@ use crate::{
     },
 };
 
-/// How long a read waits for the server, by default: 60 s, what the
-/// streams of pimalaya-stream waited before.
-///
-/// It bounds the connect, the TLS handshake of a connect or an upgrade,
-/// and each write to a server not reading as well.
+/// The default read timeout, 60 s, as the streams of pimalaya-stream had.
 pub const SMTP_READ_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The output of [`smtp_session_open`].
@@ -37,48 +32,37 @@ type SessionOpen = Result<(Handle, SmtpSessionOpenData), SmtpSessionOpenError>;
 
 /// Optional settings of a connect.
 ///
-/// The default uses the TLS backend default, resolves the proxy from
-/// the environment, skips authentication, follows the session defaults
-/// and waits [`SMTP_READ_TIMEOUT`] at most for a read.
+/// The default secures with the TLS backend default, takes the proxy from the
+/// environment, skips SASL and waits [`SMTP_READ_TIMEOUT`] at most.
 #[derive(Clone, Debug)]
 pub struct SmtpClientConnectOptions {
-    /// How the TLS transports are secured, by the provider the application
-    /// enabled on pimalaya-stream.
+    /// How TLS transports are secured, by the application's provider.
     ///
     /// Its `rustls.alpn` stands in for an empty
-    /// [`SmtpSessionOpenOptions::alpn`] (`["smtp"]` from `default_alpn`);
-    /// both set and different fail with [`SmtpClientError::AlpnConflict`].
+    /// [`SmtpSessionOpenOptions::alpn`]; both set and different fail with
+    /// [`SmtpClientError::AlpnConflict`].
     pub tls: Tls,
-    /// How the TCP and TLS transports reach the server.
-    ///
-    /// [`Proxy::System`] resolves it from the environment,
-    /// [`Proxy::None`] connects directly. A local socket ignores it.
+    /// How TCP and TLS transports reach the server; a local socket ignores it.
     pub proxy: Proxy,
-    /// The SASL mechanism to authenticate with, `None` skipping
-    /// authentication, since SMTP has no PREAUTH greeting to skip it
-    /// for you.
+    /// The SASL mechanism, `None` skipping authentication (no PREAUTH in SMTP).
     ///
-    /// SCRAM credentials with an empty nonce get one drawn at connect
-    /// time (RFC 5802 reads an empty nonce as none).
+    /// SCRAM credentials with an empty nonce get one drawn at connect time
+    /// (RFC 5802 reads an empty nonce as none).
     pub sasl: Option<Sasl>,
     /// The protocol options handed to [`smtp_session_open`].
     pub session: SmtpSessionOpenOptions,
-    /// How long a read waits for the server, `None` waiting for ever.
+    /// How long a read waits for the server, `None` for ever.
     ///
-    /// Defaults to [`SMTP_READ_TIMEOUT`]. It bounds each socket operation
-    /// of the connect, the TLS handshakes and each write as well; the
-    /// name resolution and a Unix-domain connect wait for ever.
+    /// It bounds each socket operation of the connect, the TLS handshakes and
+    /// each write too, but not the name resolution nor a Unix-domain connect.
     pub read_timeout: Option<Duration>,
 }
 
 impl SmtpClientConnectOptions {
-    /// Prepares a connect to `url`, sending `domain` in EHLO, before any
-    /// socket opens.
+    /// Prepares a connect to `url`, `domain` going in EHLO, before any socket.
     ///
-    /// Fails with [`SmtpClientError::ProfileUnsupported`] when the session
-    /// names a profile other than 0, the only one a host built from these
-    /// options holds, and with [`SmtpClientError::AlpnConflict`] or a
-    /// URL error of [`SmtpSessionTransport::from_url`].
+    /// Fails on a profile other than 0, the only one a host built from these
+    /// options holds, on an ALPN conflict, or on a URL error.
     pub fn prepare<'a>(
         self,
         url: &Url,
@@ -132,8 +116,7 @@ impl Default for SmtpClientConnectOptions {
     }
 }
 
-/// What a connect opens with: the settings of the host, profile 0, and
-/// the session to pump on it.
+/// What a connect opens: the settings of the host (profile 0), the session.
 pub struct SmtpClientConnect<F> {
     /// How the TLS transports are secured.
     pub tls: Tls,
@@ -141,16 +124,15 @@ pub struct SmtpClientConnect<F> {
     pub proxy: Proxy,
     /// The read, connect and write timeout of the host.
     pub read_timeout: Option<Duration>,
-    /// The [`smtp_session_open`] coroutine, returning the handle the
-    /// commands run on and the capabilities of the last EHLO.
+    /// The [`smtp_session_open`] coroutine, giving the handle and capabilities.
     pub open: F,
 }
 
 /// Draws the SCRAM-SHA-256 client nonce a caller left empty.
 ///
-/// RFC 5802 asks for printable ASCII without commas, hence the
-/// alphanumeric sample, and at least 18 bytes of randomness. The
-/// coroutines take the nonce as an input so they stay free of randomness.
+/// RFC 5802 wants printable ASCII without commas (hence alphanumeric) and at
+/// least 18 bytes of randomness. The coroutines take the nonce as an input so
+/// they stay free of randomness.
 #[cfg(feature = "scram")]
 fn with_client_nonce(sasl: Sasl) -> Sasl {
     match sasl {

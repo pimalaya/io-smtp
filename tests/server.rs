@@ -1,13 +1,14 @@
-//! Tests for the server side: transcripts from RFC 5321 appendix D,
-//! RFC 2033 and RFC 3461 replayed against the session, the edges of
-//! the DATA reader and of pipelining, and the crate's own client
-//! coroutines pumped against the session in memory.
+//! # Server
+//!
+//! The server session against the transcripts of RFC 5321 appendix D, RFC
+//! 2033 and RFC 3461, the edges of the DATA reader and of pipelining, and the
+//! crate's own client coroutines pumped against it in memory.
 
 #![cfg(feature = "server")]
 
 extern crate alloc;
 
-use std::{panic, pin::pin};
+use std::{io, panic, pin::pin};
 
 use io_free::{
     buffer::{HostBuffers, ReadBuffer},
@@ -82,17 +83,14 @@ struct Seen {
     closed: Option<Result<(), SmtpServerError>>,
     upgrades: usize,
     events: Vec<Event>,
-    /// The most bytes left unread in the host's buffer when the session
-    /// asked for more.
+    /// The most bytes left unread when the session asked for more.
     max_unread: usize,
 }
 
-/// A scripted host: each feed is one read, the end of the feeds stopping
-/// the session.
+/// A scripted host: each feed is one read, the end of the feeds stopping it.
 ///
-/// A session lends its state to no one while it runs, so each look
-/// replays every feed so far in a fresh session, stopped at the read past
-/// the last: what a test sees is the session as the feeds left it.
+/// A running session lends its state to no one, so each look replays every
+/// feed so far in a fresh session, stopped at the read past the last.
 struct Harness {
     mode: SmtpServerMode,
     config: SmtpServerConfig,
@@ -175,8 +173,7 @@ impl Harness {
         (session, seen)
     }
 
-    /// Answers the requests of `session` until it ends or asks a read past
-    /// the last feed.
+    /// Answers `session` until it ends or asks a read past the last feed.
     fn answer(&mut self, session: &mut SmtpServerSession) -> Seen {
         let mut seen = Seen::default();
         let mut buffer = ReadBuffer::new(4096, 1024 * 1024);
@@ -267,7 +264,7 @@ impl Harness {
 }
 
 fn failure() -> NetError {
-    NetError::failed(std::io::Error::other("scripted failure"))
+    NetError::failed(io::Error::other("scripted failure"))
 }
 
 /// Serves a session that already served its connection.
@@ -565,10 +562,10 @@ fn an_oversized_message_is_read_to_its_end_then_refused() {
     assert!(smtp.seen().messages.is_empty());
 }
 
-/// A peer picks its read length so that doubling the message buffer
-/// would overshoot the cap: 256 reads of 4095 bytes, then one more byte
-/// and the end of data, stay below a 1 MiB cap, yet would end in a buffer
-/// of 2 MiB.
+/// A peer picks its reads so that doubling the message buffer overshoots.
+///
+/// 256 reads of 4095 bytes, then one more byte and the end of data, stay
+/// below a 1 MiB cap, yet would end in a buffer of 2 MiB.
 #[test]
 fn a_message_below_the_cap_holds_no_more_than_the_cap() {
     let max = 1024 * 1024;
@@ -590,9 +587,10 @@ fn a_message_below_the_cap_holds_no_more_than_the_cap() {
     assert!(data.capacity() as u64 <= max, "{}", data.capacity());
 }
 
-/// The message a byte-by-byte reader takes from `data`, what follows
-/// DATA: a dot opening a line dropped, a line opening after CRLF only,
-/// up to the `.` line.
+/// The message a byte-by-byte reader takes from what follows DATA.
+///
+/// A dot opening a line is dropped, a line opens after CRLF only, up to the
+/// `.` line.
 fn unstuff(data: &[u8]) -> Vec<u8> {
     let mut message = Vec::new();
     let mut line_start = true;
@@ -619,8 +617,7 @@ fn unstuff(data: &[u8]) -> Vec<u8> {
     }
 }
 
-/// Seeded bodies of `a`, dots, CR, LF and CRLF, fed in reads of 1 to
-/// 40 bytes, received as [`unstuff`] reads them.
+/// Seeded bodies of `a`, dots, CR, LF and CRLF, in reads of 1 to 40 bytes.
 #[test]
 fn random_bodies_in_random_reads_match_a_byte_by_byte_reader() {
     let mut state = 0x2545_f491_4f6c_dd1du64;
@@ -776,9 +773,10 @@ fn starttls_upgrades_then_auth_is_offered() {
     assert_eq!(smtp.codes(), [503, 235]);
 }
 
-/// RFC 3207 section 4.2: the upgrade forgets a plaintext identity, or a man
-/// in the middle authenticating as himself before forwarding STARTTLS would
-/// have the victim submit under his name over TLS.
+/// The upgrade forgets a plaintext identity (RFC 3207 §4.2).
+///
+/// Otherwise a man in the middle authenticating as himself before forwarding
+/// STARTTLS would have the victim submit under his name over TLS.
 #[test]
 fn starttls_forgets_a_plaintext_identity() {
     let config = SmtpServerConfig {
@@ -835,8 +833,7 @@ fn too_many_recipients_get_452() {
     assert_eq!(smtp.codes(), [220, 250, 250, 250, 452]);
 }
 
-/// EOF ends the session, and a session ended serves no more, asking its
-/// host nothing.
+/// EOF ends the session, which then serves no more and asks nothing.
 #[test]
 fn eof_and_misuse_end_the_session() {
     let mut smtp = Harness::new(SmtpServerMode::Smtp, config());
@@ -889,8 +886,7 @@ fn auth_can_be_disabled() {
     assert_eq!(smtp.codes(), [220, 250, 504]);
 }
 
-/// A host on a multi-threaded runtime moves a session between threads
-/// while it waits on its host.
+/// A multi-thread runtime moves a session between threads while it waits.
 #[test]
 fn the_session_future_is_send() {
     fn send<T: Send>(_: T) {}
@@ -929,9 +925,9 @@ mod client {
         bytes
     }
 
-    /// The client end of the in-memory wire: its read buffer, and the
-    /// server bytes it did not take yet, both kept from one coroutine
-    /// to the next.
+    /// The client end of the in-memory wire.
+    ///
+    /// Its read buffer and the server bytes not taken yet outlive a coroutine.
     struct Wire {
         buffer: ReadBuffer,
         pending: Vec<u8>,
@@ -945,8 +941,7 @@ mod client {
             }
         }
 
-        /// Pumps a client coroutine against `server` until it completes,
-        /// each client write fed to the server as one read.
+        /// Pumps a client coroutine against `server`, a write per read.
         fn pump<F: Future>(&mut self, server: &mut Harness, coroutine: F) -> F::Output {
             let coroutine = pin!(coroutine);
             let mut pump = Pump::<Smtp, _, _>::new(coroutine, &mut self.buffer);
@@ -1039,8 +1034,7 @@ mod client {
         assert_eq!(data, &message);
     }
 
-    /// A message larger than one write request, dot-led lines on every
-    /// side of the request boundaries, reaches the server byte for byte.
+    /// A message over one write, dot-led lines around each write boundary.
     #[test]
     fn a_message_past_one_write_request_arrives_whole() {
         let mut server = Harness::new(SmtpServerMode::Smtp, config());
@@ -1079,8 +1073,7 @@ mod client {
     }
 }
 
-/// Serves `input` in one read, accepting the first `skip` decisions, and
-/// answers the next with the reply of another kind.
+/// Serves `input`, accepting `skip` decisions, the next answered off kind.
 fn answer_off_kind(input: &[u8], mut skip: usize) {
     let mut session = SmtpServerSession::new(SmtpServerMode::Smtp, config());
     let mut buffer = ReadBuffer::new(4096, 4096);
@@ -1124,9 +1117,9 @@ fn answer_off_kind(input: &[u8], mut skip: usize) {
     }
 }
 
-/// A decision answered with the reply of another kind panics in io-free,
-/// never passing for a verdict. An SMTP message answered with two replies
-/// ends the session, which then stays closed.
+/// An answer of another kind panics in io-free, never passing for a verdict.
+///
+/// An SMTP message answered with two replies ends the session for good.
 #[test]
 fn every_decision_refuses_an_answer_meant_for_another() {
     let mail = b"EHLO a\r\nMAIL FROM:<a@b.c>\r\n".as_slice();
@@ -1161,9 +1154,9 @@ fn every_decision_refuses_an_answer_meant_for_another() {
     ));
 }
 
-/// The STARTTLS reply is written, then the upgrade asked with the plaintext
-/// past STARTTLS dropped; a host failing either ends the session, which
-/// never turns TLS.
+/// The STARTTLS reply first, then the upgrade, the plaintext past it dropped.
+///
+/// A host failing either ends the session, which never turns TLS.
 #[test]
 fn the_tls_upgrade_follows_its_reply_and_a_failure_ends_the_session() {
     let config = SmtpServerConfig {
@@ -1202,8 +1195,7 @@ fn the_tls_upgrade_follows_its_reply_and_a_failure_ends_the_session() {
     assert!(smtp.session().is_tls());
 }
 
-/// A message verdict is written as given, once in SMTP, once per
-/// recipient in LMTP.
+/// A message verdict is written once in SMTP, once per recipient in LMTP.
 #[test]
 fn message_verdicts_follow_the_mode() {
     let transaction =
@@ -1257,8 +1249,7 @@ fn message_verdicts_follow_the_mode() {
     }
 }
 
-/// An AUTH response past the AUTH line cap ends the exchange with 500,
-/// and the next line is read as a command again.
+/// An AUTH response past its cap ends the exchange with 500.
 #[test]
 fn an_overlong_auth_response_is_refused_then_commands_resume() {
     let mut smtp = Harness::new(SmtpServerMode::Smtp, config());
@@ -1275,8 +1266,7 @@ fn an_overlong_auth_response_is_refused_then_commands_resume() {
     assert_eq!(smtp.session().identity(), None);
 }
 
-/// A line longer than the cap coming in pieces, its end far later, is
-/// refused once, when its end comes, and the next line is read.
+/// A line over the cap, in pieces, is refused once its end comes.
 #[test]
 fn a_line_without_its_end_is_discarded_as_it_comes() {
     let mut smtp = Harness::new(SmtpServerMode::Smtp, config());
@@ -1295,9 +1285,7 @@ fn a_line_without_its_end_is_discarded_as_it_comes() {
     );
 }
 
-/// A peer sending a line with no end, as a command or as an AUTH
-/// response, leaves at most the line cap plus one read in the host's
-/// buffer, however long it goes on.
+/// An endless command or AUTH response holds the line cap plus one read.
 #[test]
 fn a_line_without_its_end_holds_a_bounded_input() {
     let config = SmtpServerConfig {
@@ -1367,8 +1355,7 @@ fn each_refusal_has_its_own_code() {
     }
 }
 
-/// With a host name that makes no mailbox, the postmaster recipient is
-/// refused rather than invented.
+/// With no mailbox in the host name, postmaster is refused, not invented.
 #[test]
 fn postmaster_of_a_host_name_that_is_no_domain_is_unavailable() {
     let config = SmtpServerConfig {
@@ -1398,8 +1385,7 @@ fn no_size_cap_advertises_size_without_a_value() {
     assert_eq!(smtp.codes(), [250]);
 }
 
-/// The session's debug output names its state, never the client bytes it
-/// holds, credentials included.
+/// The debug output names the state, never the client bytes or credentials.
 #[test]
 fn the_session_debug_holds_no_client_bytes() {
     let mut smtp = Harness::new(SmtpServerMode::Lmtp, config());

@@ -1,10 +1,7 @@
-//! Shared helpers for provider integration tests.
+//! # Live flows
 //!
-//! Each test pumps the raw coroutines against a live SMTP server using
-//! blocking std I/O, or goes through [`SmtpClientStd`].
-//!
-//! The helpers open sockets through pimalaya-stream, which the std
-//! feature pulls; its TLS provider comes from the dev-dependency.
+//! The flows the live suites share: the raw coroutines pumped over a
+//! pimalaya-stream socket, or [`SmtpClientStd`] end to end.
 
 #![allow(dead_code)]
 #![cfg(feature = "std")]
@@ -56,24 +53,14 @@ use url::Url;
 /// The stream every raw coroutine runs on.
 const HANDLE: Handle = Handle(0);
 
-/// Auth mechanism to use for a test run.
+/// The mechanism of a test run.
 pub enum Auth {
     None,
     Plain { username: String, password: String },
     Login { username: String, password: String },
 }
 
-/// A shared end-to-end SMTP test flow.
-///
-/// Connects via SMTP (TCP) and exercises the following sequence:
-///
-/// ```text
-/// GREETING -> HELO -> EHLO -> AUTH -> NOOP
-///   -> MAIL FROM -> RCPT TO -> RSET   (aborted transaction)
-///   -> MAIL FROM -> RCPT TO -> DATA   (actual send, with the SIZE and
-///                                      DSN parameters when advertised)
-///   -> QUIT
-/// ```
+/// The raw flow over SMTP, on port 25.
 pub fn run_smtp(host: &str, auth: Auth, email: &str) {
     let _ = env_logger::try_init();
     let opts = TcpConnectOptions::default();
@@ -81,17 +68,7 @@ pub fn run_smtp(host: &str, auth: Auth, email: &str) {
     run(stream, auth, email)
 }
 
-/// A shared end-to-end SMTP test flow.
-///
-/// Connects via SMTPS (direct TLS) and exercises the following sequence:
-///
-/// ```text
-/// GREETING -> HELO -> EHLO -> AUTH -> NOOP
-///   -> MAIL FROM -> RCPT TO -> RSET   (aborted transaction)
-///   -> MAIL FROM -> RCPT TO -> DATA   (actual send, with the SIZE and
-///                                      DSN parameters when advertised)
-///   -> QUIT
-/// ```
+/// The raw flow over SMTPS (implicit TLS).
 pub fn run_smtps(host: &str, port: u16, auth: Auth, email: &str) {
     let _ = env_logger::try_init();
     let opts = TlsConnectOptions {
@@ -102,10 +79,10 @@ pub fn run_smtps(host: &str, port: u16, auth: Auth, email: &str) {
     run(stream, auth, email)
 }
 
-/// Pumps one coroutine to completion against `stream`, its reads going
-/// to `buffer`, which outlives it so that no byte read is lost between
-/// two commands.
-fn drive<S: Read + Write, F: Future>(
+/// Pumps one coroutine to completion against `stream`.
+///
+/// `buffer` outlives it, so no byte read past a reply is lost to the next one.
+fn complete<S: Read + Write, F: Future>(
     stream: &mut S,
     buffer: &mut ReadBuffer,
     coroutine: F,
@@ -137,6 +114,9 @@ fn drive<S: Read + Write, F: Future>(
     }
 }
 
+/// The raw flow, each step through its own coroutine.
+///
+/// Greeting, HELO, EHLO, AUTH, NOOP, an aborted transaction, a message, QUIT.
 fn run(mut stream: impl Read + Write, auth: Auth, email: &str) {
     let domain = SmtpDomain::try_from("pimalaya.org").unwrap();
     let ehlo_domain: SmtpEhloDomain<'static> = domain.clone().into();
@@ -144,13 +124,13 @@ fn run(mut stream: impl Read + Write, auth: Auth, email: &str) {
     let io = Io::<Smtp>::new();
     let mut buf = ReadBuffer::new(4096, 2 * SMTP_MAX_REPLY_LEN);
 
-    drive(&mut stream, &mut buf, smtp_greeting_get(io, HANDLE))
+    complete(&mut stream, &mut buf, smtp_greeting_get(io, HANDLE))
         .unwrap_or_else(|err| panic!("GREETING: {err}"));
 
-    drive(&mut stream, &mut buf, smtp_helo(io, HANDLE, &domain))
+    complete(&mut stream, &mut buf, smtp_helo(io, HANDLE, &domain))
         .unwrap_or_else(|err| panic!("HELO: {err}"));
 
-    drive(&mut stream, &mut buf, smtp_ehlo(io, HANDLE, &ehlo_domain))
+    complete(&mut stream, &mut buf, smtp_ehlo(io, HANDLE, &ehlo_domain))
         .unwrap_or_else(|err| panic!("EHLO: {err}"));
 
     match auth {
@@ -160,40 +140,42 @@ fn run(mut stream: impl Read + Write, auth: Auth, email: &str) {
             let opts = SmtpAuthPlainOptions::default();
             let coroutine =
                 smtp_auth_plain(io, HANDLE, None, &username, &password, &ehlo_domain, &opts);
-            drive(&mut stream, &mut buf, coroutine)
+            complete(&mut stream, &mut buf, coroutine)
                 .unwrap_or_else(|err| panic!("AUTH PLAIN: {err}"));
         }
         Auth::Login { username, password } => {
             let password = SecretString::from(password);
             let opts = SmtpAuthLoginOptions::default();
             let coroutine = smtp_auth_login(io, HANDLE, &username, &password, &ehlo_domain, &opts);
-            drive(&mut stream, &mut buf, coroutine)
+            complete(&mut stream, &mut buf, coroutine)
                 .unwrap_or_else(|err| panic!("AUTH LOGIN: {err}"));
         }
     }
 
-    drive(&mut stream, &mut buf, smtp_noop(io, HANDLE)).unwrap_or_else(|err| panic!("NOOP: {err}"));
+    complete(&mut stream, &mut buf, smtp_noop(io, HANDLE))
+        .unwrap_or_else(|err| panic!("NOOP: {err}"));
 
     let mailbox = SmtpMailbox::try_from(email).unwrap();
 
     let reverse_path = SmtpReversePath::SmtpMailbox(mailbox.clone());
     let forward_path = SmtpForwardPath(mailbox);
 
-    drive(
+    complete(
         &mut stream,
         &mut buf,
         smtp_mail(io, HANDLE, &reverse_path, &[]),
     )
     .unwrap_or_else(|err| panic!("MAIL FROM (aborted): {err}"));
 
-    drive(
+    complete(
         &mut stream,
         &mut buf,
         smtp_rcpt(io, HANDLE, &forward_path, &[]),
     )
     .unwrap_or_else(|err| panic!("RCPT TO (aborted): {err}"));
 
-    drive(&mut stream, &mut buf, smtp_rset(io, HANDLE)).unwrap_or_else(|err| panic!("RSET: {err}"));
+    complete(&mut stream, &mut buf, smtp_rset(io, HANDLE))
+        .unwrap_or_else(|err| panic!("RSET: {err}"));
 
     let eml = [
         &format!("From: io-smtp test <{email}>"),
@@ -218,25 +200,17 @@ fn run(mut stream: impl Read + Write, auth: Auth, email: &str) {
         &options,
     );
     let refused =
-        drive(&mut stream, &mut buf, send).unwrap_or_else(|err| panic!("send message: {err}"));
+        complete(&mut stream, &mut buf, send).unwrap_or_else(|err| panic!("send message: {err}"));
     assert_eq!(refused, [], "refused recipients");
 
-    drive(&mut stream, &mut buf, smtp_quit(io, HANDLE)).unwrap_or_else(|err| panic!("QUIT: {err}"));
+    complete(&mut stream, &mut buf, smtp_quit(io, HANDLE))
+        .unwrap_or_else(|err| panic!("QUIT: {err}"));
 }
 
-/// A shared end-to-end flow over [`SmtpClientStd`], the client layer
-/// consumers use.
+/// The flow over [`SmtpClientStd`], the client layer consumers use.
 ///
-/// [`SmtpClientStd::connect`] opens the session (implicit TLS or
-/// STARTTLS, greeting, EHLO, SASL when given), then:
-///
-/// ```text
-/// NOOP -> RAW (NOOP)
-///   -> MAIL FROM -> RCPT TO -> RSET   (aborted transaction)
-///   -> MAIL FROM -> RCPT TO -> DATA   (actual send, with the SIZE and
-///                                      DSN parameters when advertised)
-///   -> QUIT
-/// ```
+/// After [`SmtpClientStd::connect`]: NOOP, a raw NOOP, an aborted transaction,
+/// a message with SIZE and DSN when advertised, QUIT.
 pub fn run_client(url: &str, sasl: Option<Sasl>, email: &str, starttls: bool) {
     let _ = env_logger::try_init();
     let url = Url::parse(url).expect("parse SMTP URL");

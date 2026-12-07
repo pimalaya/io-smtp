@@ -1,17 +1,13 @@
-//! SMTP SASL XOAUTH2 coroutine (Google's pre-standard OAuth 2.0
-//! mechanism, also accepted by Microsoft Exchange Online); supports
-//! both the non-IR and SASL-IR (RFC 4954 §4) flows. Prefer
-//! OAUTHBEARER (RFC 7628) on servers that support both.
+//! # AUTH XOAUTH2
 //!
-//! The mechanism itself lives in io-sasl: this coroutine holds the SMTP
-//! half of the exchange, the `AUTH XOAUTH2` command, the challenges,
-//! the final reply and the capability refresh, and asks [`SaslXoauth2`]
-//! what to put in each response. The rejection dance is the
-//! mechanism's: a challenge carrying the error JSON is answered with
-//! the empty response Google documents, and the JSON comes back out
-//! when the exchange is declared over.
+//! The pre-standard XOAUTH2 mechanism over AUTH (RFC 4954), inline (SASL-IR)
+//! or after an empty challenge. Prefer OAUTHBEARER (RFC 7628) when offered.
 //!
-//! XOAUTH2: <https://developers.google.com/workspace/gmail/imap/xoauth2-protocol>
+//! [`SaslXoauth2`] from io-sasl computes every response: it answers an error
+//! challenge with the empty response the protocol asks, and hands the error
+//! JSON back once the exchange is over.
+//!
+//! Refs: <https://developers.google.com/workspace/gmail/imap/xoauth2-protocol>
 //!
 //! # Example
 //!
@@ -36,7 +32,7 @@
 //!     pump::{Pump, PumpState},
 //! };
 //!
-//! // Ready stream needed (TCP-connected, TLS-negociated, EHLO consumed)
+//! // A ready stream: connected, TLS negotiated, EHLO done.
 //! let mut stream = TcpStream::connect("localhost:25").unwrap();
 //!
 //! let token = SecretString::from("ya29.tokenvalue".to_string());
@@ -76,6 +72,7 @@ use core::{error::Error, fmt};
 
 use alloc::string::{String, ToString};
 
+use io_free::{io::Io, net::Handle};
 use io_sasl::{
     coroutine::{SaslArg, SaslCoroutine, SaslCoroutineState},
     xoauth2::{SaslXoauth2, SaslXoauth2Creds, SaslXoauth2Error},
@@ -91,32 +88,11 @@ use crate::{
     rfc5321::{ehlo::SmtpEhloError, ehlo_domain::SmtpEhloDomain},
     send::SmtpCommandSendError,
 };
-use io_free::{io::Io, net::Handle};
 
-/// The SASL mechanism name as it appears on the wire.
+/// The mechanism name, as on the wire.
 pub const XOAUTH2: &str = "XOAUTH2";
 
-/// Options for [`smtp_auth_xoauth2`].
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SmtpAuthXoauth2Options {
-    /// `true` selects SASL-IR (inline credentials); `false` selects
-    /// the non-IR challenge-response flow.
-    pub initial_request: bool,
-    /// Whether to refresh capabilities with an `EHLO` after a successful auth.
-    /// Disabled by default because the mechanism does not add a security layer.
-    pub ensure_capabilities: bool,
-}
-
-impl Default for SmtpAuthXoauth2Options {
-    fn default() -> Self {
-        Self {
-            initial_request: true,
-            ensure_capabilities: false,
-        }
-    }
-}
-
-/// Failure causes during the SMTP AUTH XOAUTH2 exchange.
+/// The failure of [`smtp_auth_xoauth2`].
 #[derive(Debug)]
 pub enum SmtpAuthXoauth2Error {
     /// The server rejected the authentication.
@@ -126,14 +102,13 @@ pub enum SmtpAuthXoauth2Error {
         /// The reply text.
         message: String,
     },
-    /// The server rejected the authentication after describing why in
-    /// a challenge.
+    /// The server rejected the authentication, after a challenge saying why.
     RejectedWithError {
         /// The reply code.
         code: u16,
         /// The reply text.
         message: String,
-        /// The error payload extracted from the challenge.
+        /// The error payload of the challenge.
         err: String,
     },
     /// The server accepted before the expected challenge.
@@ -142,13 +117,12 @@ pub enum SmtpAuthXoauth2Error {
     Challenge(SmtpAuthChallengeError),
     /// The mechanism refused the exchange.
     ///
-    /// A rejected token whose exchange the server ended with a success
-    /// reply lands here, carrying the JSON it sent, as does a challenge
-    /// arriving out of order.
+    /// A rejected token the server ended with a success lands here with its
+    /// JSON, as does a challenge out of order.
     Mechanism(SaslXoauth2Error),
     /// The underlying command exchange failed.
     Send(SmtpCommandSendError),
-    /// The post-authentication capability refresh failed.
+    /// The capability refresh after success failed.
     Ehlo(SmtpEhloError),
 }
 
@@ -211,8 +185,42 @@ impl From<SmtpEhloError> for SmtpAuthXoauth2Error {
     }
 }
 
-/// Authenticates with `AUTH XOAUTH2`, Google's pre-standard OAuth 2.0
-/// mechanism. The channel must be TLS-protected.
+impl SmtpAuthFailure<SaslXoauth2> for SmtpAuthXoauth2Error {
+    fn rejected(mechanism: &mut SaslXoauth2, code: u16, message: String) -> Self {
+        match mechanism.resume(SaslArg::Done) {
+            SaslCoroutineState::Complete(Err(SaslXoauth2Error::Rejected(err))) => {
+                Self::RejectedWithError { code, message, err }
+            }
+            _ => Self::Rejected { code, message },
+        }
+    }
+
+    fn expected_continuation() -> Self {
+        Self::ExpectedContinuationRequest
+    }
+}
+
+/// Options of [`smtp_auth_xoauth2`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SmtpAuthXoauth2Options {
+    /// Sends the credentials inline (SASL-IR) rather than after a challenge.
+    pub initial_request: bool,
+    /// Refreshes the capabilities with an EHLO after success.
+    ///
+    /// Off by default: XOAUTH2 adds no security layer.
+    pub ensure_capabilities: bool,
+}
+
+impl Default for SmtpAuthXoauth2Options {
+    fn default() -> Self {
+        Self {
+            initial_request: true,
+            ensure_capabilities: false,
+        }
+    }
+}
+
+/// Authenticates with AUTH XOAUTH2, on a channel under TLS only.
 pub async fn smtp_auth_xoauth2<V: SmtpIo>(
     io: Io<V>,
     handle: Handle,
@@ -236,19 +244,4 @@ pub async fn smtp_auth_xoauth2<V: SmtpIo>(
         opts.ensure_capabilities,
     )
     .await
-}
-
-impl SmtpAuthFailure<SaslXoauth2> for SmtpAuthXoauth2Error {
-    fn rejected(mechanism: &mut SaslXoauth2, code: u16, message: String) -> Self {
-        match mechanism.resume(SaslArg::Done) {
-            SaslCoroutineState::Complete(Err(SaslXoauth2Error::Rejected(err))) => {
-                Self::RejectedWithError { code, message, err }
-            }
-            _ => Self::Rejected { code, message },
-        }
-    }
-
-    fn expected_continuation() -> Self {
-        Self::ExpectedContinuationRequest
-    }
 }

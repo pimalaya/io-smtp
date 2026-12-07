@@ -1,6 +1,7 @@
-//! Whole SMTP sessions under Miri, every request borrowing and every
-//! read split, driven directly and through a layer. The core's own misuse
-//! tests live in io-free.
+//! # Soundness
+//!
+//! Whole SMTP sessions under Miri, every request borrowing and every read
+//! split, run directly and through a layer (io-free tests its own misuses):
 //!
 //! ```sh
 //! cargo miri test --no-default-features --features client --test soundness
@@ -39,8 +40,9 @@ vocab! {
     }
 }
 
-/// A layer passing every request down untouched, its inner coroutine
-/// pinned by the caller, over a buffer lent for the stream's life.
+/// A layer passing every request down untouched.
+///
+/// The caller pins the inner coroutine and lends a buffer for the whole stream.
 async fn relay<V, F>(io: Io<V>, inner: Pin<&mut F>, buffer: &mut ReadBuffer) -> F::Output
 where
     V: NetIo,
@@ -86,8 +88,7 @@ async fn session<V: SmtpSessionIo>(io: Io<V>) -> Result<(), String> {
     smtp_quit(io, handle).await.map_err(|err| err.to_string())
 }
 
-/// A server replying by the first word of each line, three bytes per
-/// read.
+/// A server replying by the first word of each line, three bytes per read.
 fn serve<F: Future>(coroutine: F) -> F::Output {
     let coroutine = pin!(coroutine);
     let mut pump = Pump::<Wire, _, _>::new(coroutine, ReadBuffer::new(8, 1024));

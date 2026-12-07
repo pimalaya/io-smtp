@@ -1,5 +1,7 @@
-//! Tests for the command arguments the caller gives: whatever the
-//! string, a command stays one line. No network connection is made.
+//! # Command arguments
+//!
+//! The arguments a caller gives: whatever the string, a command stays one
+//! line.
 
 #![cfg(feature = "client")]
 
@@ -131,8 +133,7 @@ fn auth_mechanism_crlf() {
     assert_eq!(err, SmtpSyntaxError::AuthMechanism);
 }
 
-/// Every ASCII character, put inside every argument: the constructor
-/// refuses it or the command it serialises to is one line.
+/// Every ASCII character in every argument: refused, or a one-line command.
 #[test]
 fn accepted_arguments_serialise_to_one_line() {
     let one_line = |wire: Vec<u8>| {

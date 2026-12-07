@@ -1,9 +1,9 @@
 //! # SMTP greeting (RFC 5321 §4.2)
 //!
-//! The greeting coroutine reads the initial `220 <domain> …` banner sent
-//! right after the transport handshake into a [`SmtpGreeting`].
+//! Reads the `220` banner the server sends right after the transport
+//! handshake into a [`SmtpGreeting`].
 //!
-//! # Example
+//! ## Example
 //!
 //! ```rust,no_run
 //! use std::{io::Read, net::TcpStream, pin::pin};
@@ -19,7 +19,7 @@
 //!     pump::{Pump, PumpState},
 //! };
 //!
-//! // Ready stream needed (TCP-connected, TLS-negociated if implicit)
+//! // A connected stream, TLS done if implicit
 //! let mut stream = TcpStream::connect("localhost:25").unwrap();
 //!
 //! let coroutine = pin!(smtp_greeting_get(Io::<Smtp>::new(), Handle(0)));
@@ -61,7 +61,7 @@ use crate::{
     send::{SmtpCommandSendError, response_read},
 };
 
-/// Failure causes while reading the SMTP greeting.
+/// The failure of [`smtp_greeting_get`].
 #[derive(Clone, Debug)]
 pub enum SmtpGreetingGetError {
     /// The server answered with another code than 220.
@@ -104,18 +104,17 @@ impl From<SmtpCommandSendError> for SmtpGreetingGetError {
 /// Server greeting sent upon connection.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, ToStatic)]
 pub struct SmtpGreeting<'a> {
-    /// The name the server gives itself, taken as given: the first
-    /// word of the first line, empty when the line is
+    /// The server name, the first word of the first line, taken as given.
     pub domain: SmtpText<'a>,
-    /// Optional greeting text (from the first greeting line)
+    /// The text after the server name on the first line.
     pub text: Option<SmtpText<'a>>,
 }
 
 impl<'a> SmtpGreeting<'a> {
     /// Reads the greeting out of a reply, whatever its code.
     ///
-    /// The server name is not checked against the grammar: it is the first
-    /// word of the first line. The other lines carry nothing to act on.
+    /// The server name is not checked against the grammar, and the other lines
+    /// carry nothing to act on.
     pub fn from_response(response: SmtpResponse<'a>) -> Self {
         let first = response.lines.into_iter().next();
         let first = first.unwrap_or(SmtpText(Cow::Borrowed("")));
@@ -126,10 +125,7 @@ impl<'a> SmtpGreeting<'a> {
 }
 
 impl SmtpGreeting<'_> {
-    /// Returns true if `buf` contains a complete greeting.
-    ///
-    /// A greeting completes as any response does, see
-    /// [`SmtpResponse::is_complete`].
+    /// Same as [`SmtpResponse::is_complete`].
     pub fn is_complete(buf: &[u8]) -> bool {
         SmtpResponse::is_complete(buf)
     }

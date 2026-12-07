@@ -1,6 +1,8 @@
-//! SMTP RCPT TO coroutine; declares one recipient.
+//! # SMTP RCPT TO (RFC 5321 §4.1.1.3)
 //!
-//! # Example
+//! Declares one recipient.
+//!
+//! ## Example
 //!
 //! ```rust,no_run
 //! use std::{
@@ -20,7 +22,7 @@
 //!     pump::{Pump, PumpState},
 //! };
 //!
-//! // Ready stream needed (TCP-connected, TLS-negociated, MAIL FROM accepted)
+//! // A connected stream, TLS done, MAIL FROM accepted
 //! let mut stream = TcpStream::connect("localhost:25").unwrap();
 //!
 //! let mailbox = SmtpMailbox::try_from("alice@example.com").unwrap();
@@ -57,6 +59,7 @@ use alloc::{
     vec::Vec,
 };
 
+use io_free::{io::Io, net::Handle};
 use log::debug;
 
 use crate::{
@@ -64,7 +67,6 @@ use crate::{
     rfc5321::{parameter::SmtpParameter, path::SmtpForwardPath, reply_code::SmtpReplyCode},
     send::{SmtpCommandError, smtp_command_reply, smtp_command_send},
 };
-use io_free::{io::Io, net::Handle};
 
 /// The RCPT TO command (RFC 5321 §4.1.1.3).
 pub struct SmtpRcptCommand<'a> {
@@ -87,8 +89,7 @@ impl<'a> From<SmtpRcptCommand<'a>> for Vec<u8> {
     }
 }
 
-/// Sends `RCPT TO:<forward-path>`, with its ESMTP parameters when
-/// `parameters` is not empty (e.g. DSN `NOTIFY=`, `ORCPT=`).
+/// Sends `RCPT TO:<forward-path>` and its ESMTP parameters, if any.
 pub async fn smtp_rcpt<V: SmtpIo>(
     io: Io<V>,
     handle: Handle,

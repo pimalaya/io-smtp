@@ -1,7 +1,7 @@
-//! RFC 4954: SMTP Service Extension for Authentication.
+//! # RFC 4954: authentication
 //!
-//! Defines the AUTH command and continuation data types used by all
-//! SASL mechanisms.
+//! The AUTH command, its continuation data and the AUTH capability, shared by
+//! every SASL mechanism.
 
 #[cfg(feature = "client")]
 #[cfg_attr(docsrs, doc(cfg(feature = "client")))]

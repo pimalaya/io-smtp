@@ -1,22 +1,17 @@
-//! Full tokio session: answer every request of [`smtp_session_open`] with
-//! tokio sockets and tokio-rustls, then implement [`SmtpClientAsync`]
-//! over the same socket so every command comes with it.
+//! # Tokio session
 //!
-//! This is the "any other runtime" case. No io-smtp TLS feature is
-//! involved: the runtime, the sockets, the TLS stack and the read buffer
-//! belong to the consumer. What stays in io-smtp is the protocol
-//! thinking: which socket the URL scheme implies, that the greeting
-//! precedes the first EHLO, that STARTTLS is only offered on a cleartext
-//! transport, that EHLO is re-issued once the connection is encrypted,
-//! and which SASL exchange the credentials call for. The loops below
-//! answer requests, they decide nothing.
+//! Answers every request of [`smtp_session_open`] with tokio sockets and
+//! tokio-rustls, then implements [`SmtpClientAsync`] on the same socket.
 //!
-//! Run with: `URL=smtps://smtp.example.org DOMAIN=client.example.org LOGIN=alice PASSWORD=secret cargo run --example tokio_session`
+//! The runtime, sockets, TLS stack and read buffer are the application's; the
+//! protocol decisions (the socket a scheme implies, greeting before EHLO, a
+//! second EHLO after STARTTLS, the SASL exchange) stay in io-smtp. The loops
+//! below answer requests, they decide nothing.
 //!
-//! `smtp://` opens plain TCP, `smtps://` implicit TLS and `unix://` a
-//! local socket. Setting `STARTTLS=1` on an `smtp://` URL takes the
-//! upgrade path. Omitting the credentials stops after the EHLO exchange,
-//! which is what a pre-authenticated socket proxy wants.
+//! Run `cargo run --example tokio_session` with `URL`, `DOMAIN`, `LOGIN` and
+//! `PASSWORD`. `STARTTLS=1` upgrades an `smtp://` URL (`smtps://` and
+//! `unix://` work too). Without credentials it stops after EHLO, as a
+//! pre-authenticated socket proxy wants.
 
 use std::{borrow::Cow, env, error::Error, io, pin::pin, sync::Arc};
 
@@ -28,17 +23,17 @@ use io_smtp::{
     rfc5321::ehlo_domain::SmtpEhloDomain,
     session::{transport::*, *},
 };
-use rustls::{ClientConfig, pki_types::ServerName};
+use rustls::{ClientConfig, crypto::ring, pki_types::ServerName};
 use rustls_platform_verifier::ConfigVerifierExt;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpStream, UnixStream},
+    spawn,
 };
 use tokio_rustls::{TlsConnector, client::TlsStream};
 use url::Url;
 
-/// Read buffer, sized for line-oriented protocol traffic; it grows when
-/// a reply does not fit.
+/// Initial size of the read buffer, which grows when a reply does not fit.
 const READ_BUFFER_SIZE: usize = 16 * 1024;
 const READ_BUFFER_LIMIT: usize = 128 * 1024;
 
@@ -52,9 +47,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let domain = env::var("DOMAIN").unwrap_or_else(|_| "localhost".to_string());
     let domain = SmtpEhloDomain::try_from(domain.as_str())?;
 
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .ok();
+    ring::default_provider().install_default().ok();
 
     let config = ClientConfig::with_platform_verifier()?;
 
@@ -80,12 +73,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
         println!("{capability}");
     }
 
-    tokio::spawn(async move { client.noop().await }).await??;
+    spawn(async move { client.noop().await }).await??;
 
     Ok(())
 }
 
 /// A tokio SMTP client: a socket and its read buffer, nothing else.
+///
 /// Every command comes from [`SmtpClientAsync`].
 struct SmtpClientTokio {
     stream: TokioStream,
@@ -93,13 +87,10 @@ struct SmtpClientTokio {
 }
 
 impl SmtpClientTokio {
-    /// Opens an authenticated session at `url` by answering the
-    /// coroutine's requests with tokio sockets.
+    /// Opens an authenticated session at `url`, answering with tokio sockets.
     ///
-    /// The connect and upgrade requests are the whole difference with a
-    /// command pump. Ordering is the coroutine's business, so a caller
-    /// that gets it wrong is never asked for the next step. A connect
-    /// always comes before any read, write or upgrade.
+    /// Connects and upgrades are the whole difference with a command pump.
+    /// The coroutine orders them: a connect always comes first.
     async fn connect(
         url: &Url,
         config: &ClientConfig,
@@ -186,9 +177,9 @@ impl SmtpClientTokio {
 }
 
 impl SmtpClientAsync for SmtpClientTokio {
-    /// Kept as `impl Future + Send` rather than an `async fn`: a trait
-    /// `async fn` cannot state that its future is Send, and that bound is
-    /// what lets any command move onto a spawned task.
+    /// Not an `async fn`, which cannot state that its future is `Send`.
+    ///
+    /// That bound lets any command move onto a spawned task.
     #[allow(clippy::manual_async_fn)]
     fn run<F, T, E>(
         &mut self,
@@ -249,15 +240,13 @@ impl SmtpClientAsync for SmtpClientTokio {
     }
 }
 
-/// The sockets [`smtp_session_open`] can ask for, plus the TLS session a
-/// STARTTLS upgrade swaps in.
+/// The sockets [`smtp_session_open`] can ask for, STARTTLS included.
 enum TokioStream {
     /// Plain TCP, from an `smtp://` URL.
     Tcp(TcpStream),
-    /// TLS, either from an `smtps://` URL or from a STARTTLS upgrade.
+    /// TLS, from an `smtps://` URL or a STARTTLS upgrade.
     ///
-    /// Boxed because a rustls session is far bigger than a bare socket,
-    /// and an enum is as wide as its widest variant.
+    /// Boxed: a rustls session is far wider than a bare socket.
     Tls(Box<TlsStream<TcpStream>>),
     /// A local unix socket, from a `unix://` URL.
     Unix(UnixStream),
@@ -273,9 +262,10 @@ impl TokioStream {
         }
     }
 
-    /// Writes a whole piece, then flushes it; a short write would
-    /// desynchronise the exchange, and TLS bytes left in the session
-    /// would keep the reply read next from ever coming.
+    /// Writes the whole piece and flushes it.
+    ///
+    /// A short write would desynchronise the exchange, and TLS bytes left in
+    /// the session would keep the next reply from ever coming.
     async fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
         match self {
             Self::Tcp(stream) => stream.write_all(bytes).await,
@@ -287,9 +277,9 @@ impl TokioStream {
         }
     }
 
-    /// Consumes the plaintext socket and hands it to rustls, the
-    /// STARTTLS half the coroutine cannot perform itself, verifying the
-    /// certificate against `host`, the one the session asked.
+    /// Hands the plaintext socket to rustls, the STARTTLS half left to a host.
+    ///
+    /// The certificate is checked against `host`, the name the session asked.
     async fn upgrade_tls(
         self,
         connector: &TlsConnector,

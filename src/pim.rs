@@ -1,18 +1,12 @@
 //! # io-pim backend
 //!
-//! SMTP as an io-pim backend, serving `mail.submit`: [`SmtpPimBackend`]
-//! holds its configuration, the session it keeps between submissions
-//! and the token of the application's vocabulary, and resolves its
-//! credentials through an io-pim secret source when it opens a session.
+//! SMTP as an io-pim backend serving `mail.submit`. [`SmtpPimBackend`] keeps
+//! its session between submissions and resolves its credentials through an
+//! io-pim secret source when it opens one.
 //!
-//! [`sasl`] holds the credentials, [`submit`] sends with
-//! [`smtp_message_send`] on the session [`smtp_session_connect`] and
-//! [`smtp_session_start`] open. The vocabulary carries every request:
-//! the network, the SCRAM nonce and what the secret source asks.
-//!
-//! [`smtp_message_send`]: crate::message::smtp_message_send
-//! [`smtp_session_connect`]: crate::session::smtp_session_connect
-//! [`smtp_session_start`]: crate::session::smtp_session_start
+//! [`sasl`] holds the credentials, [`submit`] sends, the private session module
+//! opens and closes. The vocabulary carries every request: the network, the
+//! SCRAM nonce and what the secret source asks.
 
 pub mod sasl;
 mod session;
@@ -39,14 +33,12 @@ use crate::{
     session::{SmtpSessionOpenOptions, transport::SmtpSessionTransport},
 };
 
-/// What the backend asks of the application's vocabulary: opening a
-/// session, closing its stream, and the random bytes of a SCRAM nonce.
+/// What the backend asks: a session, its close, the bytes of a SCRAM nonce.
 pub trait SmtpPimVocab: SmtpSessionIo + Yields<NetClose> + RandomIo {}
 
 impl<V: SmtpSessionIo + Yields<NetClose> + RandomIo> SmtpPimVocab for V {}
 
-/// An SMTP server as an io-pim backend, over the vocabulary `V`, its
-/// credentials resolved through the secret source `S`.
+/// An SMTP server as an io-pim backend, its secrets resolved through `S`.
 pub struct SmtpPimBackend<S, V> {
     /// How to reach and authenticate to the server.
     pub config: SmtpPimConfig<S>,

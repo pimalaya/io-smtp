@@ -15,8 +15,7 @@ use crate::rfc5321::syntax_error::SmtpSyntaxError;
 #[derive(Clone, Debug, PartialEq, Eq, Ord, PartialOrd, Hash, ToStatic)]
 pub struct SmtpDomain<'a>(Cow<'a, str>);
 
-/// Validates a domain the client sends, where non-ASCII characters
-/// count as Let-dig (RFC 6531 §3.3).
+/// Validates a domain, non-ASCII bytes counting as Let-dig (RFC 6531 §3.3).
 impl<'a> TryFrom<&'a str> for SmtpDomain<'a> {
     type Error = SmtpSyntaxError;
 

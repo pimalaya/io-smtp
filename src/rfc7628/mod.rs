@@ -1,7 +1,5 @@
-//! RFC 7628: A Set of Simple Authentication and Security Layer
-//! (SASL) Mechanisms for OAuth.
+//! # RFC 7628: OAUTHBEARER
 //!
-//! Provides the OAUTHBEARER SASL mechanism for authenticating SMTP
-//! sessions using OAuth 2.0 bearer tokens.
+//! The OAUTHBEARER mechanism, authenticating with an OAuth 2.0 bearer token.
 
 pub mod auth_oauthbearer;

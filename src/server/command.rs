@@ -1,13 +1,14 @@
-//! Server-side command parser (RFC 5321 section 4.1, RFC 2033, RFC 1870,
-//! RFC 3461, RFC 4954, RFC 6152, RFC 6531).
+//! # Server command parser
 //!
-//! [`SmtpServerCommand::parse`] reads one command line, CRLF excluded.
-//! Verbs and parameter keywords are case-insensitive, `<>` is the null
-//! reverse path, a source route is accepted and ignored, and addresses
-//! may hold UTF-8 (RFC 6531).
+//! [`SmtpServerCommand::parse`] reads one command line, CRLF excluded (RFC
+//! 5321 §4.1, with the parameters of RFC 1870, 2033, 3461, 4954, 6152, 6531).
+//!
+//! Verbs and keywords are case-insensitive, `<>` is the null reverse path, a
+//! source route is accepted and ignored, and addresses may hold UTF-8.
+
+use core::{error::Error, fmt, str};
 
 use alloc::string::{String, ToString};
-use core::{error::Error, fmt, str};
 
 use bounded_static::IntoBoundedStatic;
 
@@ -19,101 +20,7 @@ use crate::{
     },
 };
 
-/// A command a client sent.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum SmtpServerCommand {
-    /// `EHLO <domain>`.
-    Ehlo(String),
-    /// `HELO <domain>`.
-    Helo(String),
-    /// `LHLO <domain>` (RFC 2033).
-    Lhlo(String),
-    /// `MAIL FROM:<reverse-path> [params]`.
-    Mail {
-        /// The sender, possibly null.
-        reverse_path: SmtpReversePath<'static>,
-        /// The ESMTP parameters.
-        params: SmtpServerMailParams,
-    },
-    /// `RCPT TO:<forward-path> [params]`.
-    Rcpt {
-        /// The recipient, `None` for the bare `<Postmaster>` of RFC 5321
-        /// section 4.5.1.
-        forward_path: Option<SmtpForwardPath<'static>>,
-        /// The ESMTP parameters.
-        params: SmtpServerRcptParams,
-    },
-    /// `DATA`.
-    Data,
-    /// `RSET`.
-    Rset,
-    /// `NOOP [string]`.
-    Noop,
-    /// `QUIT`.
-    Quit,
-    /// `VRFY <string>`.
-    Vrfy(String),
-    /// `HELP [string]`.
-    Help(Option<String>),
-    /// `STARTTLS` (RFC 3207).
-    StartTls,
-    /// `AUTH <mechanism> [initial-response]` (RFC 4954).
-    Auth {
-        /// The mechanism name, as sent.
-        mechanism: String,
-        /// The initial response, still base64-encoded, `=` for an empty
-        /// one.
-        initial_response: Option<String>,
-    },
-}
-
-/// The body type of `MAIL FROM` (RFC 6152, RFC 3030).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SmtpServerBody {
-    /// `BODY=7BIT`.
-    SevenBit,
-    /// `BODY=8BITMIME`.
-    EightBitMime,
-    /// `BODY=BINARYMIME`.
-    BinaryMime,
-}
-
-/// The parameters of `MAIL FROM`.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct SmtpServerMailParams {
-    /// `SIZE=` (RFC 1870).
-    pub size: Option<u64>,
-    /// `BODY=` (RFC 6152).
-    pub body: Option<SmtpServerBody>,
-    /// `SMTPUTF8` (RFC 6531).
-    pub smtputf8: bool,
-    /// `RET=` (RFC 3461).
-    pub ret: Option<SmtpDsnRet>,
-    /// `ENVID=`, xtext-decoded (RFC 3461).
-    pub envid: Option<String>,
-    /// `AUTH=`, xtext-decoded, `<>` included (RFC 4954).
-    pub auth: Option<String>,
-}
-
-/// The `ORCPT=` parameter of `RCPT TO` (RFC 3461 section 4.2).
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SmtpServerOrcpt {
-    /// The address type, such as `rfc822`.
-    pub addr_type: String,
-    /// The original address, xtext-decoded.
-    pub addr: String,
-}
-
-/// The parameters of `RCPT TO`.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct SmtpServerRcptParams {
-    /// `NOTIFY=` (RFC 3461).
-    pub notify: Option<SmtpDsnNotify>,
-    /// `ORCPT=` (RFC 3461).
-    pub orcpt: Option<SmtpServerOrcpt>,
-}
-
-/// Failure causes of [`SmtpServerCommand::parse`].
+/// The failure of [`SmtpServerCommand::parse`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SmtpServerCommandError {
     /// The verb is unknown (500).
@@ -144,6 +51,52 @@ impl fmt::Display for SmtpServerCommandError {
 }
 
 impl Error for SmtpServerCommandError {}
+
+/// A command a client sent.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SmtpServerCommand {
+    /// `EHLO <domain>`.
+    Ehlo(String),
+    /// `HELO <domain>`.
+    Helo(String),
+    /// `LHLO <domain>` (RFC 2033).
+    Lhlo(String),
+    /// `MAIL FROM:<reverse-path> [params]`.
+    Mail {
+        /// The sender, possibly null.
+        reverse_path: SmtpReversePath<'static>,
+        /// The ESMTP parameters.
+        params: SmtpServerMailParams,
+    },
+    /// `RCPT TO:<forward-path> [params]`.
+    Rcpt {
+        /// The recipient, `None` for the bare `<Postmaster>` (RFC 5321 §4.5.1).
+        forward_path: Option<SmtpForwardPath<'static>>,
+        /// The ESMTP parameters.
+        params: SmtpServerRcptParams,
+    },
+    /// `DATA`.
+    Data,
+    /// `RSET`.
+    Rset,
+    /// `NOOP [string]`.
+    Noop,
+    /// `QUIT`.
+    Quit,
+    /// `VRFY <string>`.
+    Vrfy(String),
+    /// `HELP [string]`.
+    Help(Option<String>),
+    /// `STARTTLS` (RFC 3207).
+    StartTls,
+    /// `AUTH <mechanism> [initial-response]` (RFC 4954).
+    Auth {
+        /// The mechanism name, as sent.
+        mechanism: String,
+        /// The initial response, still base64, `=` for an empty one.
+        initial_response: Option<String>,
+    },
+}
 
 impl SmtpServerCommand {
     /// Parses one command line, CRLF excluded.
@@ -267,6 +220,52 @@ impl SmtpServerCommand {
     }
 }
 
+/// The body type of `MAIL FROM` (RFC 6152, RFC 3030).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SmtpServerBody {
+    /// `BODY=7BIT`.
+    SevenBit,
+    /// `BODY=8BITMIME`.
+    EightBitMime,
+    /// `BODY=BINARYMIME`.
+    BinaryMime,
+}
+
+/// The parameters of `MAIL FROM`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SmtpServerMailParams {
+    /// `SIZE=` (RFC 1870).
+    pub size: Option<u64>,
+    /// `BODY=` (RFC 6152).
+    pub body: Option<SmtpServerBody>,
+    /// `SMTPUTF8` (RFC 6531).
+    pub smtputf8: bool,
+    /// `RET=` (RFC 3461).
+    pub ret: Option<SmtpDsnRet>,
+    /// `ENVID=`, xtext-decoded (RFC 3461).
+    pub envid: Option<String>,
+    /// `AUTH=`, xtext-decoded, `<>` included (RFC 4954).
+    pub auth: Option<String>,
+}
+
+/// The `ORCPT=` parameter of `RCPT TO` (RFC 3461 section 4.2).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SmtpServerOrcpt {
+    /// The address type, such as `rfc822`.
+    pub addr_type: String,
+    /// The original address, xtext-decoded.
+    pub addr: String,
+}
+
+/// The parameters of `RCPT TO`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SmtpServerRcptParams {
+    /// `NOTIFY=` (RFC 3461).
+    pub notify: Option<SmtpDsnNotify>,
+    /// `ORCPT=` (RFC 3461).
+    pub orcpt: Option<SmtpServerOrcpt>,
+}
+
 /// The one argument of a hello command, extra words being tolerated.
 fn single_arg(args: Option<&str>) -> Result<&str, SmtpServerCommandError> {
     let arg = args.and_then(|a| a.split(' ').find(|w| !w.is_empty()));
@@ -286,8 +285,7 @@ fn strip_prefix_no_case<'a>(s: &'a str, prefix: &str) -> Result<&'a str, SmtpSer
     }
 }
 
-/// Splits `<path> params` into the path content and the parameters,
-/// a source route being dropped.
+/// Splits `<path> params` in two, a source route dropped.
 fn split_path(s: &str) -> Result<(&str, &str), SmtpServerCommandError> {
     let s = s.trim_start_matches(' ');
     let s = s.strip_prefix('<').ok_or(SmtpServerCommandError::Syntax)?;

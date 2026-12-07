@@ -1,8 +1,7 @@
 //! # SMTP client error
 //!
-//! [`SmtpClientError`], the error of every client surface: the error of
-//! each command forwarded, plus the failures of a connect and of a
-//! transport, and the rule telling whether one lost the connection.
+//! [`SmtpClientError`], the error of every client surface, and the rule
+//! telling whether it lost the connection.
 
 use core::{error::Error, fmt};
 
@@ -23,11 +22,10 @@ use crate::{
     session::error::SmtpSessionOpenError,
 };
 
-/// Errors returned by the client surfaces.
+/// The error of the client surfaces.
 #[derive(Debug)]
 pub enum SmtpClientError {
-    /// A command failed, one of those with no failure of their own: HELO,
-    /// MAIL FROM, RCPT TO, NOOP, RSET or QUIT.
+    /// HELO, MAIL FROM, RCPT TO, NOOP, RSET or QUIT failed.
     Command(SmtpCommandError),
     /// The greeting coroutine failed.
     Greeting(SmtpGreetingGetError),
@@ -45,64 +43,29 @@ pub enum SmtpClientError {
     Raw(SmtpRawError),
     /// The composite message send coroutine failed.
     MessageSend(SmtpMessageSendError),
-    /// The ALPN protocols were set both in the TLS options and in the
-    /// session options of `SmtpClientStd::connect`, and differ: which
-    /// to offer is ambiguous, so the connect fails before opening a
-    /// socket.
+    /// The TLS and session options set two different ALPN lists.
+    ///
+    /// Which one to offer is ambiguous, so the connect fails before any socket.
     AlpnConflict {
         /// The protocols of `tls.rustls.alpn`.
         tls: Vec<String>,
         /// The protocols of `session.alpn`.
         session: Vec<String>,
     },
-    /// The session options name a network profile other than the
-    /// default, while [`SmtpClientStd`] holds the settings of profile 0
-    /// only: [`SmtpClientStd::connect`] fails with it before opening a
-    /// socket.
-    ///
-    /// [`SmtpClientStd`]: crate::client::std::SmtpClientStd
-    /// [`SmtpClientStd::connect`]: crate::client::std::SmtpClientStd::connect
+    /// A network profile other than 0, the only one the std client holds.
     ProfileUnsupported(NetProfile),
-    /// The implementor's own transport failed.
-    ///
-    /// [`SmtpClientStd`] answers its I/O failures to the coroutine, so they
-    /// come back in its error; this variant is for failures outside any
-    /// coroutine, such as a JNI upcall or a runtime-specific socket error.
-    ///
-    /// [`SmtpClientStd`]: crate::client::std::SmtpClientStd
+    /// The implementor's own transport failed, outside any coroutine.
     Transport(Box<dyn Error + Send + Sync>),
-    /// An earlier command lost the connection (see
-    /// [`is_connection_lost`](Self::is_connection_lost)), so this one was
-    /// refused unwritten: what is left of a reply on the stream would
-    /// answer it.
+    /// Refused unwritten: an earlier command lost the connection.
     ConnectionLost,
 }
 
 impl SmtpClientError {
-    /// Whether the command left the stream out of step with the server,
-    /// so that no command may run on it again.
+    /// Whether the stream is out of step with the server, closed to commands.
     ///
-    /// SMTP has no tags: a reply is the one following its command. A
-    /// command failing after its write may leave the rest of its reply on
-    /// the stream, which would answer the next command. That is the case
-    /// of a network failure or a read deadline passed, the end of the
-    /// stream, a reply past [`SMTP_MAX_REPLY_LEN`] or that does not parse,
-    /// the DATA terminator sent with its reply failed
-    /// ([`SmtpDataError::Unconfirmed`]), bytes past a STARTTLS reply, an
-    /// AUTH exchange failing on a challenge or in its mechanism (its
-    /// cancellation's reply may be left unread), the RSET of a message
-    /// send failing ([`SmtpMessageSendError::ResetFailed`]), a failure of
-    /// the implementor's transport, and
-    /// [`ConnectionLost`](Self::ConnectionLost) itself.
-    ///
-    /// A command refused with 421 loses the connection too, whatever the
-    /// command: the server is closing it (RFC 5321 §3.8). Any other
-    /// refusal read whole loses nothing, and neither does a refusal before
-    /// any write.
-    ///
-    /// Refs: <https://datatracker.ietf.org/doc/html/rfc5321#section-3.8>
-    ///
-    /// [`SMTP_MAX_REPLY_LEN`]: crate::send::SMTP_MAX_REPLY_LEN
+    /// SMTP has no tags: a failure past the write may leave a reply that would
+    /// answer the next command, and a 421 closes the connection (RFC 5321
+    /// §3.8). A refusal read whole, or before any write, loses nothing.
     pub fn is_connection_lost(&self) -> bool {
         match self {
             Self::Command(err) => command_lost(err),
@@ -221,18 +184,19 @@ impl From<SmtpMessageSendError> for SmtpClientError {
     }
 }
 
-/// The failure of an AUTH exchange, told apart for
-/// [`SmtpClientError::is_connection_lost`].
+/// An AUTH failure, told apart for [`SmtpClientError::is_connection_lost`].
 trait SmtpAuthLost {
-    /// Whether the exchange lost the connection: the 421 of a server
-    /// closing it, and anything but a refusal read whole or a success
-    /// where a challenge was expected.
+    /// Whether the exchange lost the connection.
+    ///
+    /// Only a refusal read whole, 421 aside, and a success where a challenge
+    /// was expected keep it.
     fn lost(&self) -> bool;
 }
 
-/// Implements [`SmtpAuthLost`] for AUTH errors whose refusals, each with
-/// its reply code, are the variants named, then the success read where
-/// a challenge was expected when the mechanism has one.
+/// Implements [`SmtpAuthLost`] for AUTH errors.
+///
+/// Each names its refusal variants, holding a reply code, then the success
+/// read where a challenge was expected, when the mechanism has one.
 macro_rules! smtp_auth_lost {
     ($($err:ty => $($refusal:ident)|+ $(, $success:ident)?;)+) => {
         $(
@@ -263,8 +227,7 @@ smtp_auth_lost! {
     SmtpAuthScramSha256Error => Rejected;
 }
 
-/// Whether a command failure lost the connection: the 421 of a server
-/// closing it, and anything but a refusal read whole.
+/// Whether a command failure lost the connection.
 fn command_lost(err: &SmtpCommandError) -> bool {
     match &err.failure {
         SmtpCommandFailure::Rejected { code, .. } => *code == CLOSING,
@@ -272,8 +235,7 @@ fn command_lost(err: &SmtpCommandError) -> bool {
     }
 }
 
-/// Whether a greeting failure lost the connection: the 421 of a server
-/// closing it, and anything but a refusal read whole.
+/// Whether a greeting failure lost the connection.
 fn greeting_lost(err: &SmtpGreetingGetError) -> bool {
     match err {
         SmtpGreetingGetError::Rejected { code, .. } => *code == CLOSING,
@@ -281,8 +243,7 @@ fn greeting_lost(err: &SmtpGreetingGetError) -> bool {
     }
 }
 
-/// Whether an EHLO failure lost the connection: the 421 of a server
-/// closing it, and anything but a refusal read whole.
+/// Whether an EHLO failure lost the connection.
 fn ehlo_lost(err: &SmtpEhloError) -> bool {
     match err {
         SmtpEhloError::Rejected { code, .. } => *code == CLOSING,
@@ -290,8 +251,7 @@ fn ehlo_lost(err: &SmtpEhloError) -> bool {
     }
 }
 
-/// Whether a STARTTLS failure lost the connection: the 421 of a server
-/// closing it, and anything but a refusal read whole.
+/// Whether a STARTTLS failure lost the connection.
 fn start_tls_lost(err: &SmtpStartTlsError) -> bool {
     match err {
         SmtpStartTlsError::Rejected { code, .. } => *code == CLOSING,
@@ -299,9 +259,7 @@ fn start_tls_lost(err: &SmtpStartTlsError) -> bool {
     }
 }
 
-/// Whether a DATA failure lost the connection: the 421 of a server
-/// closing it, and anything but a refusal of the command or of the body,
-/// read whole.
+/// Whether a DATA failure lost the connection.
 fn data_lost(err: &SmtpDataError) -> bool {
     match err {
         SmtpDataError::CommandRejected { code, .. } | SmtpDataError::BodyRejected { code, .. } => {
@@ -322,8 +280,7 @@ fn message_send_lost(err: &SmtpMessageSendError) -> bool {
     }
 }
 
-/// Whether an AUTH exchange lost the connection, by the rule of its
-/// mechanism; a mechanism refused before any write loses nothing.
+/// Whether an AUTH exchange lost the connection, by its mechanism.
 fn authenticate_lost(err: &SmtpAuthenticateError) -> bool {
     match err {
         SmtpAuthenticateError::UnsupportedMechanism(_) => false,
@@ -337,8 +294,7 @@ fn authenticate_lost(err: &SmtpAuthenticateError) -> bool {
     }
 }
 
-/// Whether a session open lost the connection: a network failure, its
-/// steps by their own rule, and none of its refusals before a write.
+/// Whether a session open lost the connection, step by step.
 fn session_open_lost(err: &SmtpSessionOpenError) -> bool {
     use SmtpSessionOpenError as Session;
 

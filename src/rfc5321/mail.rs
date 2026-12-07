@@ -1,6 +1,8 @@
-//! SMTP MAIL FROM coroutine; opens a mail transaction.
+//! # SMTP MAIL FROM (RFC 5321 §4.1.1.2)
 //!
-//! # Example
+//! Opens a mail transaction.
+//!
+//! ## Example
 //!
 //! ```rust,no_run
 //! use std::{
@@ -20,7 +22,7 @@
 //!     pump::{Pump, PumpState},
 //! };
 //!
-//! // Ready stream needed (TCP-connected, TLS-negociated, EHLO consumed)
+//! // A connected stream, TLS done, EHLO done
 //! let mut stream = TcpStream::connect("localhost:25").unwrap();
 //!
 //! let reverse_path = SmtpReversePath::Null;
@@ -56,6 +58,7 @@ use alloc::{
     vec::Vec,
 };
 
+use io_free::{io::Io, net::Handle};
 use log::debug;
 
 use crate::{
@@ -63,7 +66,6 @@ use crate::{
     rfc5321::{parameter::SmtpParameter, path::SmtpReversePath, reply_code::SmtpReplyCode},
     send::{SmtpCommandError, smtp_command_reply, smtp_command_send},
 };
-use io_free::{io::Io, net::Handle};
 
 /// The MAIL FROM command (RFC 5321 §4.1.1.2).
 pub struct SmtpMailCommand<'a> {
@@ -86,8 +88,7 @@ impl<'a> From<SmtpMailCommand<'a>> for Vec<u8> {
     }
 }
 
-/// Sends `MAIL FROM:<reverse-path>`, with its ESMTP parameters when
-/// `parameters` is not empty (e.g. `SIZE=`, `BODY=`, DSN).
+/// Sends `MAIL FROM:<reverse-path>` and its ESMTP parameters, if any.
 pub async fn smtp_mail<V: SmtpIo>(
     io: Io<V>,
     handle: Handle,

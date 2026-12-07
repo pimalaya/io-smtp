@@ -1,21 +1,11 @@
-//! SMTP SASL SCRAM-SHA-256 coroutine. Always sends the
-//! client-first-message SASL-IR (RFC 4954 §4); verifies the
-//! server's final signature before returning `Ok`.
+//! # AUTH SCRAM-SHA-256
 //!
-//! The mechanism itself lives in io-sasl: this coroutine holds the SMTP
-//! half of the exchange, the `AUTH SCRAM-SHA-256` command, the
-//! challenges, the final reply and the capability refresh, and asks
-//! [`SaslScramSha256`] what to put in each response. RFC 5802 belongs
-//! to the mechanism entirely: the salted password, the client proof,
-//! the parsing of the server messages and the verification of the
-//! server signature.
+//! The SCRAM-SHA-256 mechanism (RFC 7677) over AUTH (RFC 4954), its
+//! client-first message always inline (SASL-IR).
 //!
-//! A server ending the exchange without proving itself is refused
-//! rather than believed, whether it skips the server-final-message or
-//! sends one that does not verify.
-//!
-//! SCRAM:         <https://www.rfc-editor.org/rfc/rfc5802>
-//! SCRAM-SHA-256: <https://www.rfc-editor.org/rfc/rfc7677>
+//! [`SaslScramSha256`] from io-sasl owns RFC 5802: the salted password, the
+//! proof, the server messages and the server signature. A server ending the
+//! exchange without proving itself is refused, never believed.
 //!
 //! # Example
 //!
@@ -41,10 +31,10 @@
 //!     pump::{Pump, PumpState},
 //! };
 //!
-//! // Ready stream needed (TCP-connected, TLS-negociated, EHLO consumed)
+//! // A ready stream: connected, TLS negotiated, EHLO done.
 //! let mut stream = TcpStream::connect("localhost:25").unwrap();
 //!
-//! // NOTE: a real client draws its nonce from a cryptographic source.
+//! // A real client draws its nonce from a cryptographic source.
 //! let creds = SaslScramCreds {
 //!     username: "alice".into(),
 //!     password: SecretString::from("secret".to_string()),
@@ -88,6 +78,7 @@ use core::{error::Error, fmt};
 use alloc::{borrow::Cow, string::String, vec::Vec};
 
 use base64_codec::codec::Base64Codec;
+use io_free::{io::Io, net::Handle};
 use io_sasl::{
     coroutine::SaslArg,
     rfc5802::{SaslScramCreds, SaslScramError, SaslScramOptions},
@@ -106,36 +97,11 @@ use crate::{
     rfc5321::{ehlo::SmtpEhloError, ehlo_domain::SmtpEhloDomain, reply_code::SmtpReplyCode},
     send::{SmtpCommandSendError, smtp_command_send},
 };
-use io_free::{io::Io, net::Handle};
 
-/// The SASL mechanism name as it appears on the wire.
+/// The mechanism name, as on the wire.
 pub const SCRAM_SHA_256: &str = "SCRAM-SHA-256";
 
-/// Options for [`smtp_auth_scram_sha256`].
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SmtpAuthScramSha256Options {
-    /// Ignored (SCRAM always sends client-first SASL-IR); kept for
-    /// option surface parity with the other SASL coroutines.
-    pub initial_request: bool,
-    /// Whether to refresh capabilities with an `EHLO` after a successful auth.
-    /// Disabled by default because the mechanism does not add a security layer.
-    pub ensure_capabilities: bool,
-    /// The bounds of the iteration count the server may announce,
-    /// outside which the exchange fails before any key is derived.
-    pub scram: SaslScramOptions,
-}
-
-impl Default for SmtpAuthScramSha256Options {
-    fn default() -> Self {
-        Self {
-            initial_request: true,
-            ensure_capabilities: false,
-            scram: SaslScramOptions::default(),
-        }
-    }
-}
-
-/// Failure causes during the SMTP AUTH SCRAM-SHA-256 exchange.
+/// The failure of [`smtp_auth_scram_sha256`].
 #[derive(Debug)]
 pub enum SmtpAuthScramSha256Error {
     /// The server rejected the authentication.
@@ -149,14 +115,13 @@ pub enum SmtpAuthScramSha256Error {
     Challenge(SmtpAuthChallengeError),
     /// The mechanism refused the exchange.
     ///
-    /// Everything RFC 5802 defines lands here: a server message that
-    /// does not parse, a nonce that does not extend the client one, a
-    /// signature that does not verify, and an exchange the server ended
-    /// before proving itself.
+    /// Everything RFC 5802 defines lands here: a server message that does not
+    /// parse, a nonce not extending the client one, a signature that does not
+    /// verify, an exchange ended before the server proved itself.
     Mechanism(SaslScramError),
     /// The underlying command exchange failed.
     Send(SmtpCommandSendError),
-    /// The post-authentication capability refresh failed.
+    /// The capability refresh after success failed.
     Ehlo(SmtpEhloError),
 }
 
@@ -213,13 +178,34 @@ impl From<SmtpEhloError> for SmtpAuthScramSha256Error {
     }
 }
 
-/// Authenticates with `AUTH SCRAM-SHA-256` (RFC 7677).
+/// Options of [`smtp_auth_scram_sha256`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SmtpAuthScramSha256Options {
+    /// Ignored, SCRAM always inlining its first message: kept for parity.
+    pub initial_request: bool,
+    /// Refreshes the capabilities with an EHLO after success.
+    ///
+    /// Off by default: SCRAM adds no security layer.
+    pub ensure_capabilities: bool,
+    /// The iteration counts accepted, checked before deriving any key.
+    pub scram: SaslScramOptions,
+}
+
+impl Default for SmtpAuthScramSha256Options {
+    fn default() -> Self {
+        Self {
+            initial_request: true,
+            ensure_capabilities: false,
+            scram: SaslScramOptions::default(),
+        }
+    }
+}
+
+/// Authenticates with AUTH SCRAM-SHA-256.
 ///
-/// The credentials carry the client nonce, so the coroutine stays free
-/// of randomness. A server may put its server-final-message in the
-/// success reply instead of a last challenge, behind its enhanced status
-/// code (RFC 4954 §4): what decodes there goes to the mechanism, and a
-/// success it cannot verify is refused.
+/// The credentials carry the client nonce: the coroutine draws nothing. A
+/// server-final-message may come in the success reply, behind its enhanced
+/// status code (RFC 4954 §4): it goes to the mechanism too.
 pub async fn smtp_auth_scram_sha256<V: SmtpIo>(
     io: Io<V>,
     handle: Handle,
@@ -285,8 +271,7 @@ pub async fn smtp_auth_scram_sha256<V: SmtpIo>(
     }
 }
 
-/// Strips the enhanced status code (RFC 3463) a reply may carry before
-/// its text, so that what follows can be read as a SASL message.
+/// Strips the enhanced status code (RFC 3463) heading a reply text.
 fn strip_enhanced_status(text: &str) -> &str {
     let bytes = text.as_bytes();
 

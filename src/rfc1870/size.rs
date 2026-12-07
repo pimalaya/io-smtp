@@ -1,4 +1,7 @@
-//! SIZE EHLO capability (RFC 1870).
+//! # SIZE capability
+//!
+//! The SIZE EHLO capability (RFC 1870), the largest message the server
+//! accepts.
 
 use core::{error::Error, fmt, num::ParseIntError};
 
@@ -7,27 +10,10 @@ use alloc::{
     string::String,
 };
 
-/// EHLO capability keyword for message size declaration.
+/// The EHLO keyword of message size declaration.
 pub const SIZE: &str = "SIZE";
 
-/// The SIZE EHLO capability: the maximum message size the server will
-/// accept, in octets.
-///
-/// A value of `0` means the server places no declared limit on
-/// message size (RFC 1870 §5).
-///
-/// # Example
-///
-/// ```ignore
-/// use io_smtp::rfc1870::size::{SIZE, SmtpSizeCapability};
-///
-/// let cap = SmtpSizeCapability::parse(ehlo.get_capability(SIZE).unwrap()).unwrap();
-/// println!("max size: {}", cap.0);
-/// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SmtpSizeCapability(pub u64);
-
-/// Error returned when parsing a SIZE capability string fails.
+/// The failure of [`SmtpSizeCapability::parse`].
 #[derive(Debug)]
 pub enum SmtpSizeCapabilityError {
     /// The capability line does not start with the SIZE keyword.
@@ -54,9 +40,21 @@ impl Error for SmtpSizeCapabilityError {
     }
 }
 
+/// The largest message the server accepts, in octets.
+///
+/// `0` means no declared limit (RFC 1870 §5).
+///
+/// ```ignore
+/// use io_smtp::rfc1870::size::{SIZE, SmtpSizeCapability};
+///
+/// let cap = SmtpSizeCapability::parse(ehlo.get_capability(SIZE).unwrap()).unwrap();
+/// println!("max size: {}", cap.0);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SmtpSizeCapability(pub u64);
+
 impl SmtpSizeCapability {
-    /// Parses the raw SIZE capability line (e.g. `"SIZE 52428800"` or
-    /// `"SIZE"`).
+    /// Parses a SIZE capability line, `"SIZE 52428800"` or a bare `"SIZE"`.
     pub fn parse(s: &str) -> Result<Self, SmtpSizeCapabilityError> {
         let mut parts = s.split_ascii_whitespace();
 

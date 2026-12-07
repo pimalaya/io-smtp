@@ -1,15 +1,16 @@
-//! Server-side reply writer (RFC 5321 section 4.2, RFC 3463).
+//! # Server reply writer
 //!
-//! A reply is a code, an optional enhanced status code and one or more
-//! text lines, written as `250-first`, `250-second`, `250 last`. The
-//! enhanced code prefixes the text of every line.
+//! A reply is a code, an optional enhanced status code (RFC 3463) and text
+//! lines, written `250-first` then `250 last` (RFC 5321 §4.2), the enhanced
+//! code before the text of every line.
+
+use core::fmt::Write;
 
 use alloc::{
     string::{String, ToString},
     vec,
     vec::Vec,
 };
-use core::fmt::Write;
 
 use crate::{
     rfc3463::enhanced_status_code::SmtpEnhancedStatusCode, rfc5321::reply_code::SmtpReplyCode,
@@ -20,8 +21,7 @@ use crate::{
 pub struct SmtpServerReply {
     /// The reply code.
     pub code: SmtpReplyCode,
-    /// The enhanced status code, written only when the session
-    /// advertises ENHANCEDSTATUSCODES.
+    /// The enhanced status code, written when ENHANCEDSTATUSCODES is on.
     pub enhanced: Option<SmtpEnhancedStatusCode>,
     /// The text lines, at least one being written.
     pub lines: Vec<String>,
@@ -41,9 +41,9 @@ impl SmtpServerReply {
         }
     }
 
-    /// Builds a reply from a numeric code, an optional enhanced code as
-    /// `(class, subject, detail)` and a text, `None` when either code is
-    /// out of range.
+    /// Builds a reply from numeric codes, `None` when one is out of range.
+    ///
+    /// The enhanced code reads `(class, subject, detail)`.
     pub fn from_codes(
         code: u16,
         enhanced: Option<(u8, u16, u16)>,
@@ -72,8 +72,9 @@ impl SmtpServerReply {
         self.code.is_positive_completion()
     }
 
-    /// Appends the wire form to `out`, with or without the enhanced
-    /// status code. CR and LF inside a text line become spaces.
+    /// Appends the wire form to `out`, with or without the enhanced code.
+    ///
+    /// CR and LF inside a text line become spaces.
     pub fn encode(&self, enhanced: bool, out: &mut Vec<u8>) {
         let empty = [String::new()];
         let lines = if self.lines.is_empty() {

@@ -1,15 +1,13 @@
-//! SMTP raw passthrough coroutine; sends an arbitrary command line
-//! and returns the server reply verbatim.
+//! # SMTP raw command
 //!
-//! Reserved for simple request/reply commands (`NOOP`, `VRFY`, `HELP`,
-//! `RSET`, ...); do not use for `DATA` or `STARTTLS`, which switch the
-//! stream into a different mode.
+//! Sends a command line as given and returns the reply as is.
 //!
-//! The line is sent as given, unlike the arguments of the typed
-//! commands: a CR or LF in it starts another command, so never build
-//! it from a string the caller does not control.
+//! For simple request and reply commands (`VRFY`, `HELP`), never `DATA` or
+//! `STARTTLS`, which switch the stream to another mode. A CR or LF in the
+//! line starts another command: never build it from a string the caller does
+//! not control.
 //!
-//! # Example
+//! ## Example
 //!
 //! ```rust,no_run
 //! use std::{
@@ -29,7 +27,7 @@
 //!     pump::{Pump, PumpState},
 //! };
 //!
-//! // Ready stream needed (TCP-connected, TLS-negociated, SMTP-handshaked)
+//! // A connected stream, TLS done, session open
 //! let mut stream = TcpStream::connect("localhost:25").unwrap();
 //!
 //! let coroutine = pin!(smtp_raw(Io::<Smtp>::new(), Handle(0), "VRFY postmaster"));
@@ -60,34 +58,22 @@
 //! print!("{reply}");
 //! ```
 
-use core::{error::Error, fmt, fmt::Write};
+use core::{
+    error::Error,
+    fmt::{self, Write},
+};
 
 use alloc::{borrow::Cow, string::String, vec::Vec};
 
+use io_free::{io::Io, net::Handle};
 use log::{debug, trace};
 
 use crate::{
     coroutine::SmtpIo,
     send::{SmtpCommandSendError, smtp_command_send},
 };
-use io_free::{io::Io, net::Handle};
 
-/// An arbitrary raw SMTP command line, without the trailing CRLF.
-pub struct SmtpRawCommand<'a> {
-    /// The command line to send, as given; CRLF is appended on
-    /// serialisation.
-    pub line: Cow<'a, str>,
-}
-
-impl<'a> From<SmtpRawCommand<'a>> for Vec<u8> {
-    fn from(cmd: SmtpRawCommand<'a>) -> Vec<u8> {
-        let mut buf = cmd.line.into_owned();
-        buf.push_str("\r\n");
-        buf.into_bytes()
-    }
-}
-
-/// Failure causes during the SMTP raw exchange.
+/// The failure of [`smtp_raw`].
 #[derive(Clone, Debug)]
 pub enum SmtpRawError {
     /// The underlying command exchange failed.
@@ -116,11 +102,24 @@ impl From<SmtpCommandSendError> for SmtpRawError {
     }
 }
 
-/// Sends an arbitrary command line, without its CRLF, and returns the
-/// reply verbatim, rebuilt line by line from the parsed response.
+/// An arbitrary raw SMTP command line, without the trailing CRLF.
+pub struct SmtpRawCommand<'a> {
+    /// The command line, sent as given: serialisation appends CRLF.
+    pub line: Cow<'a, str>,
+}
+
+impl<'a> From<SmtpRawCommand<'a>> for Vec<u8> {
+    fn from(cmd: SmtpRawCommand<'a>) -> Vec<u8> {
+        let mut buf = cmd.line.into_owned();
+        buf.push_str("\r\n");
+        buf.into_bytes()
+    }
+}
+
+/// Sends a command line, without its CRLF, and returns the reply verbatim.
 ///
-/// Any reply code is an answer, 4xx and 5xx included; only transport
-/// and parse failures are errors.
+/// The reply is rebuilt line by line from the parsed response. Any code is an
+/// answer, 4xx and 5xx included: only transport and parse failures are errors.
 pub async fn smtp_raw<V: SmtpIo>(
     io: Io<V>,
     handle: Handle,

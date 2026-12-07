@@ -1,7 +1,7 @@
 //! # Non-empty vector
 //!
-//! Backs the response lines, which the grammar guarantees to carry
-//! at least one entry.
+//! Backs the response lines, which the grammar guarantees to carry at least
+//! one entry.
 
 use core::fmt::{self, Debug, Formatter};
 
@@ -12,16 +12,9 @@ use alloc::{
 
 use bounded_static_derive::ToStatic;
 
-/// A [`Vec`] containing >= 1 elements, i.e., a non-empty vector.
+/// A [`Vec`] holding at least one element.
 #[derive(Clone, PartialEq, Eq, Hash, ToStatic)]
 pub struct SmtpVec1<T>(pub(crate) Vec<T>);
-
-impl<T: Debug> Debug for SmtpVec1<T> {
-    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
-        self.0.fmt(f)?;
-        write!(f, "+")
-    }
-}
 
 impl<T> SmtpVec1<T> {
     /// Constructs a non-empty vector without validation.
@@ -32,6 +25,13 @@ impl<T> SmtpVec1<T> {
     /// Unwraps the inner vector.
     pub fn into_inner(self) -> Vec<T> {
         self.0
+    }
+}
+
+impl<T: Debug> Debug for SmtpVec1<T> {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        self.0.fmt(f)?;
+        write!(f, "+")
     }
 }
 

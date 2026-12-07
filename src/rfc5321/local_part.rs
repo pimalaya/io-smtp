@@ -29,8 +29,7 @@ use crate::rfc5321::syntax_error::SmtpSyntaxError;
 pub struct SmtpLocalPart<'a>(Cow<'a, str>);
 
 impl<'a> SmtpLocalPart<'a> {
-    /// Builds the local part from its unquoted content, quoting it
-    /// when it is not a Dot-string.
+    /// Builds the local part from its content, quoted unless a Dot-string.
     pub fn quote(content: &'a str) -> Result<Self, SmtpSyntaxError> {
         if !content.starts_with('"')
             && let Some((local_part, "")) = Self::split(content)

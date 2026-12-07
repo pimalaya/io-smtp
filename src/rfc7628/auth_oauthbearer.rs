@@ -1,15 +1,11 @@
-//! SMTP SASL OAUTHBEARER coroutine; supports both the non-IR and
-//! SASL-IR (RFC 4954 §4) flows.
+//! # AUTH OAUTHBEARER
 //!
-//! The mechanism itself lives in io-sasl: this coroutine holds the SMTP
-//! half of the exchange, the `AUTH OAUTHBEARER` command, the
-//! challenges, the final reply and the capability refresh, and asks
-//! [`SaslOauthbearer`] what to put in each response. The rejection
-//! dance is the mechanism's: a challenge carrying the error JSON is
-//! answered with the single `%x01` of RFC 7628 section 3.2.3, and the
-//! JSON comes back out when the exchange is declared over.
+//! The OAUTHBEARER mechanism (RFC 7628) over AUTH (RFC 4954), inline
+//! (SASL-IR) or after an empty challenge.
 //!
-//! OAUTHBEARER: <https://www.rfc-editor.org/rfc/rfc7628>
+//! [`SaslOauthbearer`] from io-sasl computes every response: it answers an
+//! error challenge with the single `%x01` of RFC 7628 §3.2.3, and hands the
+//! error JSON back once the exchange is over.
 //!
 //! # Example
 //!
@@ -34,7 +30,7 @@
 //!     pump::{Pump, PumpState},
 //! };
 //!
-//! // Ready stream needed (TCP-connected, TLS-negociated, EHLO consumed)
+//! // A ready stream: connected, TLS negotiated, EHLO done.
 //! let mut stream = TcpStream::connect("localhost:25").unwrap();
 //!
 //! let token = SecretString::from("ya29.tokenvalue".to_string());
@@ -75,6 +71,7 @@ use core::{error::Error, fmt};
 
 use alloc::string::{String, ToString};
 
+use io_free::{io::Io, net::Handle};
 use io_sasl::{
     coroutine::{SaslArg, SaslCoroutine, SaslCoroutineState},
     rfc7628::oauthbearer::{SaslOauthbearer, SaslOauthbearerCreds, SaslOauthbearerError},
@@ -90,32 +87,11 @@ use crate::{
     rfc5321::{ehlo::SmtpEhloError, ehlo_domain::SmtpEhloDomain},
     send::SmtpCommandSendError,
 };
-use io_free::{io::Io, net::Handle};
 
-/// The SASL mechanism name as it appears on the wire.
+/// The mechanism name, as on the wire.
 pub const OAUTHBEARER: &str = "OAUTHBEARER";
 
-/// Options for [`smtp_auth_oauthbearer`].
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SmtpAuthOauthbearerOptions {
-    /// `true` selects SASL-IR (inline credentials); `false` selects
-    /// the non-IR challenge-response flow.
-    pub initial_request: bool,
-    /// Whether to refresh capabilities with an `EHLO` after a successful auth.
-    /// Disabled by default because the mechanism does not add a security layer.
-    pub ensure_capabilities: bool,
-}
-
-impl Default for SmtpAuthOauthbearerOptions {
-    fn default() -> Self {
-        Self {
-            initial_request: true,
-            ensure_capabilities: false,
-        }
-    }
-}
-
-/// Failure causes during the SMTP AUTH OAUTHBEARER exchange.
+/// The failure of [`smtp_auth_oauthbearer`].
 #[derive(Debug)]
 pub enum SmtpAuthOauthbearerError {
     /// The server rejected the authentication.
@@ -125,14 +101,13 @@ pub enum SmtpAuthOauthbearerError {
         /// The reply text.
         message: String,
     },
-    /// The server rejected the authentication after describing why in
-    /// a challenge.
+    /// The server rejected the authentication, after a challenge saying why.
     RejectedWithError {
         /// The reply code.
         code: u16,
         /// The reply text.
         message: String,
-        /// The error payload extracted from the challenge.
+        /// The error payload of the challenge.
         err: String,
     },
     /// The server accepted before the expected challenge.
@@ -141,13 +116,12 @@ pub enum SmtpAuthOauthbearerError {
     Challenge(SmtpAuthChallengeError),
     /// The mechanism refused the exchange.
     ///
-    /// A rejected token whose exchange the server ended with a success
-    /// reply lands here, carrying the JSON it sent, as does a challenge
-    /// arriving out of order.
+    /// A rejected token the server ended with a success lands here with its
+    /// JSON, as does a challenge out of order.
     Mechanism(SaslOauthbearerError),
     /// The underlying command exchange failed.
     Send(SmtpCommandSendError),
-    /// The post-authentication capability refresh failed.
+    /// The capability refresh after success failed.
     Ehlo(SmtpEhloError),
 }
 
@@ -208,11 +182,45 @@ impl From<SmtpEhloError> for SmtpAuthOauthbearerError {
     }
 }
 
-/// Authenticates with `AUTH OAUTHBEARER` (RFC 7628). The channel must be
-/// TLS-protected.
+impl SmtpAuthFailure<SaslOauthbearer> for SmtpAuthOauthbearerError {
+    fn rejected(mechanism: &mut SaslOauthbearer, code: u16, message: String) -> Self {
+        match mechanism.resume(SaslArg::Done) {
+            SaslCoroutineState::Complete(Err(SaslOauthbearerError::Rejected(err))) => {
+                Self::RejectedWithError { code, message, err }
+            }
+            _ => Self::Rejected { code, message },
+        }
+    }
+
+    fn expected_continuation() -> Self {
+        Self::ExpectedContinuationRequest
+    }
+}
+
+/// Options of [`smtp_auth_oauthbearer`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SmtpAuthOauthbearerOptions {
+    /// Sends the credentials inline (SASL-IR) rather than after a challenge.
+    pub initial_request: bool,
+    /// Refreshes the capabilities with an EHLO after success.
+    ///
+    /// Off by default: OAUTHBEARER adds no security layer.
+    pub ensure_capabilities: bool,
+}
+
+impl Default for SmtpAuthOauthbearerOptions {
+    fn default() -> Self {
+        Self {
+            initial_request: true,
+            ensure_capabilities: false,
+        }
+    }
+}
+
+/// Authenticates with AUTH OAUTHBEARER, on a channel under TLS only.
 ///
-/// `host` and `port` travel verbatim in the GS2 header and should match
-/// the server the stream is connected to.
+/// `host` and `port` travel as is in the GS2 header and should match the
+/// server the stream is connected to.
 #[allow(clippy::too_many_arguments)]
 pub async fn smtp_auth_oauthbearer<V: SmtpIo>(
     io: Io<V>,
@@ -241,19 +249,4 @@ pub async fn smtp_auth_oauthbearer<V: SmtpIo>(
         opts.ensure_capabilities,
     )
     .await
-}
-
-impl SmtpAuthFailure<SaslOauthbearer> for SmtpAuthOauthbearerError {
-    fn rejected(mechanism: &mut SaslOauthbearer, code: u16, message: String) -> Self {
-        match mechanism.resume(SaslArg::Done) {
-            SaslCoroutineState::Complete(Err(SaslOauthbearerError::Rejected(err))) => {
-                Self::RejectedWithError { code, message, err }
-            }
-            _ => Self::Rejected { code, message },
-        }
-    }
-
-    fn expected_continuation() -> Self {
-        Self::ExpectedContinuationRequest
-    }
 }

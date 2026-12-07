@@ -10,7 +10,7 @@ The session coroutines, the client traits, and the std-blocking client implement
 
 ## Requirement: Features
 
-The client traits (`SmtpClient`, `SmtpClientAsync`), `SmtpClientError`, `IO` and `HANDLE` SHALL sit behind the `client` feature, the feature gating the client coroutines, and SHALL build without std: `client` SHALL pull neither pimalaya-stream nor `rand`. `io-free` SHALL be optional, pulled by `client`. The connect options (`client::connect::SmtpClientConnectOptions`, `SMTP_READ_TIMEOUT`) and their runtime-free preparation SHALL sit behind the `stream` feature, which implies `client` and `url` and pulls pimalaya-stream with its `std` feature (not `net`) and `rand`, so that a client on another runtime shares them without the blocking one. The std-blocking client (`client::std::SmtpClientStd`) and its connect SHALL sit behind the `std` feature, which implies `stream` and adds pimalaya-stream's `net`. `std` SHALL be a default feature, next to `client` and `scram`. The io-pim backend SHALL sit behind the `pim` feature, which implies `client` and pulls io-pim.
+The client traits (`SmtpClient`, `SmtpClientAsync`), `SmtpClientError`, `IO` and `HANDLE` SHALL sit behind the `client` feature, the feature gating the client coroutines, and SHALL build without std: `client` SHALL pull neither pimalaya-stream nor `rand`. `io-free` SHALL be optional, pulled by `client`. The connect options (`client::connect::SmtpClientConnectOptions`, `SMTP_READ_TIMEOUT`) and their runtime-free preparation SHALL sit behind the `connect` feature, which implies `client` and `url` and pulls pimalaya-stream with its `std` feature (not `net`) and `rand`, so that a client on another runtime shares them without the blocking one. The std-blocking client (`client::std::SmtpClientStd`) and its connect SHALL sit behind the `std` feature, which implies `connect` and adds pimalaya-stream's `net`. `std` SHALL be a default feature, next to `client` and `scram`. The io-pim backend SHALL sit behind the `pim` feature, which implies `client` and pulls io-pim.
 
 ## Requirement: The application picks the TLS provider
 
@@ -175,6 +175,10 @@ Once a command of `SmtpClientStd` failed with an error whose `SmtpClientError::i
 ## Requirement: The async client trait tells of a dropped run
 
 The docs of `SmtpClientAsync` SHALL say that a `run` future dropped before it completes (a timeout, a `select`) leaves a reply of its command on the stream, and that an implementation SHALL NOT run the next command on that stream: it opens a new one, or refuses with io-free's `RunGuard`, returned as a lost connection.
+
+## Requirement: Only the async client trait asks Send
+
+`SmtpClientAsync` SHALL have `Send` as a supertrait and SHALL spell its `run` and command return types as `impl Future<..> + Send`, so every command future can be spawned on a multi-threaded runtime: a plain `async fn` in a trait cannot promise a `Send` future. `SmtpClient` SHALL carry no `Send` bound: a blocking call returns a value, and the bound would exclude a client built on a thread-affine handle.
 
 ## Requirement: Only the network profile the std client holds
 

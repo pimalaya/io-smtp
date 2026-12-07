@@ -61,8 +61,7 @@ mod session {
         assert_eq!(data.capabilities, vec![Cow::Borrowed("STARTTLS")]);
     }
 
-    /// The connection asks the profile of the options, so the host opens
-    /// it with the network settings of this session's own configuration.
+    /// So the host opens it with this session's own network settings.
     #[test]
     fn the_connect_names_the_profile_of_the_options() {
         let transport = SmtpSessionTransport::Unix("/run/sirup.sock".to_string());
@@ -171,8 +170,7 @@ mod session {
         assert_eq!(data.capabilities, vec![Cow::Borrowed("AUTH PLAIN")]);
     }
 
-    /// The injected NOOP rides in the same TCP segment as the 220 reply,
-    /// so the server would replay it inside the TLS session.
+    /// The injected NOOP shares the 220's segment, replayed inside TLS if read.
     #[test]
     fn starttls_trailing_bytes_refuse_the_upgrade() {
         let steps = [
@@ -220,8 +218,9 @@ mod session {
         ));
     }
 
-    /// A URL error shows the scheme, host and port only, never the
-    /// userinfo, path or query, nor a username parsed as a scheme.
+    /// A URL error shows scheme, host and port, never userinfo, path or query.
+    ///
+    /// Nor a username parsed as a scheme.
     #[cfg(feature = "url")]
     #[test]
     fn url_errors_show_no_credential() {
@@ -256,8 +255,7 @@ mod session {
         assert_eq!(SmtpSessionTransport::from_url(&url).unwrap(), expected);
     }
 
-    /// The ALPN token of RFC 7595, and the port each scheme defaults to,
-    /// whatever the scheme's case.
+    /// The ALPN token of RFC 7595 and each scheme's default port, in any case.
     #[test]
     fn defaults_follow_the_scheme() {
         assert_eq!(default_alpn(), ["smtp"]);
@@ -267,8 +265,7 @@ mod session {
         assert_eq!(default_port("unix"), 25);
     }
 
-    /// The challenge outgrows the 64 free bytes of the scripted host's
-    /// first read, so it arrives in two reads.
+    /// The challenge outgrows the 64 bytes of the host's first read: two reads.
     #[cfg(feature = "scram")]
     #[test]
     fn scram_iteration_bounds_follow_the_options() {
@@ -377,8 +374,7 @@ mod session {
         )
     }
 
-    /// Opens a session over plain TCP on port 587, upgraded with
-    /// STARTTLS, against `steps`.
+    /// Opens a session over TCP on port 587 with STARTTLS, against `steps`.
     fn starttls_open(
         steps: &[Step<'_>],
     ) -> Result<(Handle, SmtpSessionOpenData), SmtpSessionOpenError> {
@@ -396,10 +392,10 @@ mod session {
         open(&transport, None, &opts, steps)
     }
 
-    /// The credentials pick the exchange: each mechanism the session
-    /// knows sends its own AUTH line, the credentials inside, and comes
-    /// back rejected under its own error; the others are refused before
-    /// any byte.
+    /// The credentials pick the exchange.
+    ///
+    /// Each known mechanism sends its own AUTH line and comes back rejected
+    /// under its own error; the others are refused before any byte.
     #[test]
     fn the_credentials_pick_the_exchange() {
         use base64_codec::codec::Base64Codec;
@@ -532,8 +528,9 @@ mod session {
         );
     }
 
-    /// A URL without a host, or of a scheme with IPv4 hosts that is not
-    /// SMTP, opens nothing; the error keeps the scheme, never the path.
+    /// A URL without a host, or a non-SMTP scheme with IPv4 hosts, opens none.
+    ///
+    /// The error keeps the scheme, never the path.
     #[cfg(feature = "url")]
     #[test]
     fn urls_without_an_smtp_host_are_refused() {
@@ -587,9 +584,10 @@ mod starttls {
         assert_eq!(unread, b"RSET\r\n");
     }
 
-    /// The injected command rides in the same TCP segment as the 220
-    /// reply, so the server would replay it inside the TLS session; the
-    /// coroutine refuses the upgrade and leaves it unread.
+    /// The injected command shares the 220's TCP segment.
+    ///
+    /// The server would replay it inside TLS: the coroutine refuses the
+    /// upgrade and leaves it unread.
     #[test]
     fn bytes_past_the_reply_refuse_the_upgrade() {
         let (output, unread) = starttls_over(&[b"220 ready\r\nRSET\r\n"]);
@@ -597,8 +595,7 @@ mod starttls {
         assert_eq!(unread, b"RSET\r\n");
     }
 
-    /// The reply ends in a later read than it started, the injected
-    /// command riding in that later read.
+    /// The reply ends in a later read, the injected command riding in it.
     #[test]
     fn bytes_past_a_split_reply_refuse_the_upgrade() {
         let reads: [&[u8]; 3] = [b"220-server.example.com\r\n", b"220 rea", b"dy\r\nRSET\r\n"];
@@ -608,8 +605,7 @@ mod starttls {
         assert_eq!(unread, b"RSET\r\n");
     }
 
-    /// The reply's CRLF is split across two reads, the injected command
-    /// following its LF.
+    /// The reply's CRLF is split across reads, the injection after its LF.
     #[test]
     fn bytes_past_a_split_crlf_refuse_the_upgrade() {
         let (output, unread) = starttls_over(&[b"220 ready\r", b"\nRSET\r\n"]);
@@ -617,8 +613,7 @@ mod starttls {
         assert_eq!(unread, b"RSET\r\n");
     }
 
-    /// Only the first bytes of the injected command came with the reply:
-    /// they are enough to refuse the upgrade.
+    /// Only the first bytes of the injected command came: enough to refuse.
     #[test]
     fn partial_bytes_past_the_reply_refuse_the_upgrade() {
         let (output, unread) = starttls_over(&[b"220 ready\r\nRS"]);
@@ -626,8 +621,9 @@ mod starttls {
         assert_eq!(unread, b"RS");
     }
 
-    /// A rejection followed by bytes is reported as the rejection: the
-    /// code comes first, the injection only on a 220.
+    /// A rejection followed by bytes is reported as the rejection.
+    ///
+    /// The code comes first: injected bytes only count after a 220.
     #[test]
     fn a_rejection_comes_before_the_bytes_past_it() {
         let (output, unread) = starttls_over(&[b"454 not now\r\nRSET\r\n"]);
@@ -679,8 +675,7 @@ mod starttls {
         ));
     }
 
-    /// Runs STARTTLS over `reads`, returning its output and the bytes it
-    /// left unread in the host's buffer.
+    /// Runs STARTTLS over `reads`, returning its output and the unread bytes.
     fn starttls_over(reads: &[&[u8]]) -> (Result<(), SmtpStartTlsError>, Vec<u8>) {
         let mut steps = vec![Write(b"STARTTLS\r\n")];
         steps.extend(reads.iter().map(|bytes| Read(bytes)));
@@ -711,8 +706,7 @@ mod starttls {
         ));
     }
 
-    /// A complete reply that is no SMTP reply fails as such, before any
-    /// upgrade.
+    /// A complete reply that is no SMTP reply fails before any upgrade.
     #[test]
     fn an_unparsable_reply_fails_the_exchange() {
         let steps = [Write(b"STARTTLS\r\n"), Read(b"2x0 ready\r\n")];

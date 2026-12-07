@@ -1,7 +1,8 @@
-//! How a failed command reads once printed as an error chain, the way an
-//! application prints it (anyhow's `Caused by:` list, a JSON `sources`
-//! array): each link names its own context, and its cause once, as its
-//! source.
+//! # Error chains
+//!
+//! How a failed command reads as a chain, the way an application prints it
+//! (anyhow's `Caused by:`, a JSON `sources` array): each link names its own
+//! context, and its cause once, as its source.
 
 #![cfg(feature = "client")]
 
@@ -45,8 +46,7 @@ fn chain(err: &(dyn Error + 'static)) -> Vec<String> {
     messages
 }
 
-/// The chain of `err` when one of its links prints the message of its
-/// source.
+/// The chain of `err` when a link prints the message of its source.
 fn repeated_cause(err: &SmtpClientError) -> Option<Vec<String>> {
     let messages = chain(err);
     let repeats = messages.windows(2).any(|pair| pair[0].contains(&pair[1]));
@@ -157,8 +157,7 @@ fn auth_scram_sha256(client: &mut Replies) -> Result<(), SmtpClientError> {
     client.authenticate(Sasl::ScramSha256(creds), domain(), Default::default())
 }
 
-/// Runs every command against a stream answering `replies`, and checks
-/// the chain of each failure, naming every command that repeats a cause.
+/// Runs every command against `replies`, naming each that repeats a cause.
 fn run_every_command(replies: &[&'static [u8]]) {
     let mut repeats = Vec::new();
 
@@ -176,8 +175,7 @@ fn run_every_command(replies: &[&'static [u8]]) {
     assert!(repeats.is_empty(), "{}", repeats.join("\n"));
 }
 
-/// The connection resets on the first read: every command fails with
-/// the host's error behind its own.
+/// The connection resets on the first read, under every command.
 #[test]
 fn a_failed_read_names_each_cause_once() {
     run_every_command(&[]);
@@ -199,8 +197,7 @@ fn a_failed_read_under_a_command_reads_link_by_link() {
     assert_eq!(chain(&err), expected);
 }
 
-/// A recipient whose RCPT TO fails names the recipient, the failure of
-/// its step coming next as its source.
+/// The failed recipient comes first, then its RCPT TO step.
 #[test]
 fn a_failed_recipient_gives_its_step_as_source() {
     let mut client = Replies::new([&b"250 OK\r\n"[..]]);
@@ -225,8 +222,7 @@ fn a_failed_recipient_gives_its_step_as_source() {
     assert_eq!(chain(&err), expected);
 }
 
-/// The authentication commands get a challenge that is not base64, first
-/// or, for LOGIN which ignores its first prompt, second.
+/// A challenge that is not base64, second for LOGIN, which skips the first.
 #[test]
 fn an_invalid_challenge_names_each_cause_once() {
     run_every_command(&[b"334 not!base64\r\n", b"501 cancelled\r\n"]);
@@ -237,8 +233,7 @@ fn an_invalid_challenge_names_each_cause_once() {
     ]);
 }
 
-/// The authentication commands get more challenges than their mechanism
-/// answers.
+/// More challenges than the mechanism answers.
 #[test]
 fn a_refused_mechanism_names_each_cause_once() {
     run_every_command(&[b"334 \r\n", b"334 \r\n", b"334 \r\n", b"501 cancelled\r\n"]);
@@ -248,11 +243,14 @@ fn a_refused_mechanism_names_each_cause_once() {
 #[cfg(feature = "std")]
 #[test]
 fn a_refused_connection_names_each_cause_once() {
-    use io_smtp::client::{connect::SmtpClientConnectOptions, std::SmtpClientStd};
+    use std::net::TcpListener;
 
-    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    use io_smtp::client::{connect::SmtpClientConnectOptions, std::SmtpClientStd};
+    use url::Url;
+
+    let closed = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("smtp://{}", closed.local_addr().unwrap());
-    let url = url::Url::parse(&url).unwrap();
+    let url = Url::parse(&url).unwrap();
     drop(closed);
 
     let opts = SmtpClientConnectOptions::default();
@@ -288,9 +286,7 @@ mod client {
 
     use crate::scripted::{Scripted, Step, Step::*};
 
-    /// `authenticate` runs the mechanism the credentials name, its options
-    /// reaching the coroutine of the mechanism: the EHLO refreshing the
-    /// capabilities follows the exchange when asked.
+    /// Its options reach the mechanism: the EHLO refreshing them follows.
     #[test]
     fn authenticate_runs_the_mechanism_of_the_credentials() {
         let steps = [
@@ -315,8 +311,7 @@ mod client {
         client.finish();
     }
 
-    /// An RSET recovering from a refused recipient that never got its
-    /// reply leaves the stream out of step: the send counts as lost.
+    /// The RSET after a refused recipient got no reply: out of step.
     #[test]
     fn a_send_whose_rset_got_no_reply_loses_the_connection() {
         let steps = [
@@ -339,11 +334,10 @@ mod client {
         assert!(err.is_connection_lost(), "{err:?}");
     }
 
-    /// Every command with no failure of its own, alone then as a step of
-    /// a message send, each refused with a 550, closed with a 421, then
-    /// failing on its read: the failure names its command, says each
-    /// level of its chain once, and loses the connection on the 421 and on
-    /// the failed read only.
+    /// Every command with no failure of its own, alone then within a send.
+    ///
+    /// Each is refused with a 550, closed with a 421, then fails on its read;
+    /// only the 421 and the failed read lose the connection.
     #[test]
     fn a_failed_command_names_itself_and_says_each_level_once() {
         const COMMANDS: [&str; 7] = [

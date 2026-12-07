@@ -24,8 +24,6 @@ pub enum SmtpSyntaxError {
     String,
     /// The string is not a sasl-mech (RFC 4422 §3.1).
     AuthMechanism,
-    /// The string is not an Atom.
-    Atom,
     /// The string is not a textstring.
     Text,
     /// The number is not a Reply-code: three digits, the first 2 to 5.
@@ -43,7 +41,6 @@ impl fmt::Display for SmtpSyntaxError {
             Self::ParameterValue => "Invalid ESMTP parameter value",
             Self::String => "Invalid SMTP string",
             Self::AuthMechanism => "Invalid SASL mechanism name",
-            Self::Atom => "Invalid SMTP atom",
             Self::Text => "Invalid SMTP reply text",
             Self::ReplyCode => "Invalid SMTP reply code",
         })

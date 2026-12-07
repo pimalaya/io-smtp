@@ -1,26 +1,24 @@
-//! Enhanced status code (RFC 3463).
+//! # Enhanced status code
+//!
+//! The class.subject.detail code of RFC 3463, attached to a reply.
 
 use core::fmt;
 
 use bounded_static_derive::ToStatic;
 
-/// Enhanced status code (RFC 3463).
-///
-/// Format: class.subject.detail (e.g., 2.1.0, 5.7.1)
+/// An enhanced status code, class.subject.detail (`2.1.0`, `5.7.1`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, ToStatic)]
 pub struct SmtpEnhancedStatusCode {
-    /// Class: 2 (success), 4 (temporary failure), or 5 (permanent failure)
+    /// 2 (success), 4 (temporary failure) or 5 (permanent failure).
     pub class: u8,
-    /// Subject: 0-999
+    /// From 0 to 999.
     pub subject: u16,
-    /// Detail: 0-999
+    /// From 0 to 999.
     pub detail: u16,
 }
 
 impl SmtpEnhancedStatusCode {
-    /// Creates a new enhanced status code.
-    ///
-    /// Returns `None` if class is not 2, 4, or 5.
+    /// Builds a code, [`None`] when a part is out of range.
     pub fn new(class: u8, subject: u16, detail: u16) -> Option<Self> {
         if matches!(class, 2 | 4 | 5) && subject < 1000 && detail < 1000 {
             Some(Self {
@@ -33,17 +31,17 @@ impl SmtpEnhancedStatusCode {
         }
     }
 
-    /// Returns true if this indicates success.
+    /// Whether the class is 2.
     pub fn is_success(&self) -> bool {
         self.class == 2
     }
 
-    /// Returns true if this indicates a temporary failure.
+    /// Whether the class is 4.
     pub fn is_temporary_failure(&self) -> bool {
         self.class == 4
     }
 
-    /// Returns true if this indicates a permanent failure.
+    /// Whether the class is 5.
     pub fn is_permanent_failure(&self) -> bool {
         self.class == 5
     }

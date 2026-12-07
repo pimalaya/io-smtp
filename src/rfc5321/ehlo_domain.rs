@@ -14,9 +14,7 @@ use crate::rfc5321::{
     address_literal::SmtpAddressLiteral, domain::SmtpDomain, syntax_error::SmtpSyntaxError,
 };
 
-/// The domain identifier used in EHLO/HELO commands.
-///
-/// Can be either a domain name or an address literal.
+/// The client identity in EHLO and HELO.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, ToStatic)]
 pub enum SmtpEhloDomain<'a> {
     /// A domain name

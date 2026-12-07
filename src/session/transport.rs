@@ -1,8 +1,7 @@
 //! # SMTP session transport
 //!
-//! [`SmtpSessionTransport`], where and how a session connects, with the
-//! scheme table that reads it out of an SMTP URL and the defaults of each
-//! scheme.
+//! [`SmtpSessionTransport`], where and how a session connects, read out of an
+//! SMTP URL by the scheme table, with the defaults of each scheme.
 
 #[cfg(feature = "url")]
 use alloc::{format, string::ToString};
@@ -16,15 +15,11 @@ use crate::session::error::SmtpSessionOpenError;
 
 /// Where and how the connection is opened.
 ///
-/// The scheme table that maps an SMTP URL onto one of these variants is
-/// protocol knowledge, so it lives here rather than in the transport
-/// layer; see [`SmtpSessionTransport::from_url`].
+/// The scheme table ([`SmtpSessionTransport::from_url`]) is protocol
+/// knowledge, so it lives here rather than in the transport layer.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SmtpSessionTransport {
-    /// Plain TCP, the `smtp://` scheme. Pair it with the `starttls` of
-    /// [`SmtpSessionOpenOptions`] to reach a TLS session.
-    ///
-    /// [`SmtpSessionOpenOptions`]: crate::session::SmtpSessionOpenOptions
+    /// Plain TCP, the `smtp://` scheme, upgraded by STARTTLS when asked.
     Tcp {
         /// The server host name.
         host: String,
@@ -38,8 +33,7 @@ pub enum SmtpSessionTransport {
         /// The server port, conventionally 465.
         port: u16,
     },
-    /// A local unix domain socket, the `unix://` scheme, typically a
-    /// pre-authenticated socket proxy such as sirup.
+    /// A unix socket, the `unix://` scheme, often a pre-authenticated proxy.
     Unix(String),
 }
 
@@ -47,9 +41,8 @@ pub enum SmtpSessionTransport {
 impl SmtpSessionTransport {
     /// Reads the transport out of an SMTP URL.
     ///
-    /// `smtp://` is plain TCP on port 25, `smtps://` is implicit TLS on
-    /// port 465 and `unix://` is a local socket path; an explicit port
-    /// in the URL wins over the default.
+    /// `smtp://` is TCP on port 25, `smtps://` implicit TLS on 465, `unix://`
+    /// a socket path; a port in the URL wins.
     pub fn from_url(url: &Url) -> Result<Self, SmtpSessionOpenError> {
         let scheme = url.scheme();
 
@@ -82,12 +75,11 @@ impl SmtpSessionTransport {
     }
 }
 
-/// The scheme, host and port of `url`, all an error shows of it: its
-/// userinfo, path and query may hold credentials.
+/// The scheme, host and port of `url`, all an error shows of it.
 ///
-/// A URL with no host shows its scheme only when it is an SMTP scheme: a
-/// value written without one, `alice:secret@host`, parses with the
-/// username as its scheme.
+/// Its userinfo, path and query may hold credentials. Without a host, the
+/// scheme shows only when SMTP's: `alice:secret@host` parses with the username
+/// as its scheme.
 #[cfg(feature = "url")]
 fn url_location(url: &Url) -> String {
     let scheme = url.scheme();

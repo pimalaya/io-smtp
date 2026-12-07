@@ -1,8 +1,7 @@
-//! RFC 3207: SMTP Service Extension for Secure SMTP over Transport
-//! Layer Security.
+//! # RFC 3207: STARTTLS
 //!
-//! Coroutine for the STARTTLS command, which upgrades a plain SMTP
-//! connection to TLS.
+//! The STARTTLS command, upgrading a cleartext connection to TLS, and its
+//! capability.
 
 pub mod capability;
 #[cfg(feature = "client")]

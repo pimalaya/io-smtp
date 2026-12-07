@@ -1,8 +1,11 @@
-//! The SASL exchange shared by every AUTH mechanism (RFC 4954 §4): the
-//! mechanism computes, this module writes and reads.
+//! # AUTH exchange
+//!
+//! The SASL exchange every AUTH mechanism shares (RFC 4954 §4): the mechanism
+//! computes, this module writes and reads.
 
 use alloc::{borrow::Cow, string::String, vec::Vec};
 
+use io_free::{io::Io, net::Handle};
 use io_sasl::coroutine::{SaslArg, SaslCoroutine, SaslCoroutineState, SaslYield};
 use log::debug;
 use secrecy::SecretBox;
@@ -21,7 +24,17 @@ use crate::{
     },
     send::{SmtpCommandSendError, smtp_command_send},
 };
-use io_free::{io::Io, net::Handle};
+
+/// How a mechanism sending an initial response reports its failures.
+pub(crate) trait SmtpAuthFailure<M: SaslCoroutine>:
+    From<M::Error> + From<SmtpAuthChallengeError> + From<SmtpCommandSendError> + From<SmtpEhloError>
+{
+    /// The server refused the exchange.
+    fn rejected(mechanism: &mut M, code: u16, message: String) -> Self;
+
+    /// The server accepted before asking for the credentials held back.
+    fn expected_continuation() -> Self;
+}
 
 /// Resumes a mechanism, returning the payload it wants written.
 pub(crate) fn sasl_resume<M, E>(mechanism: &mut M, arg: SaslArg<'_>) -> Result<Option<Vec<u8>>, E>
@@ -60,8 +73,7 @@ pub(crate) async fn auth_continue<V: SmtpIo>(
     smtp_command_send(io, handle, data).await
 }
 
-/// Cancels the exchange; whatever the server answers, it fails with
-/// `error`.
+/// Cancels the exchange and fails with `error`, whatever the server answers.
 pub(crate) async fn auth_cancel<V: SmtpIo, E>(io: Io<V>, handle: Handle, error: E) -> E {
     debug!("cancel exchange");
     let data: Vec<u8> = SmtpAuthData::Cancel.into();
@@ -69,10 +81,10 @@ pub(crate) async fn auth_cancel<V: SmtpIo, E>(io: Io<V>, handle: Handle, error: 
     error
 }
 
-/// Cancels the exchange after a refusal read whole; whatever the server
-/// answers, it fails with `error`, unless the cancellation was not
-/// written or its reply not read whole, which fails with that failure:
-/// the stream is then out of step.
+/// Cancels the exchange after a refusal read whole, then fails with `error`.
+///
+/// A cancellation not written, or its reply not read whole, fails with that
+/// failure instead: the stream is out of step.
 pub(crate) async fn auth_cancel_refused<V: SmtpIo, E>(io: Io<V>, handle: Handle, error: E) -> E
 where
     E: From<SmtpCommandSendError>,
@@ -103,27 +115,11 @@ pub(crate) async fn auth_done<V: SmtpIo>(
     Ok(())
 }
 
-/// How a mechanism sending an initial response reports its failures.
-pub(crate) trait SmtpAuthFailure<M: SaslCoroutine>:
-    From<M::Error> + From<SmtpAuthChallengeError> + From<SmtpCommandSendError> + From<SmtpEhloError>
-{
-    /// The server refused the exchange.
-    fn rejected(mechanism: &mut M, code: u16, message: String) -> Self;
-
-    /// The server accepted before asking for the credentials it holds
-    /// back.
-    fn expected_continuation() -> Self;
-}
-
-/// The exchange of a mechanism speaking first: its initial response
-/// travels inline (SASL-IR) or answers the empty challenge, then every
-/// further challenge goes to the mechanism.
+/// The exchange of a mechanism speaking first, inline (SASL-IR) or not.
 ///
-/// With the response inlined, a 334 carries what only the mechanism
-/// reads (an OAuth rejection JSON). Without it, a server accepting first
-/// never asked for what it is authenticating. The mechanism is told the
-/// exchange ended rather than dropped, so that a mechanism with something
-/// left to verify refuses a success it cannot prove.
+/// Inlined, a 334 carries what only the mechanism reads (an OAuth rejection).
+/// Held back, a 235 before any 334 never asked for it. The mechanism hears of
+/// the end, so one with something left to verify refuses an unproved success.
 pub(crate) async fn auth_initial_response<V, M, E>(
     io: Io<V>,
     handle: Handle,

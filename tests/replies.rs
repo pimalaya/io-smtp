@@ -1,5 +1,6 @@
-//! How a client reads replies, whatever the server's bytes are cut
-//! into.
+//! # Replies
+//!
+//! How a client reads replies, however the server's bytes are cut.
 
 #![cfg(feature = "client")]
 
@@ -36,8 +37,7 @@ fn greeting_then_noop(chunks: Vec<&'static [u8]>) -> (Result<String, String>, Re
     )
 }
 
-/// The server sent the NOOP reply before NOOP was asked: both commands
-/// end the same whether it came in the greeting's read or in its own.
+/// The NOOP reply comes before NOOP, in the greeting's read or in its own.
 #[test]
 fn a_reply_ends_the_same_whatever_the_reads() {
     let whole = greeting_then_noop(vec![b"220 mx\r\n250 early\r\n"]);
@@ -47,8 +47,7 @@ fn a_reply_ends_the_same_whatever_the_reads() {
     assert_eq!(whole, (Ok(String::from("mx")), Ok(())));
 }
 
-/// A malformed reply reads link by link, the parse error last, naming
-/// where the reply left the grammar.
+/// The parse error comes last and names where the reply breaks.
 #[test]
 fn a_malformed_reply_reads_link_by_link() {
     let mut client = Replies::new([&b"250x a\r\n250 b\r\n"[..]]);
@@ -63,8 +62,7 @@ fn a_malformed_reply_reads_link_by_link() {
     assert_eq!(chain(&err), expected);
 }
 
-/// The greeting and EHLO failures say their level only, the exchange that
-/// failed coming next as their source.
+/// Each failure prints its own level only.
 #[test]
 fn greeting_and_ehlo_failures_give_the_exchange_as_source() {
     let mut client = Replies::new([&b"220 mx\r\n"[..], b"250-a\r\n25x b\r\n"]);
@@ -101,8 +99,7 @@ mod send {
 
     use crate::scripted::{HANDLE, Step::*, script};
 
-    /// Each line is 64 bytes long, what the scripted host's first read
-    /// takes at most.
+    /// Lines of 64 bytes, the most the scripted host's first read takes.
     #[test]
     fn endless_reply_returns_too_large() {
         let line = [b"250-".as_slice(), &[b'x'; 58], b"\r\n"].concat();
@@ -117,8 +114,7 @@ mod send {
         ));
     }
 
-    /// Two replies in one read, across two commands: each command gets
-    /// its own, the second left unread for the next command.
+    /// Two replies in one read: the second stays for the next command.
     #[test]
     fn bytes_past_the_reply_are_left_for_the_next_reader() {
         let steps = [

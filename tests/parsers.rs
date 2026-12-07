@@ -1,9 +1,7 @@
-//! Parser regression and correctness tests.
+//! # Parsers
 //!
-//! Each test feeds raw server bytes into a `::parse()` or `::is_complete()`
-//! method, or a value into a `try_from`, and asserts the result. When a
-//! user reports a parsing failure, add a test case here so the behaviour is
-//! preserved forever.
+//! Raw server bytes through `parse` or `is_complete`, values through
+//! `try_from`. A parsing failure a user reports gets its case here, for good.
 
 #![cfg(feature = "client")]
 
@@ -108,8 +106,7 @@ fn response_parse_single_line_no_text() {
     assert_eq!(r.code, SmtpReplyCode::OK);
 }
 
-/// Clients must accept the code alone, without its space (RFC 5321
-/// 4.2.1).
+/// The code alone, without its space, is a whole reply (RFC 5321 §4.2.1).
 #[test]
 fn response_bare_code() {
     for buf in [b"250\r\n".as_slice(), b"250-First line\r\n250\r\n"] {
@@ -165,8 +162,9 @@ fn response_parse_auth_rejected() {
     assert_eq!(r.code.code(), 535);
 }
 
-/// The code of a multi-line reply is its last line's, the lines' text
-/// kept whole, a tab and bytes from 0x80 included.
+/// A reply takes its last line's code, and every text whole.
+///
+/// A tab and the bytes from 0x80 are kept too.
 #[test]
 fn response_parse_takes_the_last_code_and_every_text() {
     let r = SmtpResponse::parse(b"599-x\r\n500\r\n").unwrap();
@@ -180,8 +178,7 @@ fn response_parse_takes_the_last_code_and_every_text() {
     assert_eq!(r.message(), "~ \u{fffd}\u{fffd}");
 }
 
-/// Where a malformed reply leaves the grammar, and what the grammar takes
-/// there.
+/// Where a malformed reply breaks, and what the grammar takes there.
 fn parse_error(buf: &[u8]) -> (usize, SmtpResponseExpected, Option<u8>) {
     let err = SmtpResponse::parse(buf).unwrap_err();
     (err.offset, err.expected, err.found)
@@ -253,8 +250,9 @@ fn response_parse_error_names_trailing_bytes() {
     assert_eq!(parse_error(b"250\r\n\r\n"), (5, End, Some(b'\r')));
 }
 
-/// The error says what the grammar takes, where, and what came instead,
-/// escaped so a peer's bytes cannot break the line it is printed on.
+/// The error says what the grammar takes, where, and what came instead.
+///
+/// The peer's bytes come escaped, so they cannot break the printed line.
 #[test]
 fn response_parse_error_wording() {
     let wording = |buf: &[u8]| SmtpResponse::parse(buf).unwrap_err().to_string();
@@ -281,10 +279,10 @@ fn response_parse_error_wording() {
     );
 }
 
-/// On every input one byte away from a reply (each byte replaced by every
-/// value, every value inserted before each byte and at the end, each
-/// truncation), the parser either reads a reply or points at a byte of the
-/// input, or at its end, and names it.
+/// One byte away from a reply, the parser reads it or points at the input.
+///
+/// Each byte replaced by every value, every value inserted before each byte
+/// and at the end, each truncation: the error names a byte, or the end.
 #[test]
 fn response_parse_error_points_at_the_input() {
     let replies: [&[u8]; 6] = [
@@ -396,8 +394,7 @@ fn ehlo_response_bare_last_code() {
     assert_eq!(r.capabilities, ["PIPELINING"]);
 }
 
-/// The server name is taken as given: an address literal (RFC 5321
-/// §4.2), an underscore, a trailing dot.
+/// Any server name: an address literal (RFC 5321 §4.2), `_`, a final dot.
 #[test]
 fn greeting_parse_any_server_name() {
     for name in ["[192.0.2.1]", "mail_gw.corp.local", "mail.example.org."] {
@@ -419,10 +416,9 @@ fn ehlo_response_any_server_name() {
     }
 }
 
-/// A greeting and an EHLO response read any reply, whatever its code:
-/// the coroutines refuse another code than 220 and 250 (tests/rfc5321.rs,
-/// `refused_connection_returns_rejected_error` and
-/// `refused_ehlo_returns_rejected_error`).
+/// A greeting and an EHLO response read any reply, whatever its code.
+///
+/// The coroutines refuse codes other than 220 and 250 (tests/rfc5321.rs).
 #[test]
 fn greeting_and_ehlo_response_read_any_code() {
     let reply = SmtpResponse::parse(b"554 no service here\r\n").unwrap();
@@ -658,8 +654,7 @@ fn real_world_stalwart_greeting() {
     );
 }
 
-/// Reply text built or parsed by hand never holds a line break, so it
-/// cannot smuggle a second reply line.
+/// Reply text never holds a line break, so it cannot smuggle a reply line.
 #[test]
 fn text_refuses_line_breaks() {
     for text in ["ok\r\n250 smuggled", "ok\n", "ok\r", "", "ok\x00", "ok\x7f"] {
@@ -674,19 +669,6 @@ fn text_refuses_line_breaks() {
     assert_eq!(text.to_string(), "mail.example ready\tagain");
     let text = SmtpText::try_from("Größe überschritten").unwrap();
     assert_eq!(text.to_string(), "Größe überschritten");
-}
-
-/// An atom is one or more ASCII atext, nothing else.
-#[test]
-fn atom_takes_atext_only() {
-    use io_smtp::rfc5321::atom::SmtpAtom;
-
-    let atom = SmtpAtom::try_from("a!#$%&'*+-/=?^_`{|}~9").unwrap();
-    assert_eq!(atom.to_string(), "a!#$%&'*+-/=?^_`{|}~9");
-
-    for s in ["", "a b", "a.b", "a@b", "\"a\"", "é"] {
-        assert_eq!(SmtpAtom::try_from(s), Err(SmtpSyntaxError::Atom), "{s:?}");
-    }
 }
 
 /// Hand-built greetings and replies print and classify as parsed ones.
@@ -714,8 +696,9 @@ fn built_greetings_and_replies_match_parsed_ones() {
     assert_eq!(lines, ["a", "b"]);
 }
 
-/// An EHLO argument built from an address prints as the address literal
-/// RFC 5321 section 4.1.3 asks, and survives its source.
+/// An address prints as the EHLO literal of RFC 5321 §4.1.3.
+///
+/// The argument outlives the address it came from.
 #[test]
 fn ehlo_arguments_from_addresses_print_as_literals() {
     use std::net::{Ipv4Addr, Ipv6Addr};
@@ -745,8 +728,7 @@ fn ehlo_arguments_from_addresses_print_as_literals() {
     }
 }
 
-/// The SIZE capability: its limit, none when bare or zero, and a clear
-/// error for anything else.
+/// The SIZE capability: its limit, none when bare or zero, an error otherwise.
 #[test]
 fn size_capability_reads_the_server_limit() {
     use io_smtp::rfc1870::size::{SmtpSizeCapability, SmtpSizeCapabilityError};

@@ -1,12 +1,11 @@
 //! # Scripted hosts
 //!
-//! Two hosts running coroutines with no socket. [`Scripted`] checks each
-//! request against the next step of a script: writes byte for byte, reads
-//! answered with canned bytes. [`Replies`] only answers each read with the
-//! next reply, then fails it as a reset connection.
+//! Two hosts running coroutines with no socket: [`Scripted`] checks each
+//! request against the next step of a script, [`Replies`] answers each read
+//! with the next reply, then fails it as a reset connection.
 //!
-//! A canned read larger than the free space of the buffer is handed over
-//! in as many reads as it takes, the rest answering the next reads.
+//! A canned read larger than the free space of the buffer is handed over in as
+//! many reads as it takes.
 
 #![allow(dead_code)]
 
@@ -36,23 +35,17 @@ pub const HANDLE: Handle = Handle(0);
 pub enum Step<'a> {
     /// The coroutine writes exactly these bytes in one request.
     Write(&'a [u8]),
-    /// The coroutine reads; the host hands these bytes, none meaning
-    /// EOF.
+    /// The coroutine reads; the host hands these bytes, none meaning EOF.
     Read(&'a [u8]),
-    /// The coroutine reads, every time from now on; the host hands these
-    /// bytes each time. Ends the script.
+    /// Every read from now on gets these bytes. Ends the script.
     ReadForever(&'a [u8]),
-    /// The coroutine connects to this endpoint with the default profile;
-    /// the host replies with [`HANDLE`].
+    /// The coroutine connects here with the default profile, given [`HANDLE`].
     Connect(NetEndpoint),
-    /// The coroutine connects to this endpoint with this profile; the
-    /// host replies with [`HANDLE`].
+    /// The coroutine connects here with this profile, given [`HANDLE`].
     ConnectWith(NetEndpoint, NetProfile),
-    /// The coroutine upgrades its stream to TLS, naming this certificate
-    /// host and offering these ALPN protocols.
+    /// The coroutine upgrades to TLS, naming this host and these ALPN ids.
     TlsUpgrade(&'a str, &'a [&'a str]),
-    /// The coroutine asks a read, a write, a connect or an upgrade; the
-    /// host fails it with this error.
+    /// The next read, write, connect or upgrade fails with this error.
     Fail(NetError),
 }
 
@@ -65,8 +58,9 @@ pub struct Run<T> {
     pub unread: Vec<u8>,
 }
 
-/// A scripted stream running coroutines one after the other, its read
-/// buffer living as long as it does, as a client's does.
+/// A scripted stream running coroutines one after the other.
+///
+/// Its read buffer lives as long as it does, as a client's does.
 pub struct Scripted<'a> {
     buffer: ReadBuffer,
     steps: VecDeque<Step<'a>>,
@@ -165,10 +159,9 @@ impl<'a> Scripted<'a> {
         }
     }
 
-    /// Checks every step was asked, then tells the bytes left unread.
+    /// Checks every step was asked, then returns the bytes left unread.
     ///
-    /// A script ending on [`Step::ReadForever`] is asked whole by
-    /// definition.
+    /// A script ending on [`Step::ReadForever`] is asked whole by definition.
     pub fn finish(mut self) -> Vec<u8> {
         if self.forever.is_none() {
             let carried = self.carry.map_or(0, <[u8]>::len);
@@ -191,8 +184,7 @@ impl SmtpClient for Scripted<'_> {
     }
 }
 
-/// A client reading its replies from a script, its buffer sized as the
-/// std client's.
+/// A client reading its replies from a list, buffered as the std client is.
 pub struct Replies {
     replies: VecDeque<Vec<u8>>,
     buffer: ReadBuffer,
@@ -253,8 +245,7 @@ pub fn script<F: Future>(coroutine: F, steps: &[Step<'_>]) -> F::Output {
     run(coroutine, steps).output
 }
 
-/// Runs `coroutine` against `steps`, then checks every step was asked,
-/// telling the bytes left unread.
+/// [`script`], returning the bytes left unread too.
 pub fn run<F: Future>(coroutine: F, steps: &[Step<'_>]) -> Run<F::Output> {
     let mut scripted = Scripted::new(steps);
     let output = scripted.pump(coroutine);

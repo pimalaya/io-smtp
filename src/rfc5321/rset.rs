@@ -1,6 +1,8 @@
-//! SMTP RSET coroutine; aborts the current mail transaction.
+//! # SMTP RSET (RFC 5321 §4.1.1.5)
 //!
-//! # Example
+//! Aborts the current mail transaction.
+//!
+//! ## Example
 //!
 //! ```rust,no_run
 //! use std::{
@@ -20,7 +22,7 @@
 //!     pump::{Pump, PumpState},
 //! };
 //!
-//! // Ready stream needed (TCP-connected, TLS-negociated, SMTP-handshaked)
+//! // A connected stream, TLS done, session open
 //! let mut stream = TcpStream::connect("localhost:25").unwrap();
 //!
 //! let coroutine = pin!(smtp_rset(Io::<Smtp>::new(), Handle(0)));
@@ -50,6 +52,7 @@
 //! output.unwrap();
 //! ```
 
+use io_free::{io::Io, net::Handle};
 use log::debug;
 
 use crate::{
@@ -57,7 +60,6 @@ use crate::{
     rfc5321::reply_code::SmtpReplyCode,
     send::{SmtpCommandError, smtp_command_reply, smtp_command_send},
 };
-use io_free::{io::Io, net::Handle};
 
 /// Sends `RSET`, aborting the current mail transaction.
 pub async fn smtp_rset<V: SmtpIo>(io: Io<V>, handle: Handle) -> Result<(), SmtpCommandError> {

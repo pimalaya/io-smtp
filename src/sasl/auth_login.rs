@@ -1,14 +1,12 @@
-//! SMTP SASL LOGIN coroutine (legacy two-prompt mechanism,
-//! pre-IETF). Prefer [`smtp_auth_plain`] or [`smtp_auth_scram_sha256`] when
-//! the server supports them.
+//! # AUTH LOGIN
 //!
-//! The mechanism itself lives in io-sasl: this coroutine holds the SMTP
-//! half of the exchange, the `AUTH LOGIN` command, the two 334
-//! challenges, the final reply and the capability refresh, and asks
-//! [`SaslLogin`] what each prompt is answered with. Nothing here knows
-//! that the username comes before the password.
+//! The legacy LOGIN mechanism over AUTH, the server prompting for the username
+//! then the password. Prefer [`smtp_auth_plain`] or [`smtp_auth_scram_sha256`].
 //!
-//! Background: <https://datatracker.ietf.org/doc/html/draft-murchison-sasl-login>
+//! [`SaslLogin`] from io-sasl answers each prompt: nothing here knows that the
+//! username comes first.
+//!
+//! Refs: <https://datatracker.ietf.org/doc/html/draft-murchison-sasl-login>
 //!
 //! [`smtp_auth_plain`]: crate::sasl::auth_plain::smtp_auth_plain
 //! [`smtp_auth_scram_sha256`]: crate::rfc7677::auth_scram_sha_256::smtp_auth_scram_sha256
@@ -36,7 +34,7 @@
 //!     pump::{Pump, PumpState},
 //! };
 //!
-//! // Ready stream needed (TCP-connected, TLS-negociated, EHLO consumed)
+//! // A ready stream: connected, TLS negotiated, EHLO done.
 //! let mut stream = TcpStream::connect("localhost:25").unwrap();
 //!
 //! let password = SecretString::from("secret".to_string());
@@ -79,6 +77,7 @@ use alloc::{
     vec::Vec,
 };
 
+use io_free::{io::Io, net::Handle};
 use io_sasl::{
     coroutine::SaslArg,
     login::{SaslLogin, SaslLoginCreds, SaslLoginError},
@@ -101,23 +100,11 @@ use crate::{
     },
     send::{SmtpCommandSendError, smtp_command_send},
 };
-use io_free::{io::Io, net::Handle};
 
-/// The SASL mechanism name as it appears on the wire.
+/// The mechanism name, as on the wire.
 pub const LOGIN: &str = "LOGIN";
 
-/// Options for [`smtp_auth_login`].
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct SmtpAuthLoginOptions {
-    /// Ignored (LOGIN has no SASL-IR variant); kept for option
-    /// surface parity with the other SASL coroutines.
-    pub initial_request: bool,
-    /// Whether to refresh capabilities with an `EHLO` after a successful auth.
-    /// Disabled by default because the mechanism does not add a security layer.
-    pub ensure_capabilities: bool,
-}
-
-/// Failure causes during the SMTP AUTH LOGIN exchange.
+/// The failure of [`smtp_auth_login`].
 #[derive(Debug)]
 pub enum SmtpAuthLoginError {
     /// The server rejected the authentication.
@@ -133,13 +120,12 @@ pub enum SmtpAuthLoginError {
     Challenge(SmtpAuthChallengeError),
     /// The mechanism refused the exchange.
     ///
-    /// A prompt arriving once LOGIN has nothing left to say lands here
-    /// rather than in a framing error of this crate's, only the
-    /// mechanism knowing how many prompts it answers.
+    /// A prompt arriving once LOGIN has nothing left to say lands here: only
+    /// the mechanism knows how many prompts it answers.
     Mechanism(SaslLoginError),
     /// The underlying command exchange failed.
     Send(SmtpCommandSendError),
-    /// The post-authentication capability refresh failed.
+    /// The capability refresh after success failed.
     Ehlo(SmtpEhloError),
 }
 
@@ -196,14 +182,18 @@ impl From<SmtpEhloError> for SmtpAuthLoginError {
     }
 }
 
-/// Authenticates with `AUTH LOGIN`, the legacy mechanism: the server
-/// prompts for the username, then for the password.
-///
-/// Prefer [`smtp_auth_plain`] or [`smtp_auth_scram_sha256`] when the server
-/// supports them.
-///
-/// [`smtp_auth_plain`]: crate::sasl::auth_plain::smtp_auth_plain
-/// [`smtp_auth_scram_sha256`]: crate::rfc7677::auth_scram_sha_256::smtp_auth_scram_sha256
+/// Options of [`smtp_auth_login`].
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SmtpAuthLoginOptions {
+    /// Ignored, LOGIN having no SASL-IR: kept for parity with the others.
+    pub initial_request: bool,
+    /// Refreshes the capabilities with an EHLO after success.
+    ///
+    /// Off by default: LOGIN adds no security layer.
+    pub ensure_capabilities: bool,
+}
+
+/// Authenticates with AUTH LOGIN.
 pub async fn smtp_auth_login<V: SmtpIo>(
     io: Io<V>,
     handle: Handle,

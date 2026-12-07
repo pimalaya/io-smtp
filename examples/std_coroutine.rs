@@ -1,9 +1,7 @@
-//! Blocking, rustls-only example: open a TCP+TLS connection by hand,
-//! drive [`smtp_greeting_get`] with a [`Pump`], print the server's greeting.
-//! No io-smtp features required.
+//! # Std coroutine
 //!
-//! The host owns the socket and the read buffer; the coroutine yields
-//! requests and parses the reply in place.
+//! Opens TCP and rustls by hand, pumps [`smtp_greeting_get`] with a [`Pump`]
+//! and prints the greeting: the host owns the socket and the read buffer.
 //!
 //! Run with: `HOST=smtp.example.org cargo run --example std_coroutine`
 

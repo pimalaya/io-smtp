@@ -26,8 +26,7 @@ mod authenticate {
 
     const IO: Io<Smtp> = Io::new();
 
-    /// The credentials pick the mechanism, its coroutine writing the
-    /// command with the initial response inline.
+    /// The credentials pick the mechanism, the initial response inline.
     #[test]
     fn plain_credentials_run_auth_plain() {
         let domain = SmtpEhloDomain::try_from("example.com").unwrap();
@@ -237,8 +236,7 @@ mod auth_anonymous {
         assert_eq!(message, "anonymous disallowed");
     }
 
-    /// A challenge, which ANONYMOUS has nothing left to answer once its
-    /// trace went inline.
+    /// ANONYMOUS has nothing left to answer once its trace went inline.
     #[test]
     fn ir_extra_challenge_is_cancelled_with_the_mechanism_error() {
         let steps = [
@@ -266,8 +264,7 @@ mod auth_anonymous {
         ));
     }
 
-    /// Without an initial response, a server accepting before asking for
-    /// the trace never saw what it claims to accept.
+    /// A success before the trace was asked accepts what the server never saw.
     #[test]
     fn non_ir_success_before_the_trace_returns_expected_continuation_error() {
         let opts = SmtpAuthAnonymousOptions {
@@ -377,8 +374,7 @@ mod auth_login {
         assert_eq!(code, 504);
     }
 
-    /// The password was never asked for, so the server authenticated on
-    /// a username alone.
+    /// The password was never asked: the server took a username alone.
     #[test]
     fn success_before_password_returns_expected_continuation_error() {
         let steps = [
@@ -437,8 +433,9 @@ mod auth_login {
         assert_eq!(code, 334);
     }
 
-    /// A cancellation never answered leaves the stream out of step, so
-    /// the exchange fails with the failure of the cancellation.
+    /// A cancellation never answered puts the stream out of step.
+    ///
+    /// The exchange fails with the failure of the cancellation.
     #[test]
     fn third_prompt_cancelled_without_a_reply_returns_send_error() {
         let steps = [
@@ -558,11 +555,10 @@ mod auth_plain {
         assert_eq!(message, "wrong password");
     }
 
-    /// A challenge, which PLAIN has nothing left to answer once its
-    /// credentials went inline. The refusal is the mechanism's, this
-    /// crate having no way to know how many messages a mechanism
-    /// exchanges. The last reply is the connection dying under the
-    /// cancellation.
+    /// PLAIN has nothing left to answer once its credentials went inline.
+    ///
+    /// The refusal is the mechanism's: this crate cannot know how many
+    /// messages a mechanism exchanges. The last reply is the connection dying.
     #[test]
     fn ir_extra_challenge_is_cancelled_with_the_mechanism_error() {
         for reply in [b"501 5.7.0 cancelled\r\n".as_slice(), b"235 ok\r\n", b""] {
@@ -605,8 +601,7 @@ mod auth_plain {
         run(&password(), &NON_IR_OPTS, &steps).unwrap();
     }
 
-    /// Nothing was inlined, so a server accepting here never asked for
-    /// what it claims to have authenticated.
+    /// Nothing was inlined: a success here accepts what was never asked.
     #[test]
     fn non_ir_success_before_credentials_returns_expected_continuation_error() {
         let steps = [Write(NON_IR), Read(b"235 OK\r\n")];
@@ -641,8 +636,7 @@ mod auth_xoauth2 {
 
     use crate::scripted::{HANDLE, Step, Step::*, script};
 
-    /// `user=alice@example.com^Aauth=Bearer ya29.tokenvalue^A^A`, base64
-    /// encoded.
+    /// `user=alice@example.com^Aauth=Bearer ya29.tokenvalue^A^A` in base64.
     const IR: &[u8] = b"AUTH XOAUTH2 \
         dXNlcj1hbGljZUBleGFtcGxlLmNvbQFhdXRoPUJlYXJlciB5YTI5LnRva2VudmFsdWUBAQ==\r\n";
 
@@ -677,8 +671,7 @@ mod auth_xoauth2 {
         run(&opts, &steps).unwrap();
     }
 
-    /// The JSON is read and acknowledged by the mechanism, which hands it
-    /// back once the server ends the exchange.
+    /// The mechanism acknowledges the JSON, returned once the exchange ends.
     #[test]
     fn error_detail_returns_rejected_with_error() {
         let steps = [
@@ -737,8 +730,7 @@ mod auth_xoauth2 {
         ));
     }
 
-    /// Without an initial response, a server accepting before asking for
-    /// the token never saw what it claims to accept.
+    /// A success before the token was asked accepts what the server never saw.
     #[test]
     fn non_ir_success_before_the_token_returns_expected_continuation_error() {
         let opts = SmtpAuthXoauth2Options {
@@ -768,8 +760,7 @@ mod auth_oauthbearer {
 
     use crate::scripted::{HANDLE, Step, Step::*, script};
 
-    /// The GS2 header, then the host, port and token key-value pairs,
-    /// each ended by `%x01`, the whole ended by another.
+    /// GS2 header, host, port and token pairs, each and all ended by `%x01`.
     const GS2: &str = "n,a=alice@example.com,\
         \x01host=smtp.example.com\x01port=587\x01auth=Bearer ya29.tokenvalue\x01\x01";
 
@@ -829,9 +820,9 @@ mod auth_oauthbearer {
         run(&SmtpAuthOauthbearerOptions::default(), &steps).unwrap();
     }
 
-    /// The JSON is read and acknowledged by the mechanism, which hands it
-    /// back once the server ends the exchange. The acknowledgement is the
-    /// single `%x01` of RFC 7628 section 3.2.3, base64 encoded.
+    /// The mechanism acknowledges the JSON, returned once the exchange ends.
+    ///
+    /// The acknowledgement is the single `%x01` of RFC 7628 §3.2.3, in base64.
     #[test]
     fn error_detail_returns_rejected_with_error() {
         let ir = ir();
@@ -894,8 +885,7 @@ mod auth_oauthbearer {
         ));
     }
 
-    /// Without an initial response, a server accepting before asking for
-    /// the token never saw what it claims to accept.
+    /// A success before the token was asked accepts what the server never saw.
     #[test]
     fn non_ir_success_before_the_token_returns_expected_continuation_error() {
         let opts = SmtpAuthOauthbearerOptions {
@@ -993,9 +983,9 @@ mod auth_scram_sha_256 {
         assert!(!SmtpAuthScramSha256Options::default().ensure_capabilities);
     }
 
-    /// The server proves itself in a last challenge, which the client
-    /// answers with an empty response before the success reply, whose
-    /// text decodes as base64 or not.
+    /// The server proves itself in a last challenge, answered empty.
+    ///
+    /// The success reply follows, its text base64 or not.
     #[test]
     fn success_with_server_final_in_a_challenge_returns_ok() {
         let replies: [&[u8]; 3] = [
@@ -1017,8 +1007,7 @@ mod auth_scram_sha_256 {
         }
     }
 
-    /// RFC 4954 section 4 also lets the server prove itself in the
-    /// success reply, behind its enhanced status code.
+    /// RFC 4954 §4: the proof may sit in the success reply, after its status.
     #[test]
     fn success_with_server_final_in_the_success_reply_returns_ok() {
         let ex = Exchange::new();
@@ -1030,9 +1019,9 @@ mod auth_scram_sha_256 {
         run(&SmtpAuthScramSha256Options::default(), &steps).unwrap();
     }
 
-    /// A success reply arriving in place of the server-final-message ends
-    /// the exchange with the server signature unchecked, which the
-    /// mechanism refuses: it never reads as a success.
+    /// A success instead of the server-final-message leaves it unchecked.
+    ///
+    /// The mechanism refuses that: it never reads as a success.
     #[test]
     fn success_without_server_final_returns_mechanism_error() {
         let ex = Exchange::new();
@@ -1190,7 +1179,8 @@ mod auth_scram_sha_256 {
         format!("r={client_nonce}ServerExtra,s={SALT_B64},i={ITERATIONS}")
     }
 
-    /// ClientProof = ClientKey XOR HMAC(H(ClientKey), AuthMessage), where
+    /// ClientProof = ClientKey XOR HMAC(H(ClientKey), AuthMessage).
+    ///
     /// ClientKey = HMAC(SaltedPassword, "Client Key").
     fn client_final(client_first: &str, server_first: &str) -> String {
         let nonce = server_first
@@ -1212,8 +1202,9 @@ mod auth_scram_sha_256 {
         format!("{client_final_without_proof},p={}", encode(proof))
     }
 
-    /// ServerSignature = HMAC(ServerKey, AuthMessage), where ServerKey =
-    /// HMAC(SaltedPassword, "Server Key").
+    /// ServerSignature = HMAC(ServerKey, AuthMessage).
+    ///
+    /// ServerKey = HMAC(SaltedPassword, "Server Key").
     fn server_final(client_first: &str, server_first: &str, client_final: &str) -> String {
         let client_final_without_proof = client_final
             .rsplit_once(",p=")
@@ -1262,9 +1253,9 @@ mod auth_scram_sha_256 {
         decoded
     }
 
-    /// A server answering the client-first message with 235 proved
-    /// nothing: the mechanism refuses it as unverified, not as a plain
-    /// rejection.
+    /// A 235 to the client-first-message proves nothing.
+    ///
+    /// The mechanism refuses it as unverified, not as a plain rejection.
     #[test]
     fn success_to_the_client_first_returns_mechanism_error() {
         let ex = Exchange::new();

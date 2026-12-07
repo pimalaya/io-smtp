@@ -1,6 +1,7 @@
-//! The bytes of a reply reach the trace log once each, however many reads
-//! they take: tracing the whole unread view at every read logs a reply of
-//! n bytes read in pieces of k bytes about n²/2k times, quadratic.
+//! # Reply tracing
+//!
+//! Each byte of a reply reaches the trace log once, however many reads it
+//! takes: tracing the whole view at every read would be quadratic.
 
 #![cfg(feature = "client")]
 
@@ -21,7 +22,11 @@ use io_smtp::{
     rfc3207::starttls::smtp_start_tls,
     rfc5321::noop::smtp_noop,
 };
-use log::{LevelFilter, Log, Metadata, Record};
+use log::{LevelFilter, Log, Metadata, Record, set_logger, set_max_level};
+
+static CAPTURE: Capture = Capture(Mutex::new(Vec::new()));
+static INIT: Once = Once::new();
+static SERIAL: Mutex<()> = Mutex::new(());
 
 /// Keeps what follows `bytes: ` in the records of io-smtp.
 struct Capture(Mutex<Vec<String>>);
@@ -46,16 +51,11 @@ impl Log for Capture {
     fn flush(&self) {}
 }
 
-static CAPTURE: Capture = Capture(Mutex::new(Vec::new()));
-static INIT: Once = Once::new();
-static SERIAL: Mutex<()> = Mutex::new(());
-
-/// Runs `coroutine` against `reply` served `piece` bytes per read, and
-/// returns what the read paths traced, joined.
+/// What `coroutine` traces when `reply` comes in reads of `piece` bytes.
 fn traced<F: Future>(coroutine: F, reply: &[u8], piece: usize) -> String {
     INIT.call_once(|| {
-        log::set_logger(&CAPTURE).unwrap();
-        log::set_max_level(LevelFilter::Trace);
+        set_logger(&CAPTURE).unwrap();
+        set_max_level(LevelFilter::Trace);
     });
 
     CAPTURE.0.lock().unwrap().clear();

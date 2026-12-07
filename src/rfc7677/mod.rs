@@ -1,8 +1,6 @@
-//! RFC 7677: SCRAM-SHA-256 and SCRAM-SHA-256-PLUS SASL Mechanisms.
+//! # RFC 7677: SCRAM-SHA-256
 //!
-//! Provides the SCRAM-SHA-256 SASL mechanism, a salted
-//! challenge-response authentication verifying the server signature.
-//! The whole module is gated behind the scram cargo feature at the
-//! crate root.
+//! The SCRAM-SHA-256 mechanism, a salted challenge-response that also checks
+//! the server signature. Behind the `scram` feature.
 
 pub mod auth_scram_sha_256;

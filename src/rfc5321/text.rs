@@ -21,27 +21,9 @@ use crate::rfc5321::syntax_error::SmtpSyntaxError;
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ToStatic)]
 pub struct SmtpText<'a>(pub(crate) Cow<'a, str>);
 
-/// Validates a text string, non-ASCII characters included since any text
-/// must be acceptable (RFC 5321 §4.2): no line break, so it cannot smuggle
-/// a second reply line.
-impl<'a> TryFrom<&'a str> for SmtpText<'a> {
-    type Error = SmtpSyntaxError;
-
-    fn try_from(s: &'a str) -> Result<Self, Self::Error> {
-        let text = |b: u8| matches!(b, 0x09 | 0x20..=0x7e | 0x80..=0xff);
-
-        if !s.is_empty() && s.bytes().all(text) {
-            Ok(Self(Cow::Borrowed(s)))
-        } else {
-            Err(SmtpSyntaxError::Text)
-        }
-    }
-}
-
 #[cfg(feature = "client")]
 impl<'a> SmtpText<'a> {
-    /// Splits the first line of a greeting or of an EHLO response
-    /// into the name the server gives itself and the text after it.
+    /// Splits a greeting or EHLO first line into the server name and the text.
     pub(crate) fn split_identity(self) -> (Self, Option<Self>) {
         let (identity, text) = match self.0 {
             Cow::Borrowed(line) => match line.split_once(' ') {
@@ -58,6 +40,23 @@ impl<'a> SmtpText<'a> {
 
         let text = Some(Self(text)).filter(|text| !text.0.is_empty());
         (Self(identity), text)
+    }
+}
+
+/// Validates a text string: no line break, so no smuggled second reply line.
+///
+/// Non-ASCII bytes pass, since any text must be acceptable (RFC 5321 §4.2).
+impl<'a> TryFrom<&'a str> for SmtpText<'a> {
+    type Error = SmtpSyntaxError;
+
+    fn try_from(s: &'a str) -> Result<Self, Self::Error> {
+        let text = |b: u8| matches!(b, 0x09 | 0x20..=0x7e | 0x80..=0xff);
+
+        if !s.is_empty() && s.bytes().all(text) {
+            Ok(Self(Cow::Borrowed(s)))
+        } else {
+            Err(SmtpSyntaxError::Text)
+        }
     }
 }
 

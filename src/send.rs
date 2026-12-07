@@ -1,16 +1,17 @@
-//! Base coroutine that every higher-level SMTP coroutine delegates
-//! to: writes a command, reads the reply in the host's buffer up to its
-//! last line, and feeds it through [`SmtpResponse::parse`].
+//! # Command send
 //!
-//! A command with no failure of its own (HELO, MAIL FROM, RCPT TO, NOOP,
-//! RSET, QUIT) fails with [`SmtpCommandError`], which names it and holds
-//! either the reply that refused it, or the exchange that failed.
+//! The coroutine every SMTP command goes through: write the command, read its
+//! reply in the host's buffer, parse it.
 
 use core::{error::Error, fmt, future::Future};
 
 use alloc::{borrow::Cow, string::String};
 
 use bounded_static::IntoBoundedStatic;
+use io_free::{
+    io::Io,
+    net::{Handle, NetError},
+};
 use log::{debug, trace};
 
 use crate::{
@@ -20,21 +21,16 @@ use crate::{
         response::{SmtpResponse, SmtpResponseParseError, escape_byte_string},
     },
 };
-use io_free::{
-    io::Io,
-    net::{Handle, NetError},
-};
 
-/// Maximum size in bytes of a reply, all its lines included: 64 KiB.
+/// Most bytes a reply may take, all its lines included: 64 KiB.
 ///
-/// A reply line holds 512 bytes at most (RFC 5321 §4.5.3.1.5), so this
-/// leaves room for the longest EHLO response while a server never ending
-/// its reply cannot exhaust memory.
+/// A line holds 512 bytes at most (RFC 5321 §4.5.3.1.5): room for the longest
+/// EHLO response, while a reply that never ends cannot exhaust memory.
 ///
 /// Refs: <https://datatracker.ietf.org/doc/html/rfc5321#section-4.5.3.1.5>
 pub const SMTP_MAX_REPLY_LEN: usize = 64 * 1024;
 
-/// Failure causes raised by [`smtp_command_send`].
+/// The failure of [`smtp_command_send`].
 #[derive(Clone, Debug)]
 pub enum SmtpCommandSendError {
     /// The stream reached EOF before a complete reply arrived.
@@ -45,6 +41,16 @@ pub enum SmtpCommandSendError {
     ParseResponse(SmtpResponseParseError),
     /// The host failed a network request.
     Net(NetError),
+}
+
+impl SmtpCommandSendError {
+    /// Turns the failure of a read into an SMTP one, EOF included.
+    pub(crate) fn read(err: NetError) -> Self {
+        match err {
+            NetError::Eof => Self::Eof,
+            err => Self::Net(err),
+        }
+    }
 }
 
 impl fmt::Display for SmtpCommandSendError {
@@ -74,24 +80,13 @@ impl From<NetError> for SmtpCommandSendError {
     }
 }
 
-impl SmtpCommandSendError {
-    /// Turns the failure of a read into an SMTP one, EOF included.
-    pub(crate) fn read(err: NetError) -> Self {
-        match err {
-            NetError::Eof => Self::Eof,
-            err => Self::Net(err),
-        }
-    }
-}
-
-/// The failure of a command: which one, and how it failed.
+/// A failed command: which one, and how.
 ///
-/// It is the error of every command with no failure of its own, and what
-/// a message send holds for its MAIL FROM and RCPT TO steps.
+/// The error of every command with no failure of its own, and of the MAIL FROM
+/// and RCPT TO steps of a message send.
 #[derive(Clone, Debug)]
 pub struct SmtpCommandError {
-    /// The command as its failure names it, such as `MAIL FROM`: a label
-    /// for the message, not a key to match on.
+    /// The command as its failure names it (`MAIL FROM`): a label, not a key.
     pub command: &'static str,
     /// How the command failed.
     pub failure: SmtpCommandFailure,
@@ -135,9 +130,8 @@ pub enum SmtpCommandFailure {
 
 /// Writes one SMTP command and parses its reply.
 ///
-/// A command built in a `Vec` reaches the host without a copy; a borrowed
-/// one, such as `b"RSET\r\n"`, is copied once into the buffer the host
-/// takes.
+/// A command built in a `Vec` reaches the host without a copy, a borrowed one
+/// (`b"RSET\r\n"`) is copied once.
 pub fn smtp_command_send<'a, V: SmtpIo>(
     io: Io<V>,
     handle: Handle,
@@ -146,8 +140,7 @@ pub fn smtp_command_send<'a, V: SmtpIo>(
     command_send(io, handle, command.into())
 }
 
-/// The body of [`smtp_command_send`], one future whatever the type of the
-/// command given.
+/// The body of [`smtp_command_send`], one future for every command type.
 async fn command_send<V: SmtpIo>(
     io: Io<V>,
     handle: Handle,
@@ -157,8 +150,7 @@ async fn command_send<V: SmtpIo>(
     reply_read(io, handle).await
 }
 
-/// The reply of `command` when its code is one of `accepted`, the failure
-/// of the command otherwise: its exchange that failed, or its rejection.
+/// The reply when its code is in `accepted`, the command's failure otherwise.
 pub(crate) fn smtp_command_reply(
     command: &'static str,
     reply: Result<SmtpResponse<'static>, SmtpCommandSendError>,
@@ -193,14 +185,9 @@ async fn reply_read<V: SmtpIo>(
 
 /// Reads one reply in the host's buffer and parses it.
 ///
-/// Only the bytes up to the end of the first complete reply are consumed
-/// and parsed, [`SMTP_MAX_REPLY_LEN`] bounding that reply alone. The
-/// bytes past it stay unread in the host's buffer for the next reader,
-/// so a reply ends the same whatever reads the server's bytes came in.
-///
-/// Each byte reaches the trace log once and is searched once, however
-/// many reads the reply takes: the closure sees the whole unread view
-/// after every read, and resumes where its last search stopped.
+/// Consumes the first complete reply only, bounded by [`SMTP_MAX_REPLY_LEN`]:
+/// the bytes past it stay for the next reader, so a reply ends the same
+/// however the server's bytes are split. Each byte is traced and searched once.
 pub(crate) async fn response_read<V: SmtpIo>(
     io: Io<V>,
     handle: Handle,
@@ -239,12 +226,9 @@ pub(crate) async fn response_read<V: SmtpIo>(
 
 /// The search for the end of the first reply, resumed across reads.
 ///
-/// A reply ends at the first line whose fourth byte is a space, or that is
-/// the code alone (RFC 5321 §4.2.1); a hyphen continues it. Anything past
-/// that line arrived early: the server does not know the next command yet.
-///
-/// The search keeps where it stopped, so a reply arriving in k reads of a
-/// buffer growing from the same start costs its length, not k times it.
+/// A reply ends at the first line whose fourth byte is a space, or that is the
+/// code alone (RFC 5321 §4.2.1). Resumed, a reply arriving in k reads costs
+/// its length, not k times it.
 #[derive(Debug, Default)]
 struct ReplyEnd {
     /// Where the line being searched starts.
@@ -254,11 +238,9 @@ struct ReplyEnd {
 }
 
 impl ReplyEnd {
-    /// Returns the index just past the CRLF ending the first reply in
-    /// `buf`, or [`None`] while the reply is still incomplete.
+    /// The index past the first reply in `buf`, [`None`] while incomplete.
     ///
-    /// `buf` holds every byte of the previous call's, and maybe more after
-    /// them.
+    /// `buf` starts with every byte of the previous call's.
     fn find(&mut self, buf: &[u8]) -> Option<usize> {
         while let Some(rel) = buf[self.searched..].iter().position(|&b| b == b'\n') {
             let end = self.searched + rel + 1;
@@ -301,8 +283,7 @@ mod tests {
         None
     }
 
-    /// A seeded stream of reply-like bytes, each cut into seeded reads: at
-    /// every read, the resumed search finds what a fresh one finds.
+    /// Seeded streams of reply-like bytes, cut into seeded reads.
     #[test]
     fn a_resumed_search_matches_a_fresh_one_over_any_reads() {
         let mut state = 0x9e37_79b9_7f4a_7c15u64;

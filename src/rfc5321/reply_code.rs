@@ -10,13 +10,9 @@ use bounded_static_derive::ToStatic;
 use crate::rfc5321::syntax_error::SmtpSyntaxError;
 
 /// A 3-digit SMTP reply code.
-///
-/// Each digit carries independent meaning: `class` (1st digit) signals the
-/// broad outcome, `subject` (2nd digit) and `detail` (3rd digit) refine it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Ord, PartialOrd, Hash, ToStatic)]
 pub struct SmtpReplyCode {
-    /// First digit: 2 (positive completion), 3 (positive intermediate),
-    /// 4 (transient negative), or 5 (permanent negative).
+    /// First digit, the outcome: 2 and 3 positive, 4 transient, 5 permanent.
     pub class: u8,
     /// Second digit: 0–9.
     pub subject: u8,

@@ -1,3 +1,8 @@
+//! # Fastmail
+//!
+//! A live submission through Fastmail, ignored by default: set
+//! `FASTMAIL_EMAIL` and `FASTMAIL_APP_PASSWORD`, then pass `--ignored`.
+
 #![cfg(feature = "std")]
 
 mod common;
@@ -6,15 +11,6 @@ use std::env;
 
 use crate::common::{Auth, run_smtps};
 
-/// End-to-end test against the Fastmail SMTP submission service.
-///
-/// # Example
-///
-/// ```sh
-/// FASTMAIL_EMAIL=test@fastmail.com \
-/// FASTMAIL_APP_PASSWORD=xxx \
-/// cargo test --test fastmail -- --ignored
-/// ```
 #[test]
 #[ignore = "requires FASTMAIL_{EMAIL,APP_PASSWORD} env vars and --ignored"]
 fn fastmail() {

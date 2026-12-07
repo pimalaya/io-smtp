@@ -8,7 +8,6 @@
 //! module: reply codes, responses, paths, mailboxes, domains, parameters.
 
 pub mod address_literal;
-pub mod atom;
 #[cfg(feature = "client")]
 #[cfg_attr(docsrs, doc(cfg(feature = "client")))]
 pub mod data;

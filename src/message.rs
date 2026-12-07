@@ -1,7 +1,7 @@
-//! SMTP composite coroutine; chains MAIL FROM, one RCPT TO per
-//! recipient, then DATA.
+//! # Message send
 //!
-//! # Example
+//! The composite coroutine sending one message: MAIL FROM, one RCPT TO per
+//! recipient, then DATA.
 //!
 //! ```rust,no_run
 //! use std::{
@@ -22,7 +22,7 @@
 //!     pump::{Pump, PumpState},
 //! };
 //!
-//! // Ready stream needed (TCP-connected, TLS-negociated, AUTH consumed)
+//! // A ready stream: connected, TLS negotiated, authenticated
 //! let mut stream = TcpStream::connect("localhost:25").unwrap();
 //!
 //! let alice = SmtpMailbox::try_from("alice@example.org").unwrap();
@@ -72,6 +72,7 @@ use core::{error::Error, fmt};
 use alloc::{borrow::Cow, boxed::Box, string::String, vec::Vec};
 
 use bounded_static::IntoBoundedStatic;
+use io_free::{io::Io, net::Handle};
 use log::debug;
 use memchr::memchr2;
 
@@ -87,31 +88,26 @@ use crate::{
     },
     send::{SmtpCommandError, SmtpCommandFailure, SmtpCommandSendError},
 };
-use io_free::{io::Io, net::Handle};
+
+/// The reply code of a server closing the connection.
+pub(crate) const CLOSING: u16 = 421;
 
 const CR: u8 = b'\r';
 const LF: u8 = b'\n';
 const CRLF: &[u8] = b"\r\n";
 
-/// The reply code of a server closing the connection.
-pub(crate) const CLOSING: u16 = 421;
-
-/// Failure causes during the SMTP send composite coroutine.
+/// The failure of [`smtp_message_send`].
 ///
-/// The message reached nobody, except after
-/// [`SmtpDataError::Unconfirmed`], where it may have. When the server
-/// refused a recipient or the DATA command, RSET was sent first, so the
-/// connection is ready for another transaction, unless that RSET failed
-/// ([`ResetFailed`](Self::ResetFailed)); after any other failure, drop
-/// it.
+/// The message reached nobody, but after [`SmtpDataError::Unconfirmed`]. After
+/// a refused recipient or DATA, RSET was sent and the connection serves again,
+/// unless [`ResetFailed`](Self::ResetFailed); after anything else, drop it.
 #[derive(Debug)]
 pub enum SmtpMessageSendError {
     /// The MAIL FROM step failed.
     MailFrom(SmtpCommandError),
     /// A RCPT TO step failed.
     RcptTo {
-        /// The forward path of the recipient, boxed to keep the error
-        /// small.
+        /// The recipient's forward path, boxed to keep the error small.
         forward_path: Box<SmtpForwardPath<'static>>,
         /// What the step failed with.
         error: SmtpCommandError,
@@ -120,8 +116,7 @@ pub enum SmtpMessageSendError {
     NoRecipient(Vec<SmtpMessageSendRefusal>),
     /// The DATA step failed.
     Data(SmtpDataError),
-    /// The transaction was aborted after `failure`, and the RSET was not
-    /// written, or its reply not read whole: the stream is out of step.
+    /// The transaction aborted, then its RSET failed: the stream out of step.
     ResetFailed {
         /// Why the transaction was aborted.
         failure: Box<SmtpMessageSendError>,
@@ -176,34 +171,21 @@ pub struct SmtpMessageSendRefusal {
 /// Options for [`smtp_message_send`].
 #[derive(Clone, Debug, Default)]
 pub struct SmtpMessageSendOptions {
-    /// Transmit the `Bcc` and `Resent-Bcc` fields instead of removing
-    /// them (RFC 5322 3.6.3, 3.6.6).
+    /// Keeps the `Bcc` and `Resent-Bcc` fields (RFC 5322 3.6.3, 3.6.6).
     pub keep_bcc: bool,
-    /// ESMTP parameters of the MAIL FROM command (RFC 5321 4.1.1.2), such
-    /// as the DSN `RET` and `ENVID` (RFC 3461 4.3, 4.4).
+    /// ESMTP parameters of MAIL FROM, such as DSN `RET` and `ENVID` (RFC 3461).
     pub mail_parameters: Vec<SmtpParameter<'static>>,
-    /// ESMTP parameters of every RCPT TO command (RFC 5321 4.1.1.3), such
-    /// as the DSN `NOTIFY` (RFC 3461 4.1).
+    /// ESMTP parameters of every RCPT TO, such as DSN `NOTIFY` (RFC 3461).
     pub rcpt_parameters: Vec<SmtpParameter<'static>>,
-    /// Send to the recipients the server accepts when it refuses others,
-    /// instead of sending to none.
+    /// Sends to the accepted recipients when others are refused, not to none.
     pub skip_refused_recipients: bool,
 }
 
-/// Sends `message` (headers plus body): `MAIL FROM`, one `RCPT TO` per
-/// recipient, then `DATA`.
+/// Sends `message`, header and body: MAIL FROM, each RCPT TO, then DATA.
 ///
-/// It submits a message rather than relaying one: unless told to keep
-/// them, the `Bcc` and `Resent-Bcc` fields are removed from the
-/// transmitted header section, so the blind recipients reached through
-/// the forward paths stay hidden. The message is copied only then.
-///
-/// One refused recipient fails the whole send, naming it, unless
-/// [`SmtpMessageSendOptions::skip_refused_recipients`] is set: the
-/// refused recipients are then returned once the others got the
-/// message. When the server refused a recipient or the DATA command,
-/// `RSET` is sent before failing, whatever it answers; an RSET whose reply
-/// never comes whole fails with [`SmtpMessageSendError::ResetFailed`].
+/// It submits rather than relays: unless kept, `Bcc` and `Resent-Bcc` leave
+/// the header so blind recipients stay blind, the message copied only then.
+/// One refused recipient fails the send, unless the options skip refusals.
 pub async fn smtp_message_send<V: SmtpIo>(
     io: Io<V>,
     handle: Handle,
@@ -280,12 +262,10 @@ pub async fn smtp_message_send<V: SmtpIo>(
     }
 }
 
-/// Closes the transaction with `RSET` when `reset`, then fails with
-/// `error`, whether the server accepted the RSET or refused it.
+/// Sends `RSET` when `reset`, then fails with `error`, whatever RSET answers.
 ///
-/// An RSET not written, or whose reply was not read whole, gives back
-/// [`SmtpMessageSendError::ResetFailed`] around `error`: the stream is out
-/// of step.
+/// An RSET not written, or not read whole, wraps `error` in
+/// [`SmtpMessageSendError::ResetFailed`]: the stream is out of step.
 async fn abort<V: SmtpIo>(
     io: Io<V>,
     handle: Handle,
@@ -309,11 +289,10 @@ async fn abort<V: SmtpIo>(
     }
 }
 
-/// Removes every `Bcc` and `Resent-Bcc` field, folded lines included,
-/// from the header section of `message`, leaving the body untouched.
+/// Removes the `Bcc` and `Resent-Bcc` fields, folded lines included.
 ///
-/// A line ends where `DATA` ends it: at CRLF, a bare CR or a bare LF.
-/// `message` is returned as is when it carries no such field.
+/// A line ends where `DATA` ends it: CRLF, bare CR or bare LF. The body stays,
+/// and a message without such a field comes back borrowed.
 fn strip_bcc(message: &[u8]) -> Cow<'_, [u8]> {
     let mut out = Vec::new();
     // NOTE: message[..copied] is in out already, once a field was stripped.
@@ -368,8 +347,9 @@ fn strip_bcc(message: &[u8]) -> Cow<'_, [u8]> {
     Cow::Owned(out)
 }
 
-/// Whether a header line opens a `Bcc` or `Resent-Bcc` field, allowing
-/// the obsolete whitespace before the colon (RFC 5322 4.5.3).
+/// Whether a header line opens a `Bcc` or `Resent-Bcc` field.
+///
+/// The obsolete whitespace before the colon counts too (RFC 5322 4.5.3).
 fn is_bcc(line: &[u8]) -> bool {
     line.iter()
         .position(|&byte| byte == b':')
@@ -422,9 +402,9 @@ mod tests {
         );
     }
 
-    /// Every short message made of field names, blanks and line endings:
-    /// what `DATA` transmits is what it would transmit with the blind
-    /// fields kept, less every line of theirs and nothing else.
+    /// Every short message of field names, blanks and line endings.
+    ///
+    /// DATA sends it as with the blind fields kept, less their lines alone.
     #[test]
     fn matches_a_line_by_line_removal() {
         let alphabet: [&[u8]; 7] = [b"Bcc:", b"Resent-Bcc:", b"To:", b"x", b" ", b"\r", b"\n"];
@@ -453,8 +433,7 @@ mod tests {
         SmtpDataPieces::new(message).collect::<Vec<_>>().concat()
     }
 
-    /// A `DATA` payload without the lines of its blind fields, an empty
-    /// message being transmitted as one empty line.
+    /// A `DATA` payload less its blind fields, an empty message as one line.
     fn line_by_line(payload: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
         let mut in_header = true;

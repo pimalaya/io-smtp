@@ -1,7 +1,8 @@
-//! The io-pim backend against a local server on the loopback, as an
-//! application runs it: its own vocabulary, secret sources and enum of
-//! backends, and a host answering the network with pimalaya-stream's
-//! `NetHost`, the program runs and the random bytes from a script.
+//! # io-pim backend
+//!
+//! The io-pim backend against a loopback server, as an application runs it:
+//! its own vocabulary, secret sources and backend enum, the network answered
+//! by pimalaya-stream's `NetHost`, programs and random bytes by a script.
 
 #![cfg(all(feature = "pim", feature = "std"))]
 
@@ -57,6 +58,8 @@ use pimalaya_stream::{net::NetHost, proxy::Proxy, tls::Tls};
 #[cfg(feature = "scram")]
 use secrecy::SecretString;
 
+const PASSWORD: &str = "s3cret";
+
 vocab! {
     App, AppYield, AppOutput {
         Net(group io_free::net_group),
@@ -80,8 +83,6 @@ pim_backend! {
     }
 }
 
-const PASSWORD: &str = "s3cret";
-
 /// How the local server behaves.
 #[derive(Clone, Copy, Default)]
 struct Script {
@@ -93,19 +94,16 @@ struct Script {
     mute_at_auth: bool,
     /// Close the first connection once its first message is queued.
     drop_after_first: bool,
-    /// Answer the first `MAIL FROM` of the first connection with 421,
-    /// then close it.
+    /// Answer the first connection's first `MAIL FROM` with 421, then close.
     closing_at_first_mail: bool,
-    /// End every SCRAM exchange on a server-final-message reporting this
-    /// error.
+    /// End every SCRAM exchange on a server-final-message with this error.
     scram_error: Option<&'static str>,
 }
 
 /// What the server received, one list of lines per connection.
 type Received = Arc<Mutex<Vec<Vec<String>>>>;
 
-/// Serves every connection on the loopback, each on its own thread,
-/// replying by the first word of each line.
+/// Serves each loopback connection on its own thread, replying by first word.
 fn serve(script: Script) -> (SocketAddr, Received) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -231,8 +229,7 @@ fn commands(received: &Received) -> Vec<Vec<String>> {
         .collect()
 }
 
-/// An SMTP backend of `addr` authenticating with PLAIN, its password
-/// printed by `pass` and kept in `memo`.
+/// A PLAIN backend of `addr`, its password printed by `pass`, kept in `memo`.
 fn backend(addr: SocketAddr, memo: &Arc<PimSecretMemo>) -> AppBackend {
     let sasl = SmtpPimSasl::Plain {
         authzid: None,
@@ -256,8 +253,7 @@ fn password(memo: &Arc<PimSecretMemo>) -> AppSecret {
     })
 }
 
-/// An SMTP backend of `addr` authenticating with SCRAM-SHA-256, its
-/// password printed by `pass` and kept in `memo`.
+/// A SCRAM-SHA-256 backend of `addr`, its password from `pass`, in `memo`.
 #[cfg(feature = "scram")]
 fn scram_backend(addr: SocketAddr, memo: &Arc<PimSecretMemo>) -> AppBackend {
     let sasl = SmtpPimSasl::ScramSha256 {
@@ -294,9 +290,10 @@ fn message(n: usize, body: &[u8]) -> PimMailSendParams<'_> {
     }
 }
 
-/// The host of one backend instance: its sockets, the read buffers they
-/// fill, the program runs, the streams it closed, what it answers a
-/// request of random bytes and how many each request asked.
+/// The host of one backend instance, counting what it is asked.
+///
+/// It answers each request of random bytes with `random`, its length kept in
+/// `randoms`.
 struct Host {
     net: NetHost,
     buffers: ReadBuffers,
@@ -318,9 +315,7 @@ impl Host {
         }
     }
 
-    /// Runs `coroutine`, answering its network requests, printing the
-    /// password for each program run, and answering each request of
-    /// random bytes with `random`.
+    /// Runs `coroutine`, every program it runs printing the password.
     fn run<F: Future>(&mut self, coroutine: F) -> F::Output {
         let coroutine = pin!(coroutine);
         let mut pump = Pump::<App, _, _>::new(coroutine, &mut self.buffers);
@@ -421,8 +416,7 @@ fn a_session_the_server_dropped_is_reopened() {
     assert_eq!(host.runs, 1);
 }
 
-/// A server answering 421 is closing the connection: the submission
-/// fails, its session is not kept, and the next one opens another.
+/// A 421 fails the submission, and the next one opens another session.
 #[test]
 fn a_session_the_server_is_closing_is_not_kept() {
     let script = Script {
@@ -480,8 +474,7 @@ fn a_session_failing_to_start_closes_its_handle_and_forgets_the_password() {
     assert_eq!(commands(&received).len(), 2);
 }
 
-/// A connection ending in the middle of an authentication refuses no
-/// password: the memo keeps it, and the next session runs no program.
+/// The connection ends mid-authentication: the next session runs no program.
 #[test]
 fn an_authentication_cut_by_the_end_of_the_stream_keeps_the_password() {
     let script = Script {
@@ -512,8 +505,7 @@ fn an_authentication_cut_by_the_end_of_the_stream_keeps_the_password() {
     assert_eq!(commands(&received), [["EHLO", "AUTH"], ["EHLO", "AUTH"]]);
 }
 
-/// A server saying nothing to an authentication, the read timing out,
-/// refuses no password either.
+/// The server says nothing to an authentication, the read timing out.
 #[test]
 fn an_authentication_cut_by_a_timeout_keeps_the_password() {
     let script = Script {
@@ -545,9 +537,9 @@ fn an_authentication_cut_by_a_timeout_keeps_the_password() {
     assert_eq!(commands(&received).len(), 2);
 }
 
-/// How many times the password command ran over two submissions to a
-/// SCRAM server ending the exchange on a server-final-message reporting
-/// `error`, both failing in the mechanism with it.
+/// The password runs over two submissions failing on a SCRAM `error`.
+///
+/// The server ends each exchange on a server-final-message reporting it.
 #[cfg(feature = "scram")]
 fn scram_password_runs(error: &'static str) -> usize {
     let script = Script {
@@ -580,9 +572,9 @@ fn scram_password_runs(error: &'static str) -> usize {
     host.runs
 }
 
-/// A SCRAM server reporting `invalid-proof` or `unknown-user` in its
-/// server-final-message (RFC 5802 section 7) refuses the password: the
-/// memo forgets it, and the next session runs the program again.
+/// `invalid-proof` or `unknown-user` (RFC 5802 §7) refuses the password.
+///
+/// The next session runs the program again.
 #[cfg(feature = "scram")]
 #[test]
 fn a_scram_server_refusing_the_credentials_forgets_the_password() {
@@ -590,8 +582,7 @@ fn a_scram_server_refusing_the_credentials_forgets_the_password() {
     assert_eq!(scram_password_runs("unknown-user"), 2);
 }
 
-/// Another error of a SCRAM server says nothing of the password: the memo
-/// keeps it.
+/// Another SCRAM error says nothing of the password.
 #[cfg(feature = "scram")]
 #[test]
 fn another_scram_server_error_keeps_the_password() {
@@ -611,8 +602,7 @@ fn a_plain_submission_asks_no_random_bytes() {
     assert!(host.randoms.is_empty());
 }
 
-/// The client nonce of a SCRAM exchange is the 18 bytes the host drew,
-/// in base64: the client-first-message the server reads carries it.
+/// The client-first-message carries the 18 bytes the host drew, in base64.
 #[cfg(feature = "scram")]
 #[test]
 fn a_scram_nonce_is_the_random_bytes_of_the_host() {
@@ -641,9 +631,9 @@ fn a_scram_nonce_is_the_random_bytes_of_the_host() {
     );
 }
 
-/// A host without a source of random bytes fails the submission before
-/// the password is asked and before any connection, and no password the
-/// memo holds is forgotten.
+/// It fails before the password is asked and before any connection.
+///
+/// The password the memo holds is kept.
 #[cfg(feature = "scram")]
 #[test]
 fn a_scram_submission_fails_on_a_host_without_random_bytes() {
@@ -687,17 +677,16 @@ fn a_password_command_two_backends_name_runs_once() {
     assert_eq!(commands(&received).len(), 2);
 }
 
-/// An instance of the backend with its own host, since a session's
-/// stream is its host's.
+/// A backend instance with its own host, a session's stream being the host's.
 struct Hosted {
     backend: AppBackend,
     host: Host,
 }
 
-/// Sends `jobs` messages through a pool of at most `max` instances, as
-/// an application running jobs on threads would: one instance first,
-/// then as many as the pool gives, each thread pulling the next job from
-/// one queue.
+/// Sends `jobs` messages through a pool of at most `max` instances.
+///
+/// As an application running jobs on threads would: one instance first, then
+/// as many as the pool gives, each thread pulling from one queue.
 fn send_pooled(addr: SocketAddr, max: usize, jobs: usize) -> Vec<Result<usize, PimError>> {
     let memo = Arc::new(PimSecretMemo::default());
     let mut pool = PimPool::<Hosted>::new(max);

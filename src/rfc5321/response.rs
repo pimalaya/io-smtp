@@ -52,8 +52,7 @@ pub enum SmtpResponseExpected {
     ReplyCode,
     /// The hyphen continuing the reply, the space or CRLF ending it.
     Separator,
-    /// A text byte (HT, 0x20 to 0x7E, 0x80 and up) or the CRLF ending
-    /// the line.
+    /// A text byte (HT, 0x20 to 0x7E, 0x80 and up) or the line's CRLF.
     Text,
     /// The LF completing a CRLF.
     Crlf,
@@ -71,10 +70,9 @@ pub struct SmtpResponse<'a> {
 }
 
 impl SmtpResponse<'_> {
-    /// Returns true if `buf` contains a complete SMTP response.
+    /// Returns true if `buf` holds a complete response.
     ///
-    /// A response is complete when the last CRLF-terminated line has
-    /// `ddd SP` (not `ddd -`), or is the code alone, which clients must
+    /// Its last CRLF line is `ddd SP`, or the code alone, which clients must
     /// accept (RFC 5321 §4.2.1).
     ///
     /// Refs: <https://datatracker.ietf.org/doc/html/rfc5321#section-4.2.1>
@@ -102,8 +100,8 @@ impl SmtpResponse<'_> {
     /// Reply-code  = %x32-35 %x30-39 %x30-39
     /// ```
     ///
-    /// Text bytes from 0x80 are taken too, decoded as UTF-8 with
-    /// replacement characters (RFC 5321 §4.2). The code is the last line's.
+    /// Text bytes from 0x80 pass, decoded as lossy UTF-8 (RFC 5321 §4.2). The
+    /// code is the last line's.
     pub fn parse<'a>(buf: &'a [u8]) -> Result<SmtpResponse<'a>, SmtpResponseParseError> {
         let fail = |offset: usize, expected| SmtpResponseParseError {
             offset,
@@ -215,8 +213,7 @@ impl SmtpResponse<'_> {
     }
 }
 
-/// Converts bytes into a ready-to-be-printed form: one line of printable
-/// ASCII, so a peer's bytes can neither split nor forge a log line.
+/// Bytes as one line of printable ASCII: a peer cannot split or forge a log.
 pub(crate) fn escape_byte_string(bytes: impl AsRef<[u8]>) -> String {
     let bytes = bytes.as_ref();
 
@@ -248,8 +245,7 @@ mod tests {
 
     use crate::rfc5321::response::escape_byte_string;
 
-    /// Logged peer bytes never carry a raw control or non-ASCII byte, so a
-    /// trace line cannot be split or forged by the peer.
+    /// A peer cannot split or forge a trace line.
     #[test]
     fn escaped_bytes_print_as_one_line_of_ascii() {
         let every: Vec<u8> = (0..=255).collect();

@@ -1,7 +1,7 @@
-//! SMTP STARTTLS coroutine. RFC 3207 §4 forbids bytes past the `220`
-//! reply, so their presence is a STARTTLS-injection signal: the coroutine
-//! fails with [`SmtpStartTlsError::Injection`] and the upgrade must not
-//! happen.
+//! # STARTTLS
+//!
+//! The STARTTLS coroutine. RFC 3207 §4 forbids bytes past the 220 reply, so
+//! any of them fails it with [`SmtpStartTlsError::Injection`]: no upgrade.
 //!
 //! # Example
 //!
@@ -59,6 +59,7 @@ use core::{error::Error, fmt};
 
 use alloc::string::String;
 
+use io_free::{io::Io, net::Handle};
 use log::debug;
 
 use crate::{
@@ -66,9 +67,8 @@ use crate::{
     rfc5321::reply_code::SmtpReplyCode,
     send::{SmtpCommandSendError, response_read},
 };
-use io_free::{io::Io, net::Handle};
 
-/// Failure causes during the SMTP STARTTLS handshake.
+/// The failure of [`smtp_start_tls`].
 #[derive(Clone, Debug)]
 pub enum SmtpStartTlsError {
     /// The server rejected the STARTTLS command.
@@ -80,10 +80,9 @@ pub enum SmtpStartTlsError {
     },
     /// The server sent bytes past its 220 reply.
     ///
-    /// RFC 3207 §4 forbids them, so their presence means an attacker
-    /// injected plaintext the stream would read as if sent over TLS. The
-    /// bytes stay unread in the host's buffer: the stream must not be
-    /// upgraded, nor that buffer read once it is.
+    /// An attacker injected plaintext the stream would read as if sent over
+    /// TLS (RFC 3207 §4). The bytes stay unread: neither upgrade the stream
+    /// nor read that buffer once upgraded.
     Injection,
     /// The underlying command exchange failed.
     Send(SmtpCommandSendError),
@@ -118,14 +117,11 @@ impl From<SmtpCommandSendError> for SmtpStartTlsError {
     }
 }
 
-/// Sends `STARTTLS` and reads its 220 reply, failing with
-/// [`SmtpStartTlsError::Injection`] when the server sent bytes past it.
+/// Sends `STARTTLS` and reads its 220 reply.
 ///
-/// The reply is read as any other, the bytes past it left unread in the
-/// host's buffer. Here they arrived early and from an attacker (RFC 3207
-/// §4). A rejection code comes first, then the injection: the refusal is
-/// the coroutine's, so no caller can upgrade the stream past them by
-/// ignoring a count.
+/// A rejection comes first, then [`SmtpStartTlsError::Injection`] for bytes
+/// past the reply: the refusal is the coroutine's own, so no caller can
+/// upgrade past them by ignoring a count.
 pub async fn smtp_start_tls<V: SmtpIo>(io: Io<V>, handle: Handle) -> Result<(), SmtpStartTlsError> {
     io.write(handle, &[b"STARTTLS\r\n"])
         .await

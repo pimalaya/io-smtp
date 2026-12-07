@@ -1,26 +1,12 @@
-//! Composite session-opening coroutine: everything between a bare
-//! address and an authenticated SMTP session.
+//! # Session opening
 //!
-//! The handshake is where the protocol knowledge accumulates: which
-//! transport a scheme implies, that the greeting precedes the first
-//! EHLO, that STARTTLS is only offered on a cleartext transport, that
-//! EHLO must be re-issued once the connection is encrypted, and that
-//! every authentication exchange carries the EHLO domain along. Holding
-//! all of that in a std client would put it out of reach of every other
-//! runtime, so it lives here as a coroutine instead.
+//! The composite coroutine from a bare address to an authenticated session:
+//! transport, greeting, EHLO, STARTTLS and EHLO again, then SASL.
 //!
-//! Unlike a command coroutine, [`smtp_session_open`] yields transport
-//! requests as well as reads and writes: connect this socket, upgrade
-//! that one to TLS. The caller answers them with whatever sockets its
-//! runtime has, and inherits the ordering for free. A caller that skips
-//! a step cannot advance, because the state machine never asks for the
-//! next one.
-//!
-//! SMTP has no PREAUTH greeting, so authentication is skipped only when
-//! no SASL mechanism is given, which is what a pre-authenticated socket
-//! proxy wants.
-//!
-//! # Example
+//! The handshake's protocol knowledge lives in a coroutine so every runtime
+//! shares it: [`smtp_session_open`] asks for connects and TLS upgrades beside
+//! reads and writes, the caller answers with its own sockets and inherits the
+//! order. SMTP has no PREAUTH: with no SASL given, nothing authenticates.
 //!
 //! ```rust,no_run
 //! use std::{
@@ -122,34 +108,26 @@ use crate::{
 
 /// Policy options for [`smtp_session_open`].
 ///
-/// The default upgrades nothing, which is what an `smtps://` transport
-/// and a local socket proxy both want unchanged.
+/// The default upgrades nothing, as an `smtps://` transport and a local socket
+/// both want.
 #[derive(Clone, Debug, Default)]
 pub struct SmtpSessionOpenOptions {
-    /// Whether to upgrade the connection with `STARTTLS` after the
-    /// first EHLO. Only valid on a cleartext transport, since
-    /// [`SmtpSessionTransport::Tls`] is already encrypted.
+    /// Upgrades with STARTTLS after the first EHLO; cleartext transports only.
     pub starttls: bool,
-    /// The lowest iteration count a SCRAM exchange accepts from the
-    /// server, `None` being the io-sasl default.
+    /// Lowest SCRAM iteration count to accept, `None` for io-sasl's default.
     pub scram_min_iterations: Option<u32>,
-    /// The highest iteration count a SCRAM exchange accepts from the
-    /// server, `None` being the io-sasl default.
+    /// Highest SCRAM iteration count to accept, `None` for io-sasl's default.
     pub scram_max_iterations: Option<u32>,
-    /// The application protocols offered through ALPN on the TLS
-    /// session, implicit or after STARTTLS, none skipping ALPN (see
-    /// [`default_alpn`] for the SMTP one).
+    /// The protocols offered through ALPN on TLS, implicit or after STARTTLS.
     ///
-    /// [`default_alpn`]: crate::session::transport::default_alpn
+    /// None skips ALPN; [`transport::default_alpn`] gives the SMTP one.
     pub alpn: Vec<String>,
-    /// The network settings the connection opens with, as the
-    /// application numbers them; the host maps it to its TLS and proxy.
+    /// The application's numbering of the network settings (TLS, proxy).
     pub profile: NetProfile,
 }
 
 impl SmtpSessionOpenOptions {
-    /// The options of the AUTH exchange: the defaults of each mechanism
-    /// but the SCRAM iteration bounds of these options.
+    /// The AUTH options: each mechanism's defaults, the SCRAM bounds aside.
     fn authenticate_options(&self) -> SmtpAuthenticateOptions {
         SmtpAuthenticateOptions {
             #[cfg(feature = "scram")]
@@ -165,19 +143,14 @@ impl SmtpSessionOpenOptions {
 /// An opened SMTP session.
 #[derive(Clone, Debug)]
 pub struct SmtpSessionOpenData {
-    /// The capability lines reported by the last EHLO, the one sent
-    /// over the final transport: after the STARTTLS upgrade when there
-    /// was one, before authentication in every case.
+    /// The capability lines of the last EHLO, after any STARTTLS, before AUTH.
     pub capabilities: Vec<Cow<'static, str>>,
 }
 
-/// Opens an SMTP session: connects as `transport` says, reads the
-/// greeting, sends EHLO, upgrades with STARTTLS and sends EHLO again
-/// when `opts.starttls`, then authenticates with `sasl`.
+/// Opens an SMTP session: [`smtp_session_connect`] then [`smtp_session_start`].
 ///
-/// It runs [`smtp_session_connect`] then [`smtp_session_start`]. A
-/// failure after the connection leaves its handle with the host: a host
-/// kept alive after the failure runs the two itself and closes it.
+/// A failure after the connect leaves its handle with the host: a host kept
+/// alive after it runs the two itself and closes the handle.
 pub async fn smtp_session_open<V: SmtpSessionIo>(
     io: Io<V>,
     transport: &SmtpSessionTransport,
@@ -191,13 +164,11 @@ pub async fn smtp_session_open<V: SmtpSessionIo>(
     Ok((handle, data))
 }
 
-/// Connects as `transport` says and returns the handle of the
-/// connection.
+/// Connects as `transport` says and returns the handle.
 ///
-/// The connect is a request like reads and writes: the host answers it
-/// with its own sockets and inherits the ordering, with the settings of
-/// `opts.profile`. An implicit TLS session offers `opts.alpn`. STARTTLS
-/// asked of a transport that cannot take it is refused before connecting.
+/// With the settings of `opts.profile`; an implicit TLS session offers
+/// `opts.alpn`. STARTTLS asked of a transport that cannot take it is refused
+/// before connecting.
 pub async fn smtp_session_connect<V: SmtpSessionIo>(
     io: Io<V>,
     transport: &SmtpSessionTransport,
@@ -222,19 +193,11 @@ pub async fn smtp_session_connect<V: SmtpSessionIo>(
     Ok(io.connect(endpoint, opts.profile).await?)
 }
 
-/// Starts a session on the connection `handle` to `transport`: reads the
-/// greeting, sends EHLO, upgrades with STARTTLS and sends EHLO again
-/// when `opts.starttls`, then authenticates with `sasl`.
+/// Starts a session on `handle`: greeting, EHLO, STARTTLS, EHLO, then SASL.
 ///
-/// The upgrade offers `opts.alpn` and names the transport host as the
-/// one the certificate must carry, so a host shared by several protocols
-/// and accounts needs no settings of its own per session. A unix socket
-/// refuses STARTTLS, having no such name. EHLO is sent again over TLS
-/// because RFC 3207 §4.2 invalidates the capabilities learnt before, and
-/// the upgrade is refused when the server sent bytes past its 220 reply.
-/// `sasl` of `None` stops after EHLO, which is what a pre-authenticated
-/// socket proxy wants. A SCRAM exchange draws nothing: its nonce travels
-/// with the credentials.
+/// The upgrade names the transport host, so a host shared by protocols needs
+/// no per-session settings. EHLO goes again over TLS (RFC 3207 §4.2), and bytes
+/// past the STARTTLS 220 refuse the upgrade. SCRAM brings its own nonce.
 pub async fn smtp_session_start<V: SmtpSessionIo>(
     io: Io<V>,
     handle: Handle,
@@ -278,8 +241,7 @@ pub async fn smtp_session_start<V: SmtpSessionIo>(
     Ok(SmtpSessionOpenData { capabilities })
 }
 
-/// The host STARTTLS upgrades to, when `opts.starttls`, refusing a
-/// transport that cannot take it.
+/// The host STARTTLS upgrades to, refusing a transport that cannot take it.
 fn starttls_host<'a>(
     transport: &'a SmtpSessionTransport,
     opts: &SmtpSessionOpenOptions,

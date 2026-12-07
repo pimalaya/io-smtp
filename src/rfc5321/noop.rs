@@ -1,6 +1,8 @@
-//! SMTP NOOP coroutine, useful as keep-alive or round-trip probe.
+//! # SMTP NOOP (RFC 5321 §4.1.1.9)
 //!
-//! # Example
+//! A keep-alive or round-trip probe.
+//!
+//! ## Example
 //!
 //! ```rust,no_run
 //! use std::{
@@ -20,7 +22,7 @@
 //!     pump::{Pump, PumpState},
 //! };
 //!
-//! // Ready stream needed (TCP-connected, TLS-negociated, SMTP-handshaked)
+//! // A connected stream, TLS done, session open
 //! let mut stream = TcpStream::connect("localhost:25").unwrap();
 //!
 //! let coroutine = pin!(smtp_noop(Io::<Smtp>::new(), Handle(0)));
@@ -52,6 +54,7 @@
 
 use alloc::{string::String, vec::Vec};
 
+use io_free::{io::Io, net::Handle};
 use log::debug;
 
 use crate::{
@@ -59,7 +62,6 @@ use crate::{
     rfc5321::{reply_code::SmtpReplyCode, string::SmtpString},
     send::{SmtpCommandError, smtp_command_reply, smtp_command_send},
 };
-use io_free::{io::Io, net::Handle};
 
 /// The NOOP command (RFC 5321 §4.1.1.9).
 pub struct SmtpNoopCommand<'a> {

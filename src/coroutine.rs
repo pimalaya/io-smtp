@@ -1,21 +1,17 @@
-//! The SMTP side of the coroutine core: the vocabulary the SMTP
-//! coroutines run over, and the capabilities they ask of any other.
+//! # SMTP vocabulary
 //!
-//! The core itself (requests, vocabularies, driver, pump, buffers,
-//! layers) lives in [io-free](io_free). Every
-//! coroutine of this crate is an `async fn` bounded by [`SmtpIo`] or
-//! [`SmtpSessionIo`], so it runs over any vocabulary holding the network
-//! requests it asks: [`Smtp`] for a host speaking SMTP only, or an
-//! application's own vocabulary declared with
+//! The vocabulary the SMTP coroutines run over, and what they ask of any
+//! other; the core (requests, vocabularies, pump) lives in [io-free](io_free).
+//!
+//! Every coroutine is an `async fn` bounded by [`SmtpIo`] or
+//! [`SmtpSessionIo`], so it runs over [`Smtp`] or an application's own
 //! [`vocab!`](io_free::vocab!). [`Smtp`] embeds io-free's whole network
 //! group, which pimalaya-stream's `NetHost::answer` answers in one arm.
 //!
-//! Each vocabulary they run over compiles a copy of them, in the crate
-//! picking it: driving SMTP over [`Smtp`] (as the blocking client does) and
-//! over an application vocabulary in one binary nearly doubles its SMTP
-//! code. Such a binary keeps the session on [`Smtp`], inside a layer
-//! forwarding every request into its own vocabulary, for a fraction of
-//! that cost:
+//! Each vocabulary compiles its own copy of the coroutines: a binary running
+//! SMTP over both [`Smtp`] and its own vocabulary nearly doubles its SMTP
+//! code. It keeps the session on [`Smtp`] instead, in a layer forwarding each
+//! request to its own vocabulary:
 //!
 //! ```
 //! # #[cfg(feature = "client")]
@@ -66,9 +62,8 @@
 //! # fn main() {}
 //! ```
 //!
-//! With no [`Smtp`] elsewhere in the binary, running over the application
-//! vocabulary directly is cheaper: the layer adds its own pump and copies
-//! each read into its buffer.
+//! Without [`Smtp`] elsewhere, the application vocabulary alone is cheaper:
+//! the layer adds a pump and copies each read into its buffer.
 
 use io_free::{
     net::{NetConnect, NetRead, NetTlsUpgrade, NetWrite},

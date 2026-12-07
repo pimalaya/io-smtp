@@ -1,39 +1,17 @@
-//! Live end-to-end tests against the Gmail SMTP submission service;
-//! ignored by default, need credentials in the environment.
+//! # Gmail
 //!
-//! The app-password test sends as a personal account:
+//! Live runs against Gmail's submission service, ignored by default (pass
+//! `--ignored`). `gmail` sends as a personal account, with `GMAIL_EMAIL` and
+//! `GMAIL_APP_PASSWORD`.
 //!
-//! ```sh
-//! GMAIL_EMAIL=test@gmail.com \
-//! GMAIL_APP_PASSWORD=xxx \
-//! cargo test --test gmail gmail -- --ignored
-//! ```
+//! The `oauth` tests use XOAUTH2 and OAUTHBEARER as the subject
+//! `SMTP_GOOGLE_SERVICE_ACCOUNT_SUBJECT` (default `google@pimalaya.org`), with
+//! `SMTP_GOOGLE_ACCESS_TOKEN` or a token minted by a delegated service account
+//! key, inline as CI gives it (`_KEY`) or at a path (`_KEY_FILE`).
 //!
-//! The OAuth tests authenticate with SASL `XOAUTH2` and `OAUTHBEARER`.
-//! `SMTP_GOOGLE_ACCESS_TOKEN` takes a token minted by hand, with the
-//! `https://mail.google.com/` scope, acting as
-//! `SMTP_GOOGLE_SERVICE_ACCOUNT_SUBJECT`. Otherwise a Workspace service
-//! account with domain-wide delegation signs its own assertion on
-//! behalf of that subject, so the run needs no human:
-//!
-//! ```sh
-//! SMTP_GOOGLE_SERVICE_ACCOUNT_KEY_FILE=key.json \
-//! SMTP_GOOGLE_SERVICE_ACCOUNT_SUBJECT=google@pimalaya.org \
-//! cargo test --test gmail oauth -- --ignored
-//! ```
-//!
-//! CI passes the key itself rather than a path, as
-//! `SMTP_GOOGLE_SERVICE_ACCOUNT_KEY`, since it comes straight out of a
-//! secret. The subject defaults to `google@pimalaya.org`, the Pimalaya
-//! test user.
-//!
-//! Every run sends one message to the sender itself, and it stays in
-//! that inbox: deleting it would need the Gmail API, which io-smtp does
-//! not depend on. Sweep `subject:"io-smtp integration test"` from time
-//! to time, by hand or with a Gmail filter.
-//!
-//! [`oauth_xoauth2_rejected`] needs no credentials: it sends a bogus
-//! token on purpose.
+//! Each run sends one message to the sender, left in that inbox (deleting it
+//! would need the Gmail API): sweep `subject:"io-smtp integration test"` by
+//! hand from time to time. [`oauth_xoauth2_rejected`] needs no credentials.
 
 #![cfg(feature = "std")]
 
@@ -67,8 +45,7 @@ use crate::common::{Auth, run_client, run_smtps};
 const GMAIL_SCOPE: &str = "https://mail.google.com/";
 const DEFAULT_SUBJECT: &str = "google@pimalaya.org";
 
-/// End-to-end test against the Gmail SMTP submission service, with an
-/// app password.
+/// The raw flow, with an app password.
 #[test]
 #[ignore = "requires GMAIL_{EMAIL,APP_PASSWORD} env vars and --ignored"]
 fn gmail() {
@@ -86,8 +63,7 @@ fn gmail() {
     );
 }
 
-/// End-to-end test of the client layer against the Gmail SMTP
-/// submission service, over implicit TLS, with SASL `XOAUTH2`.
+/// The client flow over implicit TLS, with XOAUTH2.
 #[test]
 #[ignore = "requires SMTP_GOOGLE_ACCESS_TOKEN or a service account key, and --ignored"]
 fn oauth_xoauth2() {
@@ -105,14 +81,10 @@ fn oauth_xoauth2() {
     );
 }
 
-/// Rejection test against the Gmail SMTP submission service, over
-/// implicit TLS, with a bogus SASL `XOAUTH2` token.
+/// A bogus XOAUTH2 token: a `334` JSON challenge, an empty answer, a `535`.
 ///
-/// Gmail answers a refused token with a `334` challenge carrying a
-/// JSON error, waits for the empty response, then ends the exchange
-/// with a `535`. Exchange Online refuses outright, so only Gmail takes
-/// the client down that branch. The address is made up, so no real
-/// account records a failed sign-in.
+/// No other known server takes the client down that branch (others refuse
+/// outright). The address is made up, so no account records a failed sign-in.
 #[test]
 #[ignore = "requires network access and --ignored"]
 fn oauth_xoauth2_rejected() {
@@ -145,8 +117,7 @@ fn oauth_xoauth2_rejected() {
     assert!(err.contains(r#""status":"400""#), "{err}");
 }
 
-/// End-to-end test of the client layer against the Gmail SMTP
-/// submission service, over STARTTLS, with SASL `OAUTHBEARER` (RFC 7628).
+/// The client flow over STARTTLS, with OAUTHBEARER (RFC 7628).
 #[test]
 #[ignore = "requires SMTP_GOOGLE_ACCESS_TOKEN or a service account key, and --ignored"]
 fn oauth_oauthbearer() {
@@ -172,12 +143,10 @@ fn subject() -> String {
         .unwrap_or_else(|_| String::from(DEFAULT_SUBJECT))
 }
 
-/// Returns an access token for the run.
+/// An access token for the run.
 ///
-/// `SMTP_GOOGLE_ACCESS_TOKEN` short-circuits everything. Otherwise a
-/// service account key, held inline in `SMTP_GOOGLE_SERVICE_ACCOUNT_KEY`
-/// or at the path `SMTP_GOOGLE_SERVICE_ACCOUNT_KEY_FILE`, is traded for
-/// a fresh token acting as the subject.
+/// `SMTP_GOOGLE_ACCESS_TOKEN` as is, else a fresh token minted as the subject
+/// with the service account key, inline or at a path.
 fn token() -> String {
     if let Ok(token) = env::var("SMTP_GOOGLE_ACCESS_TOKEN") {
         return token;
@@ -217,13 +186,10 @@ fn default_token_uri() -> String {
     String::from("https://oauth2.googleapis.com/token")
 }
 
-/// Signs a JWT bearer assertion with the service account key, on behalf
-/// of the subject, and trades it for an access token (RFC 7523 section
-/// 2.1).
+/// Trades a JWT bearer assertion signed as the subject for a token.
 ///
-/// The scopes ride in the claims, which is Google's deviation from the
-/// RFC, and io-oauth models it: the token endpoint reads them from there
-/// rather than from the request body.
+/// RFC 7523 §2.1, with the scopes in the claims rather than in the request
+/// body: a deviation of this token endpoint, which io-oauth models.
 fn mint_token(key: &str) -> String {
     let key: ServiceAccountKey =
         serde_json::from_str(key).expect("the service account key is valid JSON");

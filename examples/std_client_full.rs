@@ -1,15 +1,11 @@
-//! Full std client: pass a URL and an EHLO domain, let
-//! [`SmtpClientStd::connect`] open TCP, negotiate TLS, read the
-//! greeting, send the initial EHLO, optionally upgrade via STARTTLS,
-//! then run the chosen SASL mechanism. It returns the client together
-//! with the capability lines of the last EHLO, so no extra round trip
-//! is needed to read them. Requires the `std` feature, and a TLS provider
-//! on pimalaya-stream (`rustls-ring`, `rustls-aws` or `native-tls`),
-//! which the dev-dependency enables here and an application enables on
-//! its own pimalaya-stream dependency.
+//! # Std client
 //!
-//! Run with:
-//! `URL=smtps://smtp.example.org DOMAIN=client.example.org cargo run --example std_client_full`
+//! [`SmtpClientStd::connect`] opens an authenticated session from a URL and an
+//! EHLO domain, and returns the client with the capabilities of the last EHLO.
+//!
+//! Needs the `std` feature and a TLS provider on pimalaya-stream, which the
+//! dev-dependency enables here. Run `cargo run --example std_client_full` with
+//! `URL` (`smtps://smtp.example.org`) and `DOMAIN` (`client.example.org`).
 
 use std::{env, error::Error};
 

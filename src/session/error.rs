@@ -21,27 +21,22 @@ use crate::{
     sasl::{auth_anonymous::*, auth_login::*, auth_plain::*, auth_xoauth2::*},
 };
 
-/// Failure causes while opening an SMTP session.
+/// The failure of opening an SMTP session.
 #[derive(Debug)]
 pub enum SmtpSessionOpenError {
-    /// STARTTLS was requested on a transport that is already TLS.
+    /// STARTTLS requested on a transport already TLS.
     StartTlsOverTls,
-    /// STARTTLS was requested on a local socket, which has no host name
-    /// for the server's certificate to carry.
+    /// STARTTLS on a local socket: no host name for a certificate to carry.
     StartTlsOverUnix,
     /// The server sent bytes past the STARTTLS 220 reply.
     ///
-    /// RFC 3207 §4 forbids them, so their presence means an attacker
-    /// injected plaintext commands the server will replay inside the TLS
-    /// session. The upgrade is refused rather than performed: this is
-    /// [`SmtpStartTlsError::Injection`] lifted to the session.
+    /// RFC 3207 §4 forbids them: plaintext an attacker injected, which the
+    /// server would replay inside TLS (`SmtpStartTlsError::Injection`, lifted).
     StartTlsInjection,
-    /// Credentials were given for a mechanism this crate does not
-    /// frame.
+    /// Credentials for a mechanism this crate does not frame.
     ///
-    /// io-sasl computes more mechanisms than SMTP wires up here; the
-    /// ones left out are named rather than silently skipped, so a
-    /// caller learns which of its credentials this crate cannot use.
+    /// io-sasl has more mechanisms than SMTP wires up; the others are named,
+    /// not skipped, so a caller learns which credentials cannot serve.
     UnsupportedMechanism(SaslMechanism),
     /// The host failed to connect or to upgrade the stream to TLS.
     Net(NetError),
@@ -191,8 +186,7 @@ impl From<SmtpAuthScramSha256Error> for SmtpSessionOpenError {
     }
 }
 
-/// Lifts the failure of the mechanism to the session, each to its own
-/// variant.
+/// Lifts the failure of each mechanism to its own session variant.
 impl From<SmtpAuthenticateError> for SmtpSessionOpenError {
     fn from(err: SmtpAuthenticateError) -> Self {
         match err {

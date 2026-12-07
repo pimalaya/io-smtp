@@ -1,19 +1,13 @@
 //! # SMTP and LMTP server session
 //!
-//! [`SmtpServerSession::serve`] runs a whole SMTP submission or LMTP
-//! session as a coroutine over the [`SmtpServer`] requests: the reads,
-//! writes and TLS upgrade of the stream, and the decisions only the host
-//! can take (credentials, sender, recipient, message).
+//! [`SmtpServerSession::serve`] runs a whole SMTP submission or LMTP session
+//! over the [`SmtpServer`] requests: the reads, writes and TLS upgrade of the
+//! stream, and what only the host decides (credentials, sender, recipient,
+//! message).
 //!
-//! Commands may arrive pipelined (RFC 2920) and in any chunking: every
-//! complete line the host's buffer holds is answered before the next read,
-//! the replies written in order, in one write before each read, upgrade or
-//! end. A decision asks the host at once, its reply joining the others.
-//!
-//! Message data is dot-unstuffed and its `CRLF.CRLF` found across reads; a
-//! message over the size cap is read to its end, then refused with `552
-//! 5.3.4`. A line over its cap is dropped as it comes, so the host's buffer
-//! holds at most the cap plus one read.
+//! Pipelined commands (RFC 2920) are answered in order, in one write before
+//! each read. Message data is dot-unstuffed across reads, a line or message
+//! over its cap dropped as it comes: the host's buffer stays bounded.
 
 use core::{error::Error, fmt, mem};
 
@@ -53,8 +47,7 @@ use crate::{
     },
 };
 
-/// Line length cap of `AUTH` commands and responses (RFC 4954 section
-/// 4).
+/// Line length cap of `AUTH` commands and responses (RFC 4954 §4).
 pub const SMTP_SERVER_MAX_AUTH_LINE_LEN: usize = 12288;
 
 /// Why a session ended other than by QUIT.
@@ -143,19 +136,17 @@ impl Default for SmtpServerExtensions {
 /// Session configuration.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SmtpServerConfig {
-    /// The host name of the greeting, of the EHLO reply and of the TLS
-    /// upgrade.
+    /// The host name of the greeting, the EHLO reply and the TLS upgrade.
     pub hostname: String,
     /// The SIZE cap in bytes (RFC 1870), 0 for none.
     pub max_message_size: u64,
     /// The recipient cap of one transaction.
     pub max_recipients: usize,
-    /// The command line cap, CRLF included (RFC 5321 section
-    /// 4.5.3.1.4). AUTH lines get [`SMTP_SERVER_MAX_AUTH_LINE_LEN`] at
-    /// least.
+    /// The command line cap, CRLF included (RFC 5321 §4.5.3.1.4).
+    ///
+    /// AUTH lines get [`SMTP_SERVER_MAX_AUTH_LINE_LEN`] at least.
     pub max_line_len: usize,
-    /// The count of failed commands after which the session replies
-    /// 421 and closes, 0 for none.
+    /// Failed commands before a 421 that closes the session, 0 for none.
     pub max_errors: usize,
     /// The extensions advertised.
     pub extensions: SmtpServerExtensions,
@@ -255,8 +246,9 @@ pub enum SmtpServerMessageVerdict {
     Accept,
     /// Answers with this reply, once per recipient in LMTP.
     Reply(SmtpServerReply),
-    /// One reply per accepted recipient, in order, a missing one written
-    /// as `451 4.3.0`. SMTP takes exactly one.
+    /// One reply per accepted recipient, a missing one written as `451 4.3.0`.
+    ///
+    /// SMTP takes exactly one.
     Replies(Vec<SmtpServerReply>),
 }
 
@@ -284,8 +276,7 @@ impl Request for SmtpServerRecipientCheck {
     type Output<'a> = SmtpServerVerdict;
 }
 
-/// Asks whether to accept a message: one reply in SMTP, one per recipient
-/// in LMTP.
+/// Asks whether to accept a message, one reply per recipient in LMTP.
 pub enum SmtpServerMessageCheck {}
 
 impl Request for SmtpServerMessageCheck {
@@ -811,9 +802,10 @@ impl SmtpServerSession {
         self.reply_or(reply, 250, (2, 1, 5), "Recipient OK");
     }
 
-    /// Answers STARTTLS: the 220, then the upgrade with no plaintext left
-    /// unread, then a session forgetting its hello, identity and
-    /// transaction (RFC 3207 section 4.2).
+    /// Answers STARTTLS: the 220, then the upgrade, nothing left unread.
+    ///
+    /// The session then forgets its hello, identity and transaction (RFC 3207
+    /// §4.2).
     async fn starttls<V: SmtpServerIo>(
         &mut self,
         io: Io<V>,
@@ -1072,12 +1064,10 @@ struct Data {
 }
 
 impl Data {
-    /// Takes message data from `view`, returning whether the terminator
-    /// was found.
+    /// Takes message data from `view`, whether the terminator was found.
     ///
-    /// Lines go in runs: only a line ending followed by a dot or by the
-    /// end of the view stops one, the dot being the only line start that
-    /// needs a look.
+    /// Lines go in runs: only a line ending followed by a dot or by the end of
+    /// the view stops one, a dot being the only line start needing a look.
     fn read(&mut self, view: &mut ReadView<'_>, max: u64) -> bool {
         loop {
             let rest = view.data();
@@ -1141,10 +1131,10 @@ impl Data {
         }
     }
 
-    /// Appends `chunk` to the message, doubling the buffer as `Vec`
-    /// does but never past `max` bytes (no cap when 0), so that a
-    /// message under the cap holds at most the cap, whatever the
-    /// lengths of the reads.
+    /// Appends `chunk` to the message, never past `max` bytes (0 for no cap).
+    ///
+    /// Doubling as `Vec` does but capped, a message under the cap holds at most
+    /// the cap, whatever the lengths of the reads.
     fn append(&mut self, chunk: &[u8], max: u64) {
         let need = self.bytes.len() + chunk.len();
 

@@ -1,6 +1,7 @@
-//! The AUTH exchange of whichever mechanism the credentials name (RFC
-//! 4954): one coroutine over every mechanism this crate frames, each run
-//! by its own coroutine.
+//! # AUTH
+//!
+//! The AUTH exchange of whichever mechanism the credentials name (RFC 4954),
+//! handed to the coroutine of that mechanism.
 //!
 //! # Example
 //!
@@ -87,36 +88,7 @@ use crate::{
     sasl::{auth_anonymous::*, auth_login::*, auth_plain::*, auth_xoauth2::*},
 };
 
-/// Options of [`smtp_authenticate`], handed to the coroutine of the
-/// mechanism.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SmtpAuthenticateOptions {
-    /// `true` sends the initial response with the AUTH command (SASL-IR),
-    /// `false` waits for the server's first challenge. LOGIN and SCRAM
-    /// ignore it.
-    pub initial_request: bool,
-    /// Whether to refresh capabilities with an `EHLO` after a successful
-    /// auth. Disabled by default because no mechanism adds a security
-    /// layer.
-    pub ensure_capabilities: bool,
-    /// The bounds of the iteration count a SCRAM server may announce,
-    /// outside which the exchange fails before any key is derived.
-    #[cfg(feature = "scram")]
-    pub scram: SaslScramOptions,
-}
-
-impl Default for SmtpAuthenticateOptions {
-    fn default() -> Self {
-        Self {
-            initial_request: true,
-            ensure_capabilities: false,
-            #[cfg(feature = "scram")]
-            scram: SaslScramOptions::default(),
-        }
-    }
-}
-
-/// Failure causes of the AUTH exchange, the mechanism's own error.
+/// The failure of [`smtp_authenticate`], the error of its mechanism.
 #[derive(Debug)]
 pub enum SmtpAuthenticateError {
     /// Credentials were given for a mechanism this crate does not frame.
@@ -207,13 +179,36 @@ impl From<SmtpAuthScramSha256Error> for SmtpAuthenticateError {
     }
 }
 
-/// Runs the AUTH exchange of the mechanism `sasl` names, `domain` being
-/// the one a refreshing EHLO sends.
+/// Options of [`smtp_authenticate`], handed to the mechanism.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SmtpAuthenticateOptions {
+    /// Sends the initial response inline (SASL-IR). LOGIN and SCRAM ignore it.
+    pub initial_request: bool,
+    /// Refreshes the capabilities with an EHLO after success.
+    ///
+    /// Off by default: no mechanism adds a security layer.
+    pub ensure_capabilities: bool,
+    /// The SCRAM iteration counts accepted, checked before deriving any key.
+    #[cfg(feature = "scram")]
+    pub scram: SaslScramOptions,
+}
+
+impl Default for SmtpAuthenticateOptions {
+    fn default() -> Self {
+        Self {
+            initial_request: true,
+            ensure_capabilities: false,
+            #[cfg(feature = "scram")]
+            scram: SaslScramOptions::default(),
+        }
+    }
+}
+
+/// Runs the AUTH exchange of the mechanism `sasl` names.
 ///
-/// A mechanism this crate does not frame fails with
-/// [`SmtpAuthenticateError::UnsupportedMechanism`] before anything is
-/// written. A SCRAM exchange draws nothing: its nonce travels with the
-/// credentials.
+/// `domain` is what a refreshing EHLO sends. A mechanism this crate does not
+/// frame fails before anything is written. SCRAM draws nothing here: its
+/// nonce travels with the credentials.
 pub async fn smtp_authenticate<V: SmtpIo>(
     io: Io<V>,
     handle: Handle,

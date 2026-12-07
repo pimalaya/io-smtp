@@ -1,7 +1,9 @@
-//! SMTP DATA coroutine; sends the message body terminated by
-//! `<CR><LF>.<CR><LF>`, every line ending as CRLF and dot-stuffing applied.
+//! # SMTP DATA (RFC 5321 §4.1.1.4)
 //!
-//! # Example
+//! Sends the message, every line ending in CRLF and dot-stuffed, then the
+//! final `<CR><LF>.<CR><LF>`.
+//!
+//! ## Example
 //!
 //! ```rust,no_run
 //! use std::{
@@ -21,7 +23,7 @@
 //!     pump::{Pump, PumpState},
 //! };
 //!
-//! // Ready stream needed (TCP-connected, TLS-negociated, MAIL/RCPT done)
+//! // A connected stream, TLS done, MAIL FROM and RCPT TO accepted
 //! let mut stream = TcpStream::connect("localhost:25").unwrap();
 //!
 //! let message = b"Subject: hi\r\n\r\nhello\r\n";
@@ -52,9 +54,14 @@
 //! output.unwrap();
 //! ```
 
-use alloc::{string::String, vec::Vec};
 use core::{error::Error, fmt, mem};
 
+use alloc::{string::String, vec::Vec};
+
+use io_free::{
+    io::{Io, WRITE_CHUNK},
+    net::Handle,
+};
 use log::{debug, trace};
 use memchr::memchr2;
 
@@ -63,16 +70,12 @@ use crate::{
     rfc5321::reply_code::SmtpReplyCode,
     send::{SmtpCommandSendError, response_read, smtp_command_send},
 };
-use io_free::{
-    io::{Io, WRITE_CHUNK},
-    net::Handle,
-};
 
 const CR: u8 = b'\r';
 const LF: u8 = b'\n';
 const CRLF: &[u8] = b"\r\n";
 
-/// Failure causes during the SMTP DATA exchange.
+/// The failure of [`smtp_data`].
 #[derive(Clone, Debug)]
 pub enum SmtpDataError {
     /// The server rejected the DATA command itself.
@@ -91,8 +94,7 @@ pub enum SmtpDataError {
     },
     /// The underlying command exchange failed, the terminator not sent.
     Send(SmtpCommandSendError),
-    /// The terminator went out but its reply failed: the server may have
-    /// taken the message, so sending it again may deliver it twice.
+    /// The terminator went out, its reply failed: a resend may deliver twice.
     Unconfirmed(SmtpCommandSendError),
 }
 
@@ -126,18 +128,11 @@ impl From<SmtpCommandSendError> for SmtpDataError {
     }
 }
 
-/// Sends `DATA`, then `message` (the complete email, headers plus body)
-/// and its terminator.
+/// Sends `DATA`, then `message` (headers and body) and its terminator.
 ///
-/// The pieces of the body ([`SmtpDataPieces`]) are copied once, into
-/// write requests of [`WRITE_CHUNK`] bytes handed to the host one at a
-/// time: the heap holds one chunk of the message, whatever its size or
-/// its line endings.
-///
-/// A failure once the terminator went out is
-/// [`SmtpDataError::Unconfirmed`], whatever writes the body took: a host
-/// tells a message possibly delivered from one never sent by this
-/// variant, not by the bytes it wrote.
+/// The body goes in [`WRITE_CHUNK`] writes, one at a time, so the heap holds
+/// one chunk whatever the message. Only [`SmtpDataError::Unconfirmed`], not
+/// the bytes written, tells a host the message may have been delivered.
 pub async fn smtp_data<V: SmtpIo>(
     io: Io<V>,
     handle: Handle,
@@ -197,9 +192,9 @@ pub async fn smtp_data<V: SmtpIo>(
     Err(SmtpDataError::BodyRejected { code, message })
 }
 
-/// The DATA body as slices: every bare CR and bare LF becomes CRLF, a
-/// dot starting a line is doubled, the last line is ended, then the `.`
-/// line closes the body.
+/// The DATA body as slices: line endings as CRLF, leading dots doubled.
+///
+/// The last line is ended, then the `.` line closes the body.
 ///
 /// Refs: <https://datatracker.ietf.org/doc/html/rfc5321#section-2.3.8>,
 /// <https://datatracker.ietf.org/doc/html/rfc5321#section-4.5.2>
@@ -296,13 +291,11 @@ impl<'a> Iterator for SmtpDataPieces<'a> {
     }
 }
 
-/// The first line ending from `at` the DATA body rewrites, a bare CR, a
-/// bare LF or a CRLF before a dot: its start, its end, and whether a dot
-/// follows it.
+/// The next ending from `at` to rewrite: its start, its end, a dot after it.
 ///
-/// The CRLFs left as they are, a message's every line, are skipped here in
-/// a loop over [`memchr2`] rather than one [`SmtpDataPieces::next`] round
-/// each.
+/// A bare CR, a bare LF, or a CRLF before a dot. Kept CRLFs, every line of a
+/// message, are skipped in a [`memchr2`] loop, not a [`SmtpDataPieces::next`]
+/// round each.
 fn rewrite_find(message: &[u8], mut at: usize) -> Option<(usize, usize, bool)> {
     loop {
         let i = at + memchr2(CR, LF, &message[at..])?;

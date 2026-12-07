@@ -1,7 +1,7 @@
-//! Async, tokio-rustls example: same shape as `std_coroutine` but on
-//! top of `tokio::net::TcpStream` + `tokio_rustls::TlsConnector`. The
-//! coroutine itself is identical; only the I/O glue changes, and the
-//! coroutine never sees the runtime.
+//! # Tokio coroutine
+//!
+//! The `std_coroutine` example on tokio and tokio-rustls: the coroutine is the
+//! same, only the I/O around it changes.
 //!
 //! Run with: `HOST=smtp.example.org cargo run --example tokio_coroutine`
 

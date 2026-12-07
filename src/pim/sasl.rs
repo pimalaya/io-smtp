@@ -68,8 +68,7 @@ pub enum SmtpPimSasl<S> {
         /// The bearer token.
         token: S,
     },
-    /// SCRAM-SHA-256, its client nonce made of 18 random bytes asked of
-    /// the host at each session.
+    /// SCRAM-SHA-256, its nonce of 18 random bytes asked of the host each time.
     #[cfg(feature = "scram")]
     ScramSha256 {
         /// The username.
@@ -79,11 +78,11 @@ pub enum SmtpPimSasl<S> {
     },
 }
 
-/// Resolves the credentials of `sasl`, the OAUTHBEARER header naming the
-/// host and port of `transport`, the SCRAM nonce asked of the host.
+/// Resolves the credentials of `sasl`, asking the host for a SCRAM nonce.
 ///
-/// A secret that cannot be resolved is a refusal; random bytes the host
-/// cannot give are a failure, met before the password is asked.
+/// The OAUTHBEARER header names the host and port of `transport`. An
+/// unresolved secret is a refusal; missing random bytes are a failure, met
+/// before the password is asked.
 pub(crate) async fn smtp_pim_sasl<S: PimSecret<V>, V: RandomIo>(
     io: Io<V>,
     transport: &SmtpSessionTransport,
@@ -154,12 +153,10 @@ pub(crate) fn smtp_pim_sasl_forget<S: PimSecret<V>, V>(sasl: &SmtpPimSasl<S>) {
     }
 }
 
-/// Whether the server refused the credentials of a session: its AUTH
-/// exchange ended on a refusal reply, or on a SCRAM server-final-message
-/// reporting `invalid-proof` or `unknown-user` (RFC 5802 §7).
+/// Whether the server refused the credentials of a session.
 ///
-/// Any other failure of the exchange (the network, a reply that does not
-/// parse, a challenge, the mechanism) says nothing of the secret.
+/// A refusal reply, or a SCRAM `invalid-proof` or `unknown-user` (RFC 5802
+/// §7); any other failure says nothing of the secret.
 ///
 /// Refs: <https://datatracker.ietf.org/doc/html/rfc5802#section-7>
 pub(crate) fn smtp_pim_auth_refused(err: &SmtpSessionOpenError) -> bool {
@@ -280,8 +277,7 @@ mod tests {
         creds.nonce
     }
 
-    /// RFC 5802 section 5.1: a nonce is a sequence of printable
-    /// characters, none of them a comma.
+    /// RFC 5802 §5.1: printable characters, no comma.
     #[test]
     fn a_scram_nonce_is_printable_without_a_comma() {
         for random in [[0x00; 18], [0xfb; 18], [0xff; 18]] {
