@@ -19,6 +19,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added `client::IO` and `client::HANDLE`, the vocabulary token and the stream handle every client command runs with by default.
 - Added `session::smtp_session_connect` and `session::smtp_session_start`, the two halves of `smtp_session_open`: the connect returns the handle of the connection, the start reads the greeting, sends EHLO, upgrades with STARTTLS and authenticates on it, so a host opening its own connections, or lending one, runs the start alone.
 - Added the `pim` feature: `pim::SmtpPimBackend`, an io-pim backend serving `mail.submit` over the application's vocabulary (bound by `pim::SmtpPimVocab`), keeping its session between submissions, resolving its credentials through an io-pim secret source when it opens one and forgetting them only once the server refused them; `pim::SmtpPimConfig` and `pim::SmtpPimSasl` configure it, and `pim::SmtpPimAddressError` reports an envelope address SMTP cannot carry.
+- **BREAKING**: Added io-free's `RandomBytes` to what `pim::SmtpPimVocab` asks, whatever the features: the vocabulary of an application running `SmtpPimBackend` holds it, and its host answers it.
+
+  `SmtpPimSasl::ScramSha256` asks its client nonce of the host, 18 random bytes written in base64, and needs the `scram` feature only. A host without a source of random bytes fails the submission before any connection.
 
 - **BREAKING**: Added the `SmtpDataError::Unconfirmed` variant.
 

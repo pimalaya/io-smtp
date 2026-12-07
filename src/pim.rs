@@ -7,22 +7,26 @@
 //!
 //! It runs [`smtp_session_connect`], [`smtp_session_start`] and
 //! [`smtp_message_send`] over the application's vocabulary, which holds
-//! the network requests and what the secret source asks.
+//! the network requests, the random bytes of a SCRAM nonce and what the
+//! secret source asks.
 
 use core::{error::Error, fmt};
 
 use alloc::{string::String, vec::Vec};
 
+#[cfg(feature = "scram")]
+use base64_codec::codec::Base64Codec;
 use io_free::{
     io::Io,
     net::{Handle, NetClose},
+    random::RandomIo,
     vocab::{Vocab, Yields},
 };
 use io_pim::{
     error::PimError,
     mail::submit::{PimMailSubmitOutput, PimMailSubmitParams},
     pim_impl,
-    secret::{PimSecret, PimSecretError},
+    secret::PimSecret,
 };
 #[cfg(feature = "scram")]
 use io_sasl::rfc5802::SaslScramError;
@@ -31,11 +35,9 @@ use io_sasl::{
     rfc4616::plain::SaslPlainCreds, rfc7628::oauthbearer::SaslOauthbearerCreds,
     xoauth2::SaslXoauth2Creds,
 };
-#[cfg(all(feature = "scram", feature = "std"))]
+#[cfg(feature = "scram")]
 use io_sasl::{rfc5801::SaslGs2ChannelBinding, rfc5802::SaslScramCreds};
 use log::debug;
-#[cfg(all(feature = "scram", feature = "std"))]
-use rand::{RngExt, distr::Alphanumeric, rng};
 
 #[cfg(feature = "scram")]
 use crate::rfc7677::auth_scram_sha_256::SmtpAuthScramSha256Error;
@@ -58,10 +60,10 @@ use crate::{
 };
 
 /// What the backend asks of the application's vocabulary: opening a
-/// session, and closing its stream.
-pub trait SmtpPimVocab: SmtpSessionIo + Yields<NetClose> {}
+/// session, closing its stream, and the random bytes of a SCRAM nonce.
+pub trait SmtpPimVocab: SmtpSessionIo + Yields<NetClose> + RandomIo {}
 
-impl<V: SmtpSessionIo + Yields<NetClose>> SmtpPimVocab for V {}
+impl<V: SmtpSessionIo + Yields<NetClose> + RandomIo> SmtpPimVocab for V {}
 
 /// An SMTP server as an io-pim backend, over the vocabulary `V`, its
 /// credentials resolved through the secret source `S`.
@@ -120,9 +122,9 @@ pub enum SmtpPimSasl<S> {
         /// The bearer token.
         token: S,
     },
-    /// SCRAM-SHA-256, its client nonce drawn from the thread's random
-    /// source at each session, which needs the std feature.
-    #[cfg(all(feature = "scram", feature = "std"))]
+    /// SCRAM-SHA-256, its client nonce made of 18 random bytes asked of
+    /// the host at each session.
+    #[cfg(feature = "scram")]
     ScramSha256 {
         /// The username.
         username: String,
@@ -218,11 +220,7 @@ impl<S: PimSecret<V>, V: SmtpPimVocab> SmtpPimBackend<S, V> {
         let config = &self.config;
         let sasl = match (&config.transport, &config.sasl) {
             (SmtpSessionTransport::Unix(_), _) | (_, None) => None,
-            (transport, Some(sasl)) => Some(
-                smtp_pim_sasl(io, transport, sasl)
-                    .await
-                    .map_err(PimError::refused)?,
-            ),
+            (transport, Some(sasl)) => Some(smtp_pim_sasl(io, transport, sasl).await?),
         };
 
         let handle = smtp_session_connect(io, &config.transport, &config.session)
@@ -266,19 +264,22 @@ fn smtp_pim_mailbox(address: &str) -> Result<SmtpMailbox<'_>, PimError> {
 }
 
 /// Resolves the credentials of `sasl`, the OAUTHBEARER header naming the
-/// host and port of `transport`.
-async fn smtp_pim_sasl<S: PimSecret<V>, V>(
+/// host and port of `transport`, the SCRAM nonce asked of the host.
+///
+/// A secret that cannot be resolved is a refusal; random bytes the host
+/// cannot give are a failure, met before the password is asked.
+async fn smtp_pim_sasl<S: PimSecret<V>, V: RandomIo>(
     io: Io<V>,
     transport: &SmtpSessionTransport,
     sasl: &SmtpPimSasl<S>,
-) -> Result<Sasl, PimSecretError> {
+) -> Result<Sasl, PimError> {
     Ok(match sasl {
         SmtpPimSasl::Anonymous(message) => Sasl::Anonymous(SaslAnonymousCreds {
             message: message.clone(),
         }),
         SmtpPimSasl::Login { username, password } => Sasl::Login(SaslLoginCreds {
             username: username.clone(),
-            password: password.get(io).await?,
+            password: password.get(io).await.map_err(PimError::refused)?,
         }),
         SmtpPimSasl::Plain {
             authzid,
@@ -287,7 +288,7 @@ async fn smtp_pim_sasl<S: PimSecret<V>, V>(
         } => Sasl::Plain(SaslPlainCreds {
             authzid: authzid.clone(),
             authcid: authcid.clone(),
-            passwd: passwd.get(io).await?,
+            passwd: passwd.get(io).await.map_err(PimError::refused)?,
         }),
         SmtpPimSasl::Oauthbearer { username, token } => {
             let (host, port) = match transport {
@@ -300,20 +301,26 @@ async fn smtp_pim_sasl<S: PimSecret<V>, V>(
                 username: username.clone(),
                 host,
                 port,
-                token: token.get(io).await?,
+                token: token.get(io).await.map_err(PimError::refused)?,
             })
         }
         SmtpPimSasl::Xoauth2 { username, token } => Sasl::Xoauth2(SaslXoauth2Creds {
             username: username.clone(),
-            token: token.get(io).await?,
+            token: token.get(io).await.map_err(PimError::refused)?,
         }),
-        #[cfg(all(feature = "scram", feature = "std"))]
-        SmtpPimSasl::ScramSha256 { username, password } => Sasl::ScramSha256(SaslScramCreds {
-            username: username.clone(),
-            password: password.get(io).await?,
-            nonce: rng().sample_iter(Alphanumeric).take(24).collect(),
-            channel_binding: SaslGs2ChannelBinding::Unsupported,
-        }),
+        #[cfg(feature = "scram")]
+        SmtpPimSasl::ScramSha256 { username, password } => {
+            let random = io.random_bytes(18).await.map_err(PimError::failed)?;
+            let mut nonce = Vec::with_capacity(24);
+            Base64Codec::default().encode_vec(&random, &mut nonce);
+
+            Sasl::ScramSha256(SaslScramCreds {
+                username: username.clone(),
+                password: password.get(io).await.map_err(PimError::refused)?,
+                nonce,
+                channel_binding: SaslGs2ChannelBinding::Unsupported,
+            })
+        }
     })
 }
 
@@ -326,7 +333,7 @@ fn smtp_pim_sasl_forget<S: PimSecret<V>, V>(sasl: &SmtpPimSasl<S>) {
         SmtpPimSasl::Oauthbearer { token, .. } | SmtpPimSasl::Xoauth2 { token, .. } => {
             token.forget()
         }
-        #[cfg(all(feature = "scram", feature = "std"))]
+        #[cfg(feature = "scram")]
         SmtpPimSasl::ScramSha256 { password, .. } => password.forget(),
     }
 }
@@ -433,47 +440,73 @@ impl<S, V> fmt::Debug for SmtpPimBackend<S, V> {
     }
 }
 
-#[cfg(all(test, feature = "scram", feature = "std"))]
+#[cfg(all(test, feature = "scram"))]
 mod tests {
     use core::pin::pin;
 
-    use alloc::string::String;
+    use alloc::{string::String, vec::Vec};
 
     use io_free::{
-        buffer::ReadBuffer,
+        buffer::ReadBufferNone,
+        io::Io,
         pump::{Pump, PumpState},
+        random::RandomBytes,
+        vocab,
     };
     use io_pim::secret::raw::PimSecretRaw;
     use io_sasl::mechanism::Sasl;
 
     use crate::{
-        coroutine::Smtp,
         pim::{SmtpPimSasl, smtp_pim_sasl},
         session::SmtpSessionTransport,
     };
 
-    #[test]
-    fn a_scram_session_draws_its_nonce() {
+    vocab! {
+        Random, RandomYield, RandomOutput {
+            Bytes(RandomBytes),
+        }
+    }
+
+    /// The client nonce made of `random`, the bytes the host draws.
+    fn nonce(random: [u8; 18]) -> Vec<u8> {
         let transport = SmtpSessionTransport::Unix(String::from("/dev/null"));
         let sasl = SmtpPimSasl::ScramSha256 {
             username: String::from("alice"),
             password: PimSecretRaw("s3cret".into()),
         };
 
-        let resolve = pin!(smtp_pim_sasl::<_, Smtp>(
-            io_free::io::Io::new(),
-            &transport,
-            &sasl
-        ));
-        let mut pump = Pump::<Smtp, _, _>::new(resolve, ReadBuffer::new(1, 1));
-        let PumpState::Complete(output) = pump.resume() else {
-            panic!("coroutine still running");
+        let resolve = pin!(smtp_pim_sasl(Io::<Random>::new(), &transport, &sasl));
+        let mut pump = Pump::<Random, _, _>::new(resolve, ReadBufferNone::default());
+
+        let output = loop {
+            match pump.resume() {
+                PumpState::Yielded {
+                    request: RandomYield::Bytes(_),
+                    answer,
+                } => answer.reply(RandomOutput::Bytes(Ok(random.to_vec()))),
+                PumpState::Complete(output) => break output,
+            }
         };
 
         let Ok(Sasl::ScramSha256(creds)) = output else {
             panic!("expected SCRAM credentials");
         };
-        assert!(creds.nonce.len() >= 18, "{:?}", creds.nonce);
-        assert!(creds.nonce.iter().all(u8::is_ascii_alphanumeric));
+
+        creds.nonce
+    }
+
+    /// RFC 5802 section 5.1: a nonce is a sequence of printable
+    /// characters, none of them a comma.
+    #[test]
+    fn a_scram_nonce_is_printable_without_a_comma() {
+        for random in [[0x00; 18], [0xfb; 18], [0xff; 18]] {
+            let nonce = nonce(random);
+
+            assert_eq!(nonce.len(), 24, "{nonce:?}");
+            assert!(
+                nonce.iter().all(|b| b.is_ascii_graphic() && *b != b','),
+                "{nonce:?}"
+            );
+        }
     }
 }

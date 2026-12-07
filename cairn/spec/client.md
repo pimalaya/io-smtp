@@ -170,6 +170,10 @@ Once a command of `SmtpClientStd` failed with an error whose `SmtpClientError::i
 - WHEN it sends another `NOOP`
 - THEN it fails with `ConnectionLost` and the server receives nothing more
 
+## Requirement: The async client trait tells of a dropped run
+
+The docs of `SmtpClientAsync` SHALL say that a `run` future dropped before it completes (a timeout, a `select`) leaves a reply of its command on the stream, and that an implementation SHALL NOT run the next command on that stream: it opens a new one, or refuses with io-free's `RunGuard`, returned as a lost connection.
+
 ## Requirement: Only the network profile the std client holds
 
 `SmtpClientStd::connect` SHALL fail with `SmtpClientError::ProfileUnsupported`, naming the profile, when `session.profile` is not `NetProfile(0)`, before opening any socket: its `NetHost` holds the TLS and proxy of its options as profile 0 only. The error SHALL NOT tell a lost connection.
