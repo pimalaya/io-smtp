@@ -62,7 +62,7 @@ use log::debug;
 use crate::{
     coroutine::SmtpIo,
     rfc5321::{parameter::SmtpParameter, path::SmtpForwardPath, reply_code::SmtpReplyCode},
-    send::{SmtpCommandError, smtp_command_reply, smtp_command_send_owned},
+    send::{SmtpCommandError, smtp_command_reply, smtp_command_send},
 };
 use io_free::{io::Io, net::Handle};
 
@@ -106,7 +106,7 @@ pub async fn smtp_rcpt<V: SmtpIo>(
         SmtpReplyCode::USER_NOT_LOCAL_WILL_FORWARD,
     ];
 
-    let reply = smtp_command_send_owned(io, handle, command).await;
+    let reply = smtp_command_send(io, handle, command).await;
     smtp_command_reply("RCPT TO", reply, &accepted)?;
 
     debug!("rcpt to accepted");

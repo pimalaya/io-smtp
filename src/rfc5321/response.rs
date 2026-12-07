@@ -3,12 +3,63 @@
 //! A complete reply, one code and one or more text lines, as parsed
 //! from the wire.
 
-use alloc::{string::String, vec::Vec};
+use core::{error::Error, fmt};
+
+use alloc::{format, string::String, vec::Vec};
 
 use bounded_static_derive::ToStatic;
-use chumsky::prelude::*;
 
 use crate::rfc5321::{reply_code::SmtpReplyCode, text::SmtpText, vec1::SmtpVec1};
+
+/// Why bytes are not an SMTP response: the first byte off the grammar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SmtpResponseParseError {
+    /// Where that byte sits in the input.
+    pub offset: usize,
+    /// What the grammar takes there.
+    pub expected: SmtpResponseExpected,
+    /// The byte found there, none at the end of the input.
+    pub found: Option<u8>,
+}
+
+impl fmt::Display for SmtpResponseParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let expected = match self.expected {
+            SmtpResponseExpected::ReplyCode => "a reply code digit",
+            SmtpResponseExpected::Separator => "'-', ' ' or CRLF",
+            SmtpResponseExpected::Text => "a text byte or CRLF",
+            SmtpResponseExpected::Crlf => "LF after CR",
+            SmtpResponseExpected::End => "end of input",
+        };
+
+        let found = match self.found {
+            Some(byte) => format!("\"{}\"", escape_byte_string([byte])),
+            None => String::from("end of input"),
+        };
+
+        let offset = self.offset;
+        write!(f, "Parse SMTP response error: expected {expected} ")?;
+        write!(f, "at byte {offset}, found {found}")
+    }
+}
+
+impl Error for SmtpResponseParseError {}
+
+/// What the response grammar takes where parsing stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SmtpResponseExpected {
+    /// A digit of the reply code, the first one 2 to 5.
+    ReplyCode,
+    /// The hyphen continuing the reply, the space or CRLF ending it.
+    Separator,
+    /// A text byte (HT, 0x20 to 0x7E, 0x80 and up) or the CRLF ending
+    /// the line.
+    Text,
+    /// The LF completing a CRLF.
+    Crlf,
+    /// Nothing past the last line.
+    End,
+}
 
 /// A complete SMTP response (possibly multi-line).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, ToStatic)]
@@ -43,17 +94,86 @@ impl SmtpResponse<'_> {
         last_line.len() == 3 || last_line.get(3) == Some(&b' ')
     }
 
-    /// Parses a response from raw bytes.
+    /// Parses a response from raw bytes, consuming the whole input.
     ///
-    /// A well-formed response is read by hand, the parser combinators
-    /// costing more than the rest of a command. Any other input goes to
-    /// the parser combinators, whose errors tell what is wrong.
-    pub fn parse<'a>(buf: &'a [u8]) -> Result<SmtpResponse<'a>, Vec<Rich<'a, u8>>> {
-        if let Some(response) = parse_well_formed(buf) {
-            return Ok(response);
-        }
+    /// ```abnf
+    /// Replies     = *( Reply-code "-" [ textstring ] CRLF ) Final-Reply
+    /// Final-Reply = Reply-code [ SP [ textstring ] ] CRLF
+    /// Reply-code  = %x32-35 %x30-39 %x30-39
+    /// ```
+    ///
+    /// Text bytes from 0x80 are taken too, decoded as UTF-8 with
+    /// replacement characters (RFC 5321 §4.2). The code is the last line's.
+    pub fn parse<'a>(buf: &'a [u8]) -> Result<SmtpResponse<'a>, SmtpResponseParseError> {
+        let fail = |offset: usize, expected| SmtpResponseParseError {
+            offset,
+            expected,
+            found: buf.get(offset).copied(),
+        };
 
-        parsers::response().parse(buf).into_result()
+        let mut lines = Vec::new();
+        let mut at = 0;
+
+        loop {
+            let mut digits = [0; 3];
+
+            for (i, digit) in digits.iter_mut().enumerate() {
+                let first = if i == 0 { b'2' } else { b'0' };
+                let last = if i == 0 { b'5' } else { b'9' };
+
+                match buf.get(at + i) {
+                    Some(byte) if (first..=last).contains(byte) => *digit = byte - b'0',
+                    _ => return Err(fail(at + i, SmtpResponseExpected::ReplyCode)),
+                }
+            }
+
+            at += 3;
+
+            let last = match buf.get(at) {
+                Some(b'-') => {
+                    at += 1;
+                    false
+                }
+                Some(b' ') => {
+                    at += 1;
+                    true
+                }
+                Some(b'\r') => true,
+                _ => return Err(fail(at, SmtpResponseExpected::Separator)),
+            };
+
+            let is_text = |b: &u8| matches!(*b, 0x09 | 0x20..=0x7e | 0x80..=0xff);
+            let len = buf[at..].iter().position(|b| !is_text(b));
+            let text = &buf[at..at + len.unwrap_or(buf.len() - at)];
+            at += text.len();
+
+            if buf.get(at) != Some(&b'\r') {
+                return Err(fail(at, SmtpResponseExpected::Text));
+            }
+
+            if buf.get(at + 1) != Some(&b'\n') {
+                return Err(fail(at + 1, SmtpResponseExpected::Crlf));
+            }
+
+            at += 2;
+            lines.push(SmtpText(String::from_utf8_lossy(text)));
+
+            if last {
+                if at < buf.len() {
+                    return Err(fail(at, SmtpResponseExpected::End));
+                }
+
+                let [class, subject, detail] = digits;
+                let code = SmtpReplyCode {
+                    class,
+                    subject,
+                    detail,
+                };
+
+                let lines = SmtpVec1::unvalidated(lines);
+                return Ok(SmtpResponse::new_multiline(code, lines));
+            }
+        }
     }
 
     /// Creates a new single-line response.
@@ -95,156 +215,48 @@ impl SmtpResponse<'_> {
     }
 }
 
-/// Reads the response `buf` holds, `None` when [`parsers::response`]
-/// would refuse it.
-///
-/// It takes the same grammar, code and text bytes as the parser and builds
-/// the same response: the code of the last line, and one text per line,
-/// empty when absent.
-fn parse_well_formed(buf: &[u8]) -> Option<SmtpResponse<'_>> {
-    let mut lines = Vec::new();
-    let mut rest = buf;
+/// Converts bytes into a ready-to-be-printed form: one line of printable
+/// ASCII, so a peer's bytes can neither split nor forge a log line.
+pub(crate) fn escape_byte_string(bytes: impl AsRef<[u8]>) -> String {
+    let bytes = bytes.as_ref();
 
-    loop {
-        let [
-            class @ b'2'..=b'5',
-            subject @ b'0'..=b'9',
-            detail @ b'0'..=b'9',
-            after @ ..,
-        ] = rest
-        else {
-            return None;
-        };
-
-        let (last, after) = match after {
-            [b'-', after @ ..] => (false, after),
-            [b' ', after @ ..] => (true, after),
-            [b'\r', ..] => (true, after),
-            _ => return None,
-        };
-
-        let is_text = |b: &u8| matches!(*b, 0x09 | 0x20..=0x7e | 0x80..=0xff);
-        let len = after.iter().position(|b| !is_text(b));
-        let (text, after) = after.split_at(len.unwrap_or(after.len()));
-        rest = after.strip_prefix(b"\r\n")?;
-        lines.push(SmtpText(String::from_utf8_lossy(text)));
-
-        if last {
-            if !rest.is_empty() {
-                return None;
-            }
-
-            let code = SmtpReplyCode {
-                class: class - b'0',
-                subject: subject - b'0',
-                detail: detail - b'0',
-            };
-
-            let lines = SmtpVec1::unvalidated(lines);
-            return Some(SmtpResponse::new_multiline(code, lines));
-        }
-    }
-}
-
-pub(crate) mod parsers {
-    //! Chumsky parser for the SMTP response.
-
-    use alloc::{borrow::Cow, vec::Vec};
-
-    use chumsky::prelude::*;
-
-    use crate::{
-        rfc5321::{
-            reply_code::parsers::reply_code as reply_code_parser,
-            response::SmtpResponse,
-            text::{SmtpText, parsers::text as text_parser},
-            vec1::SmtpVec1,
-        },
-        utils::parsers::{Extra, crlf, sp},
-    };
-
-    /// SMTP response parser.
-    ///
-    /// ```abnf
-    /// Replies        = *( Reply-line ) Final-Reply
-    /// Reply-line     = Reply-code "-" [ textstring ] CRLF
-    /// Final-Reply    = Reply-code [ SP [ textstring ] ] CRLF
-    /// Reply-code     = %x32-35 %x30-35 %x30-39
-    /// ```
-    pub(crate) fn response<'a>() -> impl Parser<'a, &'a [u8], SmtpResponse<'a>, Extra<'a>> + Clone {
-        // NOTE: continuation: code '-' [text] CRLF
-        let cont = reply_code_parser()
-            .then_ignore(just(b'-'))
-            .then(text_parser().or_not())
-            .then_ignore(crlf());
-        // NOTE: final: code [SP [text]] CRLF
-        let last = reply_code_parser()
-            .then(sp().ignore_then(text_parser().or_not()).or_not())
-            .map(|(code, text)| (code, text.flatten()))
-            .then_ignore(crlf());
-
-        cont.repeated()
-            .collect::<Vec<_>>()
-            .then(last)
-            .map(|(conts, (code, last_text))| {
-                let mut lines: Vec<SmtpText> = conts
-                    .into_iter()
-                    .map(|(_, t)| t.unwrap_or(SmtpText(Cow::Borrowed(""))))
-                    .collect();
-                lines.push(last_text.unwrap_or(SmtpText(Cow::Borrowed(""))));
-                let lines = SmtpVec1::unvalidated(lines);
-                SmtpResponse::new_multiline(code, lines)
-            })
-            .labelled("SMTP response")
-    }
+    bytes
+        .iter()
+        .map(|byte| match byte {
+            0x00..=0x08 => format!("\\x{byte:02x}"),
+            0x09 => String::from("\\t"),
+            0x0A => String::from("\\n"),
+            0x0B => format!("\\x{byte:02x}"),
+            0x0C => format!("\\x{byte:02x}"),
+            0x0D => String::from("\\r"),
+            0x0e..=0x1f => format!("\\x{byte:02x}"),
+            0x20..=0x21 => format!("{}", *byte as char),
+            0x22 => String::from("\\\""),
+            0x23..=0x5B => format!("{}", *byte as char),
+            0x5C => String::from("\\\\"),
+            0x5D..=0x7E => format!("{}", *byte as char),
+            0x7f => format!("\\x{byte:02x}"),
+            0x80..=0xff => format!("\\x{byte:02x}"),
+        })
+        .collect::<Vec<String>>()
+        .join("")
 }
 
 #[cfg(test)]
 mod tests {
     use alloc::vec::Vec;
 
-    use chumsky::Parser;
+    use crate::rfc5321::response::escape_byte_string;
 
-    use crate::rfc5321::response::{parse_well_formed, parsers};
-
-    /// The hand-written reader and the parser agree on every input one byte
-    /// away from a reply: each byte replaced by every value, every value
-    /// inserted before each byte and at the end, and each truncation.
+    /// Logged peer bytes never carry a raw control or non-ASCII byte, so a
+    /// trace line cannot be split or forged by the peer.
     #[test]
-    fn well_formed_path_matches_the_parser() {
-        let replies: [&[u8]; 6] = [
-            b"250 2.0.0 Ok\r\n",
-            b"354\r\n",
-            b"421 \r\n",
-            b"220-a\tb\xc3\xa9\r\n220-\r\n220 c\r\n",
-            b"599-x\r\n500\r\n",
-            b"250-~\r\n250 \x80\xff\r\n",
-        ];
+    fn escaped_bytes_print_as_one_line_of_ascii() {
+        let every: Vec<u8> = (0..=255).collect();
+        let escaped = escape_byte_string(&every);
+        assert!(escaped.bytes().all(|b| b.is_ascii_graphic() || b == b' '));
 
-        let check = |input: &[u8]| {
-            let expected = parsers::response().parse(input).into_result().ok();
-            let actual = parse_well_formed(input);
-            assert_eq!(actual, expected, "input {}", input.escape_ascii());
-        };
-
-        for reply in replies {
-            assert!(parse_well_formed(reply).is_some());
-
-            for at in 0..=reply.len() {
-                check(&reply[..at]);
-
-                for byte in 0..=u8::MAX {
-                    let mut input = Vec::from(reply);
-                    input.insert(at, byte);
-                    check(&input);
-
-                    if at < reply.len() {
-                        let mut input = Vec::from(reply);
-                        input[at] = byte;
-                        check(&input);
-                    }
-                }
-            }
-        }
+        let escaped = escape_byte_string(b"250 ok\r\n\t\"\\\x00\x0b\x7f\xff");
+        assert_eq!(escaped, r#"250 ok\r\n\t\"\\\x00\x0b\x7f\xff"#);
     }
 }

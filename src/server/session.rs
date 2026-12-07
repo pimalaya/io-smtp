@@ -35,7 +35,6 @@ use crate::{
         mailbox::SmtpMailbox,
         path::{SmtpForwardPath, SmtpReversePath},
     },
-    scan::position,
     server::{
         command::{
             SmtpServerBody, SmtpServerCommand, SmtpServerCommandError, SmtpServerMailParams,
@@ -612,7 +611,7 @@ impl SmtpServerSession {
     fn take_line(&mut self, limit: usize) -> Line {
         let rest = &self.input[self.pos..];
 
-        match position(rest, |b| b == b'\n') {
+        match memchr::memchr(b'\n', rest) {
             Some(i) => {
                 let start = self.pos;
                 self.pos += i + 1;
@@ -672,7 +671,7 @@ impl SmtpServerSession {
             let mut len = 0;
 
             let line_end = loop {
-                let Some(i) = position(&rest[len..], |b| b == b'\n') else {
+                let Some(i) = memchr::memchr(b'\n', &rest[len..]) else {
                     len = rest.len();
                     break false;
                 };

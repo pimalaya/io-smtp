@@ -6,17 +6,19 @@
 //! RSET, QUIT) fails with [`SmtpCommandError`], which names it and holds
 //! either the reply that refused it, or the exchange that failed.
 
-use core::{error::Error, fmt};
+use core::{error::Error, fmt, future::Future};
 
-use alloc::{string::String, vec::Vec};
+use alloc::{borrow::Cow, string::String};
 
 use bounded_static::IntoBoundedStatic;
 use log::{debug, trace};
 
 use crate::{
     coroutine::SmtpIo,
-    rfc5321::{reply_code::SmtpReplyCode, response::SmtpResponse},
-    utils::{escape_byte_string, parsers::format_rich_errors},
+    rfc5321::{
+        reply_code::SmtpReplyCode,
+        response::{SmtpResponse, SmtpResponseParseError, escape_byte_string},
+    },
 };
 use io_free::{
     io::Io,
@@ -40,7 +42,7 @@ pub enum SmtpCommandSendError {
     /// The reply grew past the given limit before it completed.
     TooLarge(usize),
     /// The reply could not be parsed as an SMTP response.
-    ParseResponse(String),
+    ParseResponse(SmtpResponseParseError),
     /// The host failed a network request.
     Net(NetError),
 }
@@ -50,7 +52,7 @@ impl fmt::Display for SmtpCommandSendError {
         match self {
             Self::Eof => f.write_str("Reached unexpected EOF on SMTP stream"),
             Self::TooLarge(n) => write!(f, "SMTP reply exceeds {n} bytes"),
-            Self::ParseResponse(err) => write!(f, "Parse SMTP response error: {err}"),
+            Self::ParseResponse(_) => f.write_str("Malformed SMTP reply"),
             Self::Net(_) => f.write_str("SMTP command failed"),
         }
     }
@@ -59,6 +61,7 @@ impl fmt::Display for SmtpCommandSendError {
 impl Error for SmtpCommandSendError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
+            Self::ParseResponse(err) => Some(err),
             Self::Net(err) => Some(err),
             _ => None,
         }
@@ -130,24 +133,27 @@ pub enum SmtpCommandFailure {
     Send(SmtpCommandSendError),
 }
 
-/// Writes one SMTP command, given as pieces, and parses its reply.
-pub async fn smtp_command_send<V: SmtpIo>(
+/// Writes one SMTP command and parses its reply.
+///
+/// A command built in a `Vec` reaches the host without a copy; a borrowed
+/// one, such as `b"RSET\r\n"`, is copied once into the buffer the host
+/// takes.
+pub fn smtp_command_send<'a, V: SmtpIo>(
     io: Io<V>,
     handle: Handle,
-    command: &[&[u8]],
-) -> Result<SmtpResponse<'static>, SmtpCommandSendError> {
-    io.write(handle, command).await?;
-    reply_read(io, handle).await
+    command: impl Into<Cow<'a, [u8]>>,
+) -> impl Future<Output = Result<SmtpResponse<'static>, SmtpCommandSendError>> {
+    command_send(io, handle, command.into())
 }
 
-/// Writes one SMTP command built in a buffer of its own, handed to the
-/// host without a copy, and parses its reply.
-pub(crate) async fn smtp_command_send_owned<V: SmtpIo>(
+/// The body of [`smtp_command_send`], one future whatever the type of the
+/// command given.
+async fn command_send<V: SmtpIo>(
     io: Io<V>,
     handle: Handle,
-    command: Vec<u8>,
+    command: Cow<'_, [u8]>,
 ) -> Result<SmtpResponse<'static>, SmtpCommandSendError> {
-    io.write_owned(handle, command).await?;
+    io.write_owned(handle, command.into_owned()).await?;
     reply_read(io, handle).await
 }
 
@@ -224,10 +230,7 @@ pub(crate) async fn response_read<V: SmtpIo>(
 
         Some(match SmtpResponse::parse(&data[..end]) {
             Ok(response) => Ok(response.into_static()),
-            Err(errors) => {
-                let reason = format_rich_errors(errors);
-                Err(SmtpCommandSendError::ParseResponse(reason))
-            }
+            Err(err) => Err(SmtpCommandSendError::ParseResponse(err)),
         })
     });
 

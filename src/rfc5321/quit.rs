@@ -61,7 +61,7 @@ use io_free::{io::Io, net::Handle};
 
 /// Sends `QUIT`.
 pub async fn smtp_quit<V: SmtpIo>(io: Io<V>, handle: Handle) -> Result<(), SmtpCommandError> {
-    let reply = smtp_command_send(io, handle, &[b"QUIT\r\n"]).await;
+    let reply = smtp_command_send(io, handle, b"QUIT\r\n").await;
     smtp_command_reply("QUIT", reply, &[SmtpReplyCode::SERVICE_CLOSING])?;
 
     debug!("quit accepted");

@@ -83,7 +83,7 @@ impl<'a> From<SmtpNoopCommand<'a>> for Vec<u8> {
 
 /// Sends `NOOP`.
 pub async fn smtp_noop<V: SmtpIo>(io: Io<V>, handle: Handle) -> Result<(), SmtpCommandError> {
-    let reply = smtp_command_send(io, handle, &[b"NOOP\r\n"]).await;
+    let reply = smtp_command_send(io, handle, b"NOOP\r\n").await;
     smtp_command_reply("NOOP", reply, &[SmtpReplyCode::OK])?;
 
     debug!("noop accepted");

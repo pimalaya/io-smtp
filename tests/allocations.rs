@@ -172,7 +172,7 @@ fn host<F: Future>(coroutine: F, replies: &[&[u8]]) -> (F::Output, usize) {
 fn a_command_is_held_in_one_buffer() {
     let io = Io::<Smtp>::new();
     let ehlo = SmtpEhloDomain::try_from("localhost").unwrap();
-    let helo = SmtpDomain::parse(b"localhost").unwrap();
+    let helo = SmtpDomain::try_from("localhost").unwrap();
     let alice = SmtpMailbox::try_from("alice@localhost").unwrap();
     let from = SmtpReversePath::SmtpMailbox(alice);
     let to = SmtpForwardPath(SmtpMailbox::try_from("bob@localhost").unwrap());

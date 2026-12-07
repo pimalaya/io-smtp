@@ -740,8 +740,8 @@ fn the_connection_is_lost_mid_reply_only() {
         SmtpClientError::MessageSend(SmtpMessageSendError::Data(SmtpDataError::Send(
             SmtpCommandSendError::TooLarge(1),
         ))),
-        SmtpClientError::SessionOpen(SmtpSessionOpenError::Greeting(SmtpGreetingGetError::Net(
-            NetError::TimedOut,
+        SmtpClientError::SessionOpen(SmtpSessionOpenError::Greeting(SmtpGreetingGetError::Send(
+            SmtpCommandSendError::Net(NetError::TimedOut),
         ))),
         SmtpClientError::SessionOpen(SmtpSessionOpenError::StartTlsInjection),
         SmtpClientError::StartTls(SmtpStartTlsError::Injection),
@@ -948,7 +948,7 @@ mod connect {
     use io_smtp::{
         client::{IO, SmtpClient, SmtpClientError, SmtpClientStd, SmtpClientStdConnectOptions},
         rfc5321::greeting::SmtpGreetingGetError,
-        send::{SmtpCommandError, SmtpCommandFailure},
+        send::{SmtpCommandError, SmtpCommandFailure, SmtpCommandSendError},
         session::{SmtpSessionOpenError, SmtpSessionOpenOptions},
     };
     use pimalaya_stream::{
@@ -1361,7 +1361,10 @@ mod connect {
             panic!("expected a greeting failure, got {err:?}");
         };
         assert!(
-            matches!(greeting, SmtpGreetingGetError::Net(NetError::TimedOut)),
+            matches!(
+                greeting,
+                SmtpGreetingGetError::Send(SmtpCommandSendError::Net(NetError::TimedOut))
+            ),
             "{greeting:?}"
         );
         assert!(err.is_connection_lost(), "{err:?}");

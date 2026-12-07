@@ -10,7 +10,7 @@ How the coroutines read what a server answers: the greeting, the `EHLO` response
 
 ## Requirement: Replies are bounded
 
-The coroutines reading a reply (the greeting, `EHLO`, `STARTTLS` and every command) SHALL fail with `TooLarge(SMTP_MAX_REPLY_LEN)` once the bytes buffered for one reply exceed `SMTP_MAX_REPLY_LEN`, 64 KiB, instead of reading on. Bytes past the end of a complete reply SHALL not count against it. A reply line holds 512 bytes at most (RFC 5321 4.5.3.1.5), so the limit leaves room for the longest `EHLO` response while a server that never ends its reply cannot exhaust memory.
+The coroutines reading a reply (the greeting, `EHLO`, `STARTTLS` and every command) SHALL fail with `SmtpCommandSendError::TooLarge(SMTP_MAX_REPLY_LEN)`, held by their `Send` variant, once the bytes buffered for one reply exceed `SMTP_MAX_REPLY_LEN`, 64 KiB, instead of reading on. Bytes past the end of a complete reply SHALL not count against it. A reply line holds 512 bytes at most (RFC 5321 4.5.3.1.5), so the limit leaves room for the longest `EHLO` response while a server that never ends its reply cannot exhaust memory.
 
 ### Scenario: An endless multi-line reply
 - GIVEN a server answering with `250-` continuation lines forever
@@ -28,11 +28,11 @@ The coroutines reading a reply (the greeting, `EHLO`, `STARTTLS` and every comma
 
 ## Requirement: Replies are fuzzed
 
-A `reply` fuzz target SHALL feed arbitrary reads followed by EOF to the reading coroutines and to the LOGIN and SCRAM-SHA-256 exchanges, and the first read to the reply, greeting, EHLO and challenge parsers, asserting no panic, no read asked for after EOF more than twice, and no `TooLarge` before the limit was passed. It SHALL also assert that a reply parses as a greeting exactly when its code is 220 and as an `EHLO` response exactly when it is 250, and that neither coroutine reports such a reply as refused.
+A `reply` fuzz target SHALL feed arbitrary reads followed by EOF to the reading coroutines and to the LOGIN and SCRAM-SHA-256 exchanges, and the first read to the reply and challenge parsers, asserting no panic, no read asked for after EOF more than twice, and no `TooLarge` before the limit was passed. It SHALL also assert that a parsed reply is complete and reads as a greeting and as an `EHLO` response, that a parse error points at a byte of the input or at its end and names the byte found there, and that neither the greeting nor the `EHLO` coroutine reports a 220, respectively 250, as refused.
 
 ## Requirement: A last line may be the code alone
 
-The reply, greeting and `EHLO` parsers and their completeness checks SHALL take a last line of the code alone, with or without its space, as the end of the reply (RFC 5321 4.2.1), its text being empty.
+The reply parser and the reply, greeting and `EHLO` completeness checks SHALL take a last line of the code alone, with or without its space, as the end of the reply (RFC 5321 4.2.1), its text being empty.
 
 ### Scenario: A bare code
 - GIVEN a server answering `250-First line\r\n250\r\n`
@@ -45,7 +45,7 @@ Reply text SHALL accept HT, every byte from 0x20 but DEL, decoded as UTF-8 with 
 
 ## Requirement: A refused greeting or EHLO is a rejection
 
-`smtp_greeting_get` and `smtp_ehlo` SHALL read their reply as any other reply, and SHALL complete with `Rejected { code, message }` when its code is not 220, respectively 250. `ParseResponse` SHALL be left to bytes that are no reply at all. A caller can so tell a transient refusal from a permanent one, and an `EHLO` the server does not know (500, 502) from the rest.
+`smtp_greeting_get` and `smtp_ehlo` SHALL read their reply as any other reply, and SHALL complete with `Rejected { code, message }` when its code is not 220, respectively 250. `Send(ParseResponse(..))` SHALL be left to bytes that are no reply at all. `SmtpGreeting::from_response` and `SmtpEhloResponse::from_response` SHALL read a reply whatever its code: checking it is the coroutines' part. A caller can so tell a transient refusal from a permanent one, and an `EHLO` the server does not know (500, 502) from the rest.
 
 ### Scenario: A banner turning the client away
 - GIVEN a server greeting with `554-5.7.1 Service unavailable\r\n554 5.7.1 client host blocked\r\n`
@@ -65,9 +65,18 @@ The greeting and the `EHLO` response SHALL take the first word of their first li
 - WHEN the greeting is read
 - THEN it completes with the name `[192.0.2.1]` and the text `ESMTP ready`
 
-## Requirement: Well-formed replies skip the parser
+## Requirement: A malformed reply names where it breaks
 
-`SmtpResponse::parse`, which every reading coroutine calls, SHALL read a well-formed reply without the parser combinators and SHALL return for it what the chumsky parser returns. Any other input SHALL go to the chumsky parser, so that the errors of a malformed reply stay its own. A unit test SHALL check that both agree on every input one byte away from a set of replies.
+`SmtpResponse::parse`, which every reading coroutine calls, SHALL read `*( code "-" [text] CRLF ) code [SP [text]] CRLF` by hand, consuming its whole input, with no parser combinator crate. On any other input it SHALL fail with `SmtpResponseParseError`: the `offset` of the first byte off the grammar, the byte `found` there (none at the end of the input), and what the grammar `expected` there: `ReplyCode` (a digit, the first 2 to 5), `Separator` (`-`, a space or CRLF after the code), `Text` (a text byte or the CRLF ending the line), `Crlf` (the LF after a CR) or `End` (nothing past the last line). Its message SHALL print the found byte escaped, so a peer's bytes cannot break the line it is printed on. A reading coroutine SHALL return it as the source of `SmtpCommandSendError::ParseResponse`. Tests SHALL pin each class, and SHALL check on every input one byte away from a set of replies that the error points at a byte of the input or at its end.
+
+### Scenario: A malformed reply under NOOP
+- GIVEN a server answering `NOOP` with `250x a\r\n250 b\r\n`
+- WHEN the error chain is walked through `source()`
+- THEN it reads `SMTP NOOP failed`, `Malformed SMTP reply`, `Parse SMTP response error: expected '-', ' ' or CRLF at byte 3, found "x"`
+
+## Requirement: The greeting and EHLO wrap the exchange
+
+`SmtpGreetingGetError` and `SmtpEhloError` SHALL hold `Rejected { code, message }` and `Send(SmtpCommandSendError)`, as the other command errors do. `Send` SHALL print `SMTP greeting failed`, respectively `SMTP EHLO failed`, and SHALL return the exchange error (end of stream, oversized or malformed reply, network failure) as its source.
 
 ## Requirement: The end of a reply is searched once
 

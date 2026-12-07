@@ -4,9 +4,9 @@
 //! whatever a server sends, split however the transport splits it, the
 //! coroutines answer or fail, never panic, never spin on EOF, and never
 //! refuse a reply as too large before it outgrew the limit, nor fill the
-//! host's read buffer before. A reply reads as a greeting when its code is
-//! 220, as an EHLO response when it is 250, and neither is ever reported as
-//! refused.
+//! host's read buffer before. A parsed reply is complete and reads as a
+//! greeting and an EHLO response; a refused one points at a byte of it.
+//! The greeting and EHLO coroutines never report 220 and 250 as refused.
 
 use std::{future::Future, pin::pin};
 
@@ -26,9 +26,12 @@ use io_smtp::{
     rfc3207::starttls::smtp_start_tls,
     rfc4954::auth_data::{SmtpAuthData, parse_challenge},
     rfc5321::{
-        ehlo_domain::SmtpEhloDomain, ehlo::SmtpEhloResponse, greeting::SmtpGreeting, response::SmtpResponse,
+        ehlo::SmtpEhloResponse,
         ehlo::{SmtpEhloError, smtp_ehlo},
+        ehlo_domain::SmtpEhloDomain,
+        greeting::SmtpGreeting,
         greeting::{SmtpGreetingGetError, smtp_greeting_get},
+        response::SmtpResponse,
     },
     rfc7677::auth_scram_sha_256::{SmtpAuthScramSha256Options, smtp_auth_scram_sha256},
     sasl::auth_login::{SmtpAuthLoginOptions, smtp_auth_login},
@@ -52,9 +55,21 @@ struct Input {
 
 fuzz_target!(|input: Input| {
     if let Some(first) = input.reads.first() {
-        let code = SmtpResponse::parse(first).ok().map(|r| r.code.code());
-        assert_eq!(SmtpGreeting::parse(first).is_ok(), code == Some(220));
-        assert_eq!(SmtpEhloResponse::parse(first).is_ok(), code == Some(250));
+        match SmtpResponse::parse(first) {
+            Ok(response) => {
+                assert!(
+                    SmtpResponse::is_complete(first),
+                    "parsed an incomplete reply"
+                );
+                let _ = SmtpGreeting::from_response(response.clone());
+                let _ = SmtpEhloResponse::from_response(response);
+            }
+            Err(err) => {
+                assert!(err.offset <= first.len(), "error past the input");
+                assert_eq!(err.found, first.get(err.offset).copied());
+                let _ = err.to_string();
+            }
+        }
 
         let _ = SmtpAuthData::parse(first);
         let _ = parse_challenge(&String::from_utf8_lossy(first));
@@ -76,7 +91,7 @@ fuzz_target!(|input: Input| {
 
     let _ = check(smtp_start_tls(IO, HANDLE), &input.reads);
 
-    let send = smtp_command_send(IO, HANDLE, &[b"NOOP\r\n"]);
+    let send = smtp_command_send(IO, HANDLE, b"NOOP\r\n");
     let (fed, result) = check(send, &input.reads);
 
     if let Err(SmtpCommandSendError::TooLarge(limit)) = result {

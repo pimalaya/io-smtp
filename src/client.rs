@@ -297,10 +297,7 @@ fn command_lost(err: &SmtpCommandError) -> bool {
 fn greeting_lost(err: &SmtpGreetingGetError) -> bool {
     match err {
         SmtpGreetingGetError::Rejected { code, .. } => *code == CLOSING,
-        SmtpGreetingGetError::Eof
-        | SmtpGreetingGetError::TooLarge(_)
-        | SmtpGreetingGetError::ParseResponse(_)
-        | SmtpGreetingGetError::Net(_) => true,
+        SmtpGreetingGetError::Send(_) => true,
     }
 }
 
@@ -309,10 +306,7 @@ fn greeting_lost(err: &SmtpGreetingGetError) -> bool {
 fn ehlo_lost(err: &SmtpEhloError) -> bool {
     match err {
         SmtpEhloError::Rejected { code, .. } => *code == CLOSING,
-        SmtpEhloError::Eof
-        | SmtpEhloError::TooLarge(_)
-        | SmtpEhloError::ParseResponse(_)
-        | SmtpEhloError::Net(_) => true,
+        SmtpEhloError::Send(_) => true,
     }
 }
 

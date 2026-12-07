@@ -99,7 +99,7 @@ use crate::{
         ehlo::SmtpEhloError, ehlo_domain::SmtpEhloDomain, reply_code::SmtpReplyCode,
         response::SmtpResponse,
     },
-    send::{SmtpCommandSendError, smtp_command_send_owned},
+    send::{SmtpCommandSendError, smtp_command_send},
 };
 use io_free::{io::Io, net::Handle};
 
@@ -224,7 +224,7 @@ pub async fn smtp_auth_login<V: SmtpIo>(
     .into();
 
     debug!("send auth login");
-    let response = smtp_command_send_owned(io, handle, command).await?;
+    let response = smtp_command_send(io, handle, command).await?;
 
     if response.code != SmtpReplyCode::AUTH_CONTINUE {
         return Err(rejected_or_missing_challenge(&response));

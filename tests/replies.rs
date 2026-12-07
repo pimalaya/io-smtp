@@ -5,9 +5,24 @@
 
 mod scripted;
 
-use io_smtp::client::SmtpClient;
+use std::error::Error;
+
+use io_smtp::{client::SmtpClient, rfc5321::ehlo_domain::SmtpEhloDomain};
 
 use crate::scripted::Replies;
+
+/// Every message of the chain, outermost first.
+fn chain(err: &(dyn Error + 'static)) -> Vec<String> {
+    let mut messages = vec![err.to_string()];
+    let mut source = err.source();
+
+    while let Some(err) = source {
+        messages.push(err.to_string());
+        source = err.source();
+    }
+
+    messages
+}
 
 /// Reads the greeting then sends NOOP, returning how each ended.
 fn greeting_then_noop(chunks: Vec<&'static [u8]>) -> (Result<String, String>, Result<(), String>) {
@@ -32,6 +47,52 @@ fn a_reply_ends_the_same_whatever_the_reads() {
     assert_eq!(whole, (Ok(String::from("mx")), Ok(())));
 }
 
+/// A malformed reply reads link by link, the parse error last, naming
+/// where the reply left the grammar.
+#[test]
+fn a_malformed_reply_reads_link_by_link() {
+    let mut client = Replies::new([&b"250x a\r\n250 b\r\n"[..]]);
+    let err = client.noop().unwrap_err();
+
+    let expected = [
+        "SMTP NOOP failed",
+        "Malformed SMTP reply",
+        "Parse SMTP response error: expected '-', ' ' or CRLF at byte 3, found \"x\"",
+    ];
+
+    assert_eq!(chain(&err), expected);
+}
+
+/// The greeting and EHLO failures say their level only, the exchange that
+/// failed coming next as their source.
+#[test]
+fn greeting_and_ehlo_failures_give_the_exchange_as_source() {
+    let mut client = Replies::new([&b"220 mx\r\n"[..], b"250-a\r\n25x b\r\n"]);
+    client.greeting().unwrap();
+    let domain = SmtpEhloDomain::try_from("localhost").unwrap();
+    let err = client.ehlo(domain).unwrap_err();
+
+    let expected = [
+        "SMTP EHLO failed",
+        "Malformed SMTP reply",
+        "Parse SMTP response error: expected a reply code digit at byte 9, found \"x\"",
+    ];
+
+    assert_eq!(chain(&err), expected);
+
+    let mut client = Replies::new([]);
+    let err = client.greeting().unwrap_err();
+
+    let expected = [
+        "SMTP greeting failed",
+        "SMTP command failed",
+        "Network request failed",
+        "peer reset",
+    ];
+
+    assert_eq!(chain(&err), expected);
+}
+
 mod send {
     use core::{error::Error, fmt};
 
@@ -47,7 +108,7 @@ mod send {
         let line = [b"250-".as_slice(), &[b'x'; 58], b"\r\n"].concat();
         let steps = [Write(b"NOOP\r\n"), ReadForever(&line)];
 
-        let send = smtp_command_send(Io::<Smtp>::new(), HANDLE, &[b"NOOP\r\n"]);
+        let send = smtp_command_send(Io::<Smtp>::new(), HANDLE, b"NOOP\r\n");
         let err = script(send, &steps).unwrap_err();
 
         assert!(matches!(
@@ -68,8 +129,8 @@ mod send {
 
         let io = Io::<Smtp>::new();
         let sends = async move {
-            let first = smtp_command_send(io, HANDLE, &[b"NOOP\r\n"]).await;
-            let second = smtp_command_send(io, HANDLE, &[b"NOOP\r\n"]).await;
+            let first = smtp_command_send(io, HANDLE, b"NOOP\r\n").await;
+            let second = smtp_command_send(io, HANDLE, b"NOOP\r\n").await;
             (first, second)
         };
         let (first, second) = script(sends, &steps);
@@ -93,7 +154,7 @@ mod send {
         read.extend_from_slice(&[b'x'; SMTP_MAX_REPLY_LEN]);
         let steps = [Write(b"NOOP\r\n"), Read(&read)];
 
-        let send = smtp_command_send(Io::<Smtp>::new(), HANDLE, &[b"NOOP\r\n"]);
+        let send = smtp_command_send(Io::<Smtp>::new(), HANDLE, b"NOOP\r\n");
         let reply = script(send, &steps).unwrap();
 
         assert_eq!(reply.code.code(), 250);
@@ -108,7 +169,7 @@ mod send {
             Fail(NetError::failed(fmt::Error)),
         ];
 
-        let send = smtp_command_send(Io::<Smtp>::new(), HANDLE, &[b"NOOP\r\n"]);
+        let send = smtp_command_send(Io::<Smtp>::new(), HANDLE, b"NOOP\r\n");
         let err = script(send, &steps).unwrap_err();
 
         let SmtpCommandSendError::Net(net) = &err else {
@@ -125,7 +186,7 @@ mod send {
     fn a_failed_write_returns_before_reading() {
         let steps = [Fail(NetError::Interrupted)];
 
-        let send = smtp_command_send(Io::<Smtp>::new(), HANDLE, &[b"NOOP\r\n"]);
+        let send = smtp_command_send(Io::<Smtp>::new(), HANDLE, b"NOOP\r\n");
         let err = script(send, &steps).unwrap_err();
 
         assert!(matches!(

@@ -100,7 +100,7 @@ fn oauth_xoauth2_rejected() {
     };
 
     let url = Url::parse("smtp://smtp.office365.com:587").unwrap();
-    let domain = SmtpDomain::parse(b"pimalaya.org").unwrap();
+    let domain = SmtpDomain::try_from("pimalaya.org").unwrap();
     match SmtpClientStd::connect(&url, domain.into(), opts) {
         Ok(_) => panic!("Exchange accepted a forged token"),
         Err(err) => {
@@ -133,7 +133,7 @@ fn oauth_message_send() {
     };
 
     let url = Url::parse("smtp://smtp.office365.com:587").unwrap();
-    let domain = SmtpDomain::parse(b"pimalaya.org").unwrap();
+    let domain = SmtpDomain::try_from("pimalaya.org").unwrap();
     let (mut client, _) = SmtpClientStd::connect(&url, domain.into(), opts).expect("connect");
 
     let mailbox = SmtpMailbox::try_from(user.as_str())

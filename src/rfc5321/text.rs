@@ -5,25 +5,36 @@
 
 use core::fmt;
 
+use alloc::borrow::Cow;
 #[cfg(feature = "client")]
 use alloc::borrow::ToOwned;
-use alloc::{borrow::Cow, vec::Vec};
 
 use bounded_static_derive::ToStatic;
-use chumsky::prelude::*;
+
+use crate::rfc5321::syntax_error::SmtpSyntaxError;
 
 /// A human-readable text string used in SMTP responses.
+///
+/// ```abnf
+/// textstring     = 1*(%d09 / %d32-126)
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ToStatic)]
 pub struct SmtpText<'a>(pub(crate) Cow<'a, str>);
 
-impl SmtpText<'_> {
-    /// Parses a text string from raw bytes, consuming the whole
-    /// input.
-    pub fn parse<'a>(bytes: &'a [u8]) -> Result<SmtpText<'a>, Vec<Rich<'a, u8>>> {
-        parsers::text()
-            .then_ignore(end())
-            .parse(bytes)
-            .into_result()
+/// Validates a text string, non-ASCII characters included since any text
+/// must be acceptable (RFC 5321 §4.2): no line break, so it cannot smuggle
+/// a second reply line.
+impl<'a> TryFrom<&'a str> for SmtpText<'a> {
+    type Error = SmtpSyntaxError;
+
+    fn try_from(s: &'a str) -> Result<Self, Self::Error> {
+        let text = |b: u8| matches!(b, 0x09 | 0x20..=0x7e | 0x80..=0xff);
+
+        if !s.is_empty() && s.bytes().all(text) {
+            Ok(Self(Cow::Borrowed(s)))
+        } else {
+            Err(SmtpSyntaxError::Text)
+        }
     }
 }
 
@@ -65,36 +76,5 @@ impl<'a> From<SmtpText<'a>> for Cow<'a, str> {
 impl AsRef<str> for SmtpText<'_> {
     fn as_ref(&self) -> &str {
         self.0.as_ref()
-    }
-}
-
-pub(crate) mod parsers {
-    //! Chumsky parser for the SMTP text string.
-
-    use alloc::string::String;
-
-    use chumsky::prelude::*;
-
-    use crate::{rfc5321::text::SmtpText, utils::parsers::Extra};
-
-    /// SMTP text string parser.
-    ///
-    /// ```abnf
-    /// textstring     = 1*(%d09 / %d32-126)
-    ///                ; HT, SP, Printable US-ASCII
-    /// ```
-    ///
-    /// Bytes from 0x80 are accepted too, decoded as UTF-8 with replacement
-    /// characters, since any text must be acceptable (RFC 5321 §4.2).
-    ///
-    /// Refs: <https://datatracker.ietf.org/doc/html/rfc5321#section-4.2>
-    pub(crate) fn text<'a>() -> impl Parser<'a, &'a [u8], SmtpText<'a>, Extra<'a>> + Clone {
-        any()
-            .filter(|b| matches!(*b, 0x09 | 0x20..=0x7e | 0x80..=0xff))
-            .repeated()
-            .at_least(1)
-            .to_slice()
-            .map(String::from_utf8_lossy)
-            .map(SmtpText)
     }
 }

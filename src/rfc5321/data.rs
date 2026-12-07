@@ -56,11 +56,11 @@ use alloc::{string::String, vec::Vec};
 use core::{error::Error, fmt, mem};
 
 use log::{debug, trace};
+use memchr::memchr2;
 
 use crate::{
     coroutine::SmtpIo,
     rfc5321::reply_code::SmtpReplyCode,
-    scan::position,
     send::{SmtpCommandSendError, response_read, smtp_command_send},
 };
 use io_free::{
@@ -143,7 +143,7 @@ pub async fn smtp_data<V: SmtpIo>(
     handle: Handle,
     message: &[u8],
 ) -> Result<(), SmtpDataError> {
-    let response = smtp_command_send(io, handle, &[b"DATA\r\n"]).await?;
+    let response = smtp_command_send(io, handle, b"DATA\r\n").await?;
 
     if response.code != SmtpReplyCode::START_MAIL_INPUT {
         let code = response.code.code();
@@ -301,11 +301,11 @@ impl<'a> Iterator for SmtpDataPieces<'a> {
 /// follows it.
 ///
 /// The CRLFs left as they are, a message's every line, are skipped here in
-/// a loop over [`position`] rather than one [`SmtpDataPieces::next`] round
+/// a loop over [`memchr2`] rather than one [`SmtpDataPieces::next`] round
 /// each.
 fn rewrite_find(message: &[u8], mut at: usize) -> Option<(usize, usize, bool)> {
     loop {
-        let i = at + position(&message[at..], |b| (b == CR) | (b == LF))?;
+        let i = at + memchr2(CR, LF, &message[at..])?;
 
         match message.get(i..i + 3) {
             Some([CR, LF, b'.']) => return Some((i, i + 2, true)),

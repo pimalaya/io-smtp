@@ -67,8 +67,7 @@
 //! [`coroutine`] defines the requests, the vocabularies, the pump and
 //! the layers, [`send`] the base send-one-command coroutine, [`message`]
 //! the composite whole-message send coroutine, [`session`] the
-//! composite session-opening coroutine, the private utils module the shared
-//! byte-escaping and parser helpers, and [`client`] the client traits
+//! composite session-opening coroutine, and [`client`] the client traits
 //! exposing one method per coroutine and the optional std-blocking client
 //! (std feature) adding an end-to-end connect covering transport,
 //! STARTTLS and SASL.
@@ -137,8 +136,6 @@ pub mod rfc7677;
 #[cfg(feature = "client")]
 #[cfg_attr(docsrs, doc(cfg(feature = "client")))]
 pub mod sasl;
-#[cfg(any(feature = "client", feature = "server"))]
-mod scan;
 #[cfg(feature = "client")]
 #[cfg_attr(docsrs, doc(cfg(feature = "client")))]
 pub mod send;
@@ -148,4 +145,3 @@ pub mod server;
 #[cfg(feature = "client")]
 #[cfg_attr(docsrs, doc(cfg(feature = "client")))]
 pub mod session;
-pub(crate) mod utils;

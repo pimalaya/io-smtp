@@ -73,6 +73,7 @@ use alloc::{borrow::Cow, boxed::Box, string::String, vec::Vec};
 
 use bounded_static::IntoBoundedStatic;
 use log::debug;
+use memchr::memchr2;
 
 use crate::{
     coroutine::SmtpIo,
@@ -84,7 +85,6 @@ use crate::{
         rcpt::smtp_rcpt,
         rset::smtp_rset,
     },
-    scan::position,
     send::{SmtpCommandError, SmtpCommandFailure, SmtpCommandSendError},
 };
 use io_free::{io::Io, net::Handle};
@@ -325,7 +325,7 @@ fn strip_bcc(message: &[u8]) -> Cow<'_, [u8]> {
     while start < message.len() {
         let rest = &message[start..];
 
-        let (len, end) = match position(rest, |b| (b == CR) | (b == LF)) {
+        let (len, end) = match memchr2(CR, LF, rest) {
             Some(i) if rest.get(i..i + 2) == Some(CRLF) => (i, start + i + 2),
             Some(i) => (i, start + i + 1),
             None => (rest.len(), message.len()),

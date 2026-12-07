@@ -5,10 +5,9 @@
 
 use core::fmt;
 
-use alloc::vec::Vec;
-
 use bounded_static_derive::ToStatic;
-use chumsky::prelude::*;
+
+use crate::rfc5321::syntax_error::SmtpSyntaxError;
 
 /// A 3-digit SMTP reply code.
 ///
@@ -229,14 +228,6 @@ impl SmtpReplyCode {
         detail: 5,
     };
 
-    /// Parses a reply code from raw bytes, consuming the whole input.
-    pub fn parse<'a>(bytes: &'a [u8]) -> Result<SmtpReplyCode, Vec<Rich<'a, u8>>> {
-        parsers::reply_code()
-            .then_ignore(end())
-            .parse(bytes)
-            .into_result()
-    }
-
     /// Returns the numeric value of the reply code.
     pub fn code(&self) -> u16 {
         self.class as u16 * 100 + self.subject as u16 * 10 + self.detail as u16
@@ -279,28 +270,23 @@ impl fmt::Display for SmtpReplyCode {
     }
 }
 
-pub(crate) mod parsers {
-    //! Chumsky parser for the SMTP reply code.
+/// Validates a reply code given as a number, 200 to 599.
+///
+/// ```abnf
+/// Reply-code = %x32-35 %x30-39 %x30-39
+/// ```
+impl TryFrom<u16> for SmtpReplyCode {
+    type Error = SmtpSyntaxError;
 
-    use chumsky::prelude::*;
+    fn try_from(code: u16) -> Result<Self, Self::Error> {
+        if !(200..600).contains(&code) {
+            return Err(SmtpSyntaxError::ReplyCode);
+        }
 
-    use crate::{rfc5321::reply_code::SmtpReplyCode, utils::parsers::Extra};
-
-    /// SMTP reply code parser.
-    ///
-    /// ```abnf
-    /// Reply-code = %x32-35 %x30-39 %x30-39
-    /// ```
-    pub(crate) fn reply_code<'a>() -> impl Parser<'a, &'a [u8], SmtpReplyCode, Extra<'a>> + Clone {
-        any()
-            .filter(|b| matches!(b, b'2'..=b'5'))
-            .then(any().filter(|b: &u8| b.is_ascii_digit()))
-            .then(any().filter(|b: &u8| b.is_ascii_digit()))
-            .map(|((class, subject), detail)| SmtpReplyCode {
-                class: class - b'0',
-                subject: subject - b'0',
-                detail: detail - b'0',
-            })
-            .labelled("reply code")
+        Ok(Self {
+            class: (code / 100) as u8,
+            subject: (code / 10 % 10) as u8,
+            detail: (code % 10) as u8,
+        })
     }
 }

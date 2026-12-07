@@ -128,7 +128,7 @@ fn oauth_xoauth2_rejected() {
     };
 
     let url = Url::parse("smtps://smtp.gmail.com:465").unwrap();
-    let domain = SmtpDomain::parse(b"pimalaya.org").unwrap();
+    let domain = SmtpDomain::try_from("pimalaya.org").unwrap();
 
     let err = match SmtpClientStd::connect(&url, domain.into(), opts) {
         Ok(_) => panic!("Gmail accepted a bogus XOAUTH2 token"),

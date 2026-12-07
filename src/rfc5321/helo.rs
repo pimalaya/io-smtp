@@ -60,7 +60,7 @@ use log::debug;
 use crate::{
     coroutine::SmtpIo,
     rfc5321::{domain::SmtpDomain, reply_code::SmtpReplyCode},
-    send::{SmtpCommandError, smtp_command_reply, smtp_command_send_owned},
+    send::{SmtpCommandError, smtp_command_reply, smtp_command_send},
 };
 use io_free::{io::Io, net::Handle};
 
@@ -90,7 +90,7 @@ pub async fn smtp_helo<V: SmtpIo>(
     }
     .into();
 
-    let reply = smtp_command_send_owned(io, handle, command).await;
+    let reply = smtp_command_send(io, handle, command).await;
     smtp_command_reply("HELO", reply, &[SmtpReplyCode::OK])?;
 
     debug!("helo accepted");

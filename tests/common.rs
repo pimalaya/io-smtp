@@ -138,7 +138,7 @@ fn drive<S: Read + Write, F: Future>(
 }
 
 fn run(mut stream: impl Read + Write, auth: Auth, email: &str) {
-    let domain = SmtpDomain::parse(b"pimalaya.org").unwrap();
+    let domain = SmtpDomain::try_from("pimalaya.org").unwrap();
     let ehlo_domain: SmtpEhloDomain<'static> = domain.clone().into();
 
     let io = Io::<Smtp>::new();
@@ -240,7 +240,7 @@ fn run(mut stream: impl Read + Write, auth: Auth, email: &str) {
 pub fn run_client(url: &str, sasl: Option<Sasl>, email: &str, starttls: bool) {
     let _ = env_logger::try_init();
     let url = Url::parse(url).expect("parse SMTP URL");
-    let domain = SmtpDomain::parse(b"pimalaya.org").unwrap();
+    let domain = SmtpDomain::try_from("pimalaya.org").unwrap();
 
     let opts = SmtpClientStdConnectOptions {
         sasl,

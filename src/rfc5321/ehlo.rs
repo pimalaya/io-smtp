@@ -65,7 +65,6 @@ use alloc::{
 
 use bounded_static::IntoBoundedStatic;
 use bounded_static_derive::ToStatic;
-use chumsky::prelude::*;
 use io_free::{
     io::Io,
     net::{Handle, NetError},
@@ -99,10 +98,6 @@ impl<'a> From<SmtpEhloCommand<'a>> for Vec<u8> {
 /// Failure causes during the SMTP EHLO exchange.
 #[derive(Clone, Debug)]
 pub enum SmtpEhloError {
-    /// The stream reached EOF before a complete reply arrived.
-    Eof,
-    /// The reply grew past the given limit before it completed.
-    TooLarge(usize),
     /// The server answered with another code than 250.
     Rejected {
         /// The reply code.
@@ -110,22 +105,17 @@ pub enum SmtpEhloError {
         /// The reply text, every line joined by a space.
         message: String,
     },
-    /// The reply could not be parsed as an SMTP reply.
-    ParseResponse(String),
-    /// The host failed a network request.
-    Net(NetError),
+    /// The command exchange failed.
+    Send(SmtpCommandSendError),
 }
 
 impl fmt::Display for SmtpEhloError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Eof => f.write_str("SMTP EHLO failed: reached unexpected EOF on stream"),
-            Self::TooLarge(n) => write!(f, "SMTP EHLO failed: reply exceeds {n} bytes"),
             Self::Rejected { code, message } => {
                 write!(f, "SMTP EHLO failed: rejected {code} {message}")
             }
-            Self::ParseResponse(err) => write!(f, "SMTP EHLO failed: parse error: {err}"),
-            Self::Net(_) => f.write_str("SMTP EHLO failed"),
+            Self::Send(_) => f.write_str("SMTP EHLO failed"),
         }
     }
 }
@@ -133,15 +123,21 @@ impl fmt::Display for SmtpEhloError {
 impl Error for SmtpEhloError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::Net(err) => Some(err),
-            _ => None,
+            Self::Rejected { .. } => None,
+            Self::Send(err) => Some(err),
         }
+    }
+}
+
+impl From<SmtpCommandSendError> for SmtpEhloError {
+    fn from(err: SmtpCommandSendError) -> Self {
+        Self::Send(err)
     }
 }
 
 impl From<NetError> for SmtpEhloError {
     fn from(err: NetError) -> Self {
-        Self::Net(err)
+        Self::Send(SmtpCommandSendError::Net(err))
     }
 }
 
@@ -164,7 +160,10 @@ pub struct SmtpEhloResponse<'a> {
 
 impl<'a> SmtpEhloResponse<'a> {
     /// Reads the EHLO response out of a reply, whatever its code.
-    pub(crate) fn from_response(response: SmtpResponse<'a>) -> Self {
+    ///
+    /// The server name is not checked against the grammar: it is the first
+    /// word of the first line. Every other line not empty is a capability.
+    pub fn from_response(response: SmtpResponse<'a>) -> Self {
         let mut lines = response.lines.into_iter();
 
         let first = lines.next().unwrap_or(SmtpText(Cow::Borrowed("")));
@@ -189,11 +188,6 @@ impl SmtpEhloResponse<'_> {
     /// It completes as any response does, see [`SmtpResponse::is_complete`].
     pub fn is_complete(buf: &[u8]) -> bool {
         SmtpResponse::is_complete(buf)
-    }
-
-    /// Parses an EHLO response from raw bytes.
-    pub fn parse<'a>(buf: &'a [u8]) -> Result<SmtpEhloResponse<'a>, Vec<Rich<'a, u8>>> {
-        parsers::ehlo_response().parse(buf).into_result()
     }
 
     /// Returns true if the server advertised the given capability keyword.
@@ -239,15 +233,7 @@ pub async fn smtp_ehlo<V: SmtpIo>(
     io.write_owned(handle, command).await?;
     debug!("ehlo sent, awaiting response");
 
-    let response = match response_read(io, handle).await {
-        Ok(response) => response,
-        Err(SmtpCommandSendError::Eof) => return Err(SmtpEhloError::Eof),
-        Err(SmtpCommandSendError::TooLarge(n)) => return Err(SmtpEhloError::TooLarge(n)),
-        Err(SmtpCommandSendError::ParseResponse(reason)) => {
-            return Err(SmtpEhloError::ParseResponse(reason));
-        }
-        Err(SmtpCommandSendError::Net(err)) => return Err(SmtpEhloError::Net(err)),
-    };
+    let response = response_read(io, handle).await?;
 
     if response.code != SmtpReplyCode::OK {
         let code = response.code.code();
@@ -261,41 +247,4 @@ pub async fn smtp_ehlo<V: SmtpIo>(
     debug!("ehlo response parsed");
     trace!("{capabilities:?}");
     Ok(capabilities)
-}
-
-pub(crate) mod parsers {
-    //! Chumsky parser for the SMTP EHLO response.
-
-    use chumsky::prelude::*;
-
-    use crate::{
-        rfc5321::{ehlo::SmtpEhloResponse, reply_code::SmtpReplyCode, response::parsers::response},
-        utils::parsers::Extra,
-    };
-
-    /// SMTP EHLO response parser.
-    ///
-    /// A reply of code 250, single-line or multi-line:
-    ///
-    /// ```abnf
-    /// ehlo-ok-rsp    = ( "250" SP Domain [ SP ehlo-greet ] CRLF )
-    ///                / ( "250-" Domain [ SP ehlo-greet ] CRLF
-    ///                  *( "250-" ehlo-line CRLF )
-    ///                  "250" [ SP ehlo-line ] CRLF )
-    /// ehlo-line      = ehlo-keyword *( SP ehlo-param )
-    /// ```
-    ///
-    /// The server name is not checked against the grammar: it is the first
-    /// word of the first line. Every other line that is not empty is a
-    /// capability.
-    pub(crate) fn ehlo_response<'a>() -> impl Parser<'a, &'a [u8], SmtpEhloResponse<'a>, Extra<'a>>
-    {
-        response().try_map(|response, span| {
-            if response.code == SmtpReplyCode::OK {
-                Ok(SmtpEhloResponse::from_response(response))
-            } else {
-                Err(Rich::custom(span, "expected reply code 250"))
-            }
-        })
-    }
 }

@@ -1,11 +1,11 @@
 //! # SMTP syntax error (RFC 5321 §4.1.2)
 //!
-//! What the validating constructors of the command arguments return
-//! when a string is not the production it should be.
+//! What the validating constructors of the command arguments and reply
+//! parts return when a value is not the production it should be.
 
 use core::{error::Error, fmt};
 
-/// Failure causes when validating a command argument.
+/// Failure causes when validating a command argument or a reply part.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SmtpSyntaxError {
     /// The string is neither a Dot-string nor a Quoted-string.
@@ -24,6 +24,12 @@ pub enum SmtpSyntaxError {
     String,
     /// The string is not a sasl-mech (RFC 4422 §3.1).
     AuthMechanism,
+    /// The string is not an Atom.
+    Atom,
+    /// The string is not a textstring.
+    Text,
+    /// The number is not a Reply-code: three digits, the first 2 to 5.
+    ReplyCode,
 }
 
 impl fmt::Display for SmtpSyntaxError {
@@ -37,6 +43,9 @@ impl fmt::Display for SmtpSyntaxError {
             Self::ParameterValue => "Invalid ESMTP parameter value",
             Self::String => "Invalid SMTP string",
             Self::AuthMechanism => "Invalid SASL mechanism name",
+            Self::Atom => "Invalid SMTP atom",
+            Self::Text => "Invalid SMTP reply text",
+            Self::ReplyCode => "Invalid SMTP reply code",
         })
     }
 }

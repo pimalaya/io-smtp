@@ -61,7 +61,7 @@ use io_free::{io::Io, net::Handle};
 
 /// Sends `RSET`, aborting the current mail transaction.
 pub async fn smtp_rset<V: SmtpIo>(io: Io<V>, handle: Handle) -> Result<(), SmtpCommandError> {
-    let reply = smtp_command_send(io, handle, &[b"RSET\r\n"]).await;
+    let reply = smtp_command_send(io, handle, b"RSET\r\n").await;
     smtp_command_reply("RSET", reply, &[SmtpReplyCode::OK])?;
 
     debug!("rset accepted");

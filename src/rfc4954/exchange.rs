@@ -19,7 +19,7 @@ use crate::{
         reply_code::SmtpReplyCode,
         response::SmtpResponse,
     },
-    send::{SmtpCommandSendError, smtp_command_send_owned},
+    send::{SmtpCommandSendError, smtp_command_send},
 };
 use io_free::{io::Io, net::Handle};
 
@@ -57,7 +57,7 @@ pub(crate) async fn auth_continue<V: SmtpIo>(
     payload: Vec<u8>,
 ) -> Result<SmtpResponse<'static>, SmtpCommandSendError> {
     let data: Vec<u8> = SmtpAuthData::r#continue(payload.into_boxed_slice()).into();
-    smtp_command_send_owned(io, handle, data).await
+    smtp_command_send(io, handle, data).await
 }
 
 /// Cancels the exchange; whatever the server answers, it fails with
@@ -65,7 +65,7 @@ pub(crate) async fn auth_continue<V: SmtpIo>(
 pub(crate) async fn auth_cancel<V: SmtpIo, E>(io: Io<V>, handle: Handle, error: E) -> E {
     debug!("cancel exchange");
     let data: Vec<u8> = SmtpAuthData::Cancel.into();
-    let _ = smtp_command_send_owned(io, handle, data).await;
+    let _ = smtp_command_send(io, handle, data).await;
     error
 }
 
@@ -80,7 +80,7 @@ where
     debug!("cancel exchange");
     let data: Vec<u8> = SmtpAuthData::Cancel.into();
 
-    match smtp_command_send_owned(io, handle, data).await {
+    match smtp_command_send(io, handle, data).await {
         Ok(_) => error,
         Err(err) => err.into(),
     }
@@ -156,7 +156,7 @@ where
     .into();
 
     debug!("send auth {name}");
-    let mut response = smtp_command_send_owned(io, handle, command).await?;
+    let mut response = smtp_command_send(io, handle, command).await?;
     let mut first = true;
 
     loop {

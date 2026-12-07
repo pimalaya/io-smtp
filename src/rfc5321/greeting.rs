@@ -48,15 +48,11 @@
 
 use core::{error::Error, fmt};
 
-use alloc::{borrow::Cow, string::String, vec::Vec};
+use alloc::{borrow::Cow, string::String};
 
 use bounded_static::IntoBoundedStatic;
 use bounded_static_derive::ToStatic;
-use chumsky::prelude::*;
-use io_free::{
-    io::Io,
-    net::{Handle, NetError},
-};
+use io_free::{io::Io, net::Handle};
 use log::{debug, trace};
 
 use crate::{
@@ -68,10 +64,6 @@ use crate::{
 /// Failure causes while reading the SMTP greeting.
 #[derive(Clone, Debug)]
 pub enum SmtpGreetingGetError {
-    /// The stream reached EOF before a complete greeting arrived.
-    Eof,
-    /// The greeting grew past the given limit before it completed.
-    TooLarge(usize),
     /// The server answered with another code than 220.
     Rejected {
         /// The reply code.
@@ -79,26 +71,17 @@ pub enum SmtpGreetingGetError {
         /// The reply text, every line joined by a space.
         message: String,
     },
-    /// The banner could not be parsed as an SMTP reply.
-    ParseResponse(String),
-    /// The host failed a network request.
-    Net(NetError),
+    /// The greeting could not be read.
+    Send(SmtpCommandSendError),
 }
 
 impl fmt::Display for SmtpGreetingGetError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Eof => f.write_str("SMTP greeting failed: reached unexpected EOF on stream"),
-            Self::TooLarge(n) => {
-                write!(f, "SMTP greeting failed: greeting exceeds {n} bytes")
-            }
             Self::Rejected { code, message } => {
                 write!(f, "SMTP greeting failed: rejected {code} {message}")
             }
-            Self::ParseResponse(err) => {
-                write!(f, "SMTP greeting failed: parse error: {err}")
-            }
-            Self::Net(_) => f.write_str("SMTP greeting failed"),
+            Self::Send(_) => f.write_str("SMTP greeting failed"),
         }
     }
 }
@@ -106,9 +89,15 @@ impl fmt::Display for SmtpGreetingGetError {
 impl Error for SmtpGreetingGetError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::Net(err) => Some(err),
-            _ => None,
+            Self::Rejected { .. } => None,
+            Self::Send(err) => Some(err),
         }
+    }
+}
+
+impl From<SmtpCommandSendError> for SmtpGreetingGetError {
+    fn from(err: SmtpCommandSendError) -> Self {
+        Self::Send(err)
     }
 }
 
@@ -124,7 +113,10 @@ pub struct SmtpGreeting<'a> {
 
 impl<'a> SmtpGreeting<'a> {
     /// Reads the greeting out of a reply, whatever its code.
-    pub(crate) fn from_response(response: SmtpResponse<'a>) -> Self {
+    ///
+    /// The server name is not checked against the grammar: it is the first
+    /// word of the first line. The other lines carry nothing to act on.
+    pub fn from_response(response: SmtpResponse<'a>) -> Self {
         let first = response.lines.into_iter().next();
         let first = first.unwrap_or(SmtpText(Cow::Borrowed("")));
         let (domain, text) = first.split_identity();
@@ -140,11 +132,6 @@ impl SmtpGreeting<'_> {
     /// [`SmtpResponse::is_complete`].
     pub fn is_complete(buf: &[u8]) -> bool {
         SmtpResponse::is_complete(buf)
-    }
-
-    /// Parses a greeting from raw bytes.
-    pub fn parse<'a>(buf: &'a [u8]) -> Result<SmtpGreeting<'a>, Vec<Rich<'a, u8>>> {
-        parsers::greeting().parse(buf).into_result()
     }
 
     /// Creates a new greeting.
@@ -170,15 +157,7 @@ pub async fn smtp_greeting_get<V: SmtpIo>(
     io: Io<V>,
     handle: Handle,
 ) -> Result<SmtpGreeting<'static>, SmtpGreetingGetError> {
-    let response = match response_read(io, handle).await {
-        Ok(response) => response,
-        Err(SmtpCommandSendError::Eof) => return Err(SmtpGreetingGetError::Eof),
-        Err(SmtpCommandSendError::TooLarge(n)) => return Err(SmtpGreetingGetError::TooLarge(n)),
-        Err(SmtpCommandSendError::ParseResponse(reason)) => {
-            return Err(SmtpGreetingGetError::ParseResponse(reason));
-        }
-        Err(SmtpCommandSendError::Net(err)) => return Err(SmtpGreetingGetError::Net(err)),
-    };
+    let response = response_read(io, handle).await?;
 
     if response.code != SmtpReplyCode::SERVICE_READY {
         let code = response.code.code();
@@ -191,45 +170,4 @@ pub async fn smtp_greeting_get<V: SmtpIo>(
     debug!("greeting parsed");
     trace!("{greeting:?}");
     Ok(greeting)
-}
-
-pub(crate) mod parsers {
-    //! Chumsky parser for the SMTP greeting.
-
-    use chumsky::prelude::*;
-
-    use crate::{
-        rfc5321::{greeting::SmtpGreeting, reply_code::SmtpReplyCode, response::parsers::response},
-        utils::parsers::Extra,
-    };
-
-    /// SMTP greeting parser.
-    ///
-    /// A reply of code 220, single-line or multi-line:
-    ///
-    /// ```abnf
-    /// Greeting       = ( "220 " (Domain / address-literal)
-    ///                [ SP textstring ] CRLF ) /
-    ///                ( "220-" (Domain / address-literal)
-    ///                [ SP textstring ] CRLF
-    ///                *( "220-" [ textstring ] CRLF )
-    ///                "220" [ SP textstring ] CRLF )
-    /// ```
-    ///
-    /// The server name is not checked against the grammar: it is the first
-    /// word of the first line. Only the first line is retained;
-    /// continuation lines carry text clients do not need to act on.
-    ///
-    /// Refs: <https://datatracker.ietf.org/doc/html/rfc5321#section-4.2>
-    pub(crate) fn greeting<'a>() -> impl Parser<'a, &'a [u8], SmtpGreeting<'a>, Extra<'a>> + Clone {
-        response()
-            .try_map(|response, span| {
-                if response.code == SmtpReplyCode::SERVICE_READY {
-                    Ok(SmtpGreeting::from_response(response))
-                } else {
-                    Err(Rich::custom(span, "expected reply code 220"))
-                }
-            })
-            .labelled("greeting")
-    }
 }

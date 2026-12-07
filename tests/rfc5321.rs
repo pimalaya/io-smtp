@@ -95,7 +95,11 @@ fn rset_ok() {
 
 mod greeting {
     use io_free::{io::Io, net::NetError};
-    use io_smtp::{coroutine::Smtp, rfc5321::greeting::*, send::SMTP_MAX_REPLY_LEN};
+    use io_smtp::{
+        coroutine::Smtp,
+        rfc5321::greeting::*,
+        send::{SMTP_MAX_REPLY_LEN, SmtpCommandSendError},
+    };
 
     use crate::scripted::{HANDLE, Step::*, script};
 
@@ -126,7 +130,7 @@ mod greeting {
         let err = script(smtp_greeting_get(Io::<Smtp>::new(), HANDLE), &steps).unwrap_err();
         assert!(matches!(
             err,
-            SmtpGreetingGetError::TooLarge(SMTP_MAX_REPLY_LEN)
+            SmtpGreetingGetError::Send(SmtpCommandSendError::TooLarge(SMTP_MAX_REPLY_LEN))
         ));
     }
 
@@ -189,7 +193,10 @@ mod greeting {
         let steps = [Read(b"999 not a reply code\r\n")];
 
         let err = script(smtp_greeting_get(Io::<Smtp>::new(), HANDLE), &steps).unwrap_err();
-        assert!(matches!(err, SmtpGreetingGetError::ParseResponse(_)));
+        assert!(matches!(
+            err,
+            SmtpGreetingGetError::Send(SmtpCommandSendError::ParseResponse(_))
+        ));
     }
 
     #[test]
@@ -197,7 +204,10 @@ mod greeting {
         let steps = [Read(b"")];
 
         let err = script(smtp_greeting_get(Io::<Smtp>::new(), HANDLE), &steps).unwrap_err();
-        assert!(matches!(err, SmtpGreetingGetError::Eof));
+        assert!(matches!(
+            err,
+            SmtpGreetingGetError::Send(SmtpCommandSendError::Eof)
+        ));
     }
 
     #[test]
@@ -205,7 +215,10 @@ mod greeting {
         let steps = [Fail(NetError::TimedOut)];
 
         let err = script(smtp_greeting_get(Io::<Smtp>::new(), HANDLE), &steps).unwrap_err();
-        assert!(matches!(err, SmtpGreetingGetError::Net(NetError::TimedOut)));
+        assert!(matches!(
+            err,
+            SmtpGreetingGetError::Send(SmtpCommandSendError::Net(NetError::TimedOut))
+        ));
     }
 }
 
@@ -214,7 +227,7 @@ mod ehlo {
     use io_smtp::{
         coroutine::Smtp,
         rfc5321::{ehlo::*, ehlo_domain::SmtpEhloDomain},
-        send::SMTP_MAX_REPLY_LEN,
+        send::{SMTP_MAX_REPLY_LEN, SmtpCommandSendError},
     };
 
     use crate::scripted::{HANDLE, Step::*, script};
@@ -259,7 +272,10 @@ mod ehlo {
         let steps = [Write(b"EHLO example.com\r\n"), ReadForever(&line)];
 
         let err = script(smtp_ehlo(Io::<Smtp>::new(), HANDLE, &domain), &steps).unwrap_err();
-        assert!(matches!(err, SmtpEhloError::TooLarge(SMTP_MAX_REPLY_LEN)));
+        assert!(matches!(
+            err,
+            SmtpEhloError::Send(SmtpCommandSendError::TooLarge(SMTP_MAX_REPLY_LEN))
+        ));
     }
 
     #[test]
@@ -313,7 +329,10 @@ mod ehlo {
         ];
 
         let err = script(smtp_ehlo(Io::<Smtp>::new(), HANDLE, &domain), &steps).unwrap_err();
-        assert!(matches!(err, SmtpEhloError::ParseResponse(_)));
+        assert!(matches!(
+            err,
+            SmtpEhloError::Send(SmtpCommandSendError::ParseResponse(_))
+        ));
     }
 
     #[test]
@@ -322,7 +341,10 @@ mod ehlo {
         let steps = [Write(b"EHLO example.com\r\n"), Read(b"")];
 
         let err = script(smtp_ehlo(Io::<Smtp>::new(), HANDLE, &domain), &steps).unwrap_err();
-        assert!(matches!(err, SmtpEhloError::Eof));
+        assert!(matches!(
+            err,
+            SmtpEhloError::Send(SmtpCommandSendError::Eof)
+        ));
     }
 
     #[test]
@@ -332,7 +354,10 @@ mod ehlo {
         let domain = ehlo_domain();
         let ehlo = smtp_ehlo(Io::<Smtp>::new(), HANDLE, &domain);
         let err = script(ehlo, &steps).unwrap_err();
-        assert!(matches!(err, SmtpEhloError::Net(NetError::Interrupted)));
+        assert!(matches!(
+            err,
+            SmtpEhloError::Send(SmtpCommandSendError::Net(NetError::Interrupted))
+        ));
     }
 
     #[test]
@@ -342,7 +367,10 @@ mod ehlo {
         let domain = ehlo_domain();
         let ehlo = smtp_ehlo(Io::<Smtp>::new(), HANDLE, &domain);
         let err = script(ehlo, &steps).unwrap_err();
-        assert!(matches!(err, SmtpEhloError::Net(NetError::TimedOut)));
+        assert!(matches!(
+            err,
+            SmtpEhloError::Send(SmtpCommandSendError::Net(NetError::TimedOut))
+        ));
     }
 }
 
@@ -619,10 +647,10 @@ mod data {
         }
     }
 
-    /// Messages longer than a block of [`io_smtp::scan::position`], so that
-    /// line endings fall anywhere in its sixteen-byte blocks and across
-    /// them: a seeded stream of mostly CRLF lines, with bare endings and
-    /// leading dots.
+    /// Messages longer than the vector blocks of the line-ending search
+    /// (`memchr2`), so that line endings fall anywhere in its blocks and
+    /// across them: a seeded stream of mostly CRLF lines, with bare endings
+    /// and leading dots.
     #[test]
     fn matches_a_byte_by_byte_rewrite_on_long_messages() {
         let mut state = 0x2545_f491_4f6c_dd1du64;

@@ -61,7 +61,7 @@ use log::debug;
 use crate::{
     coroutine::SmtpIo,
     rfc5321::{parameter::SmtpParameter, path::SmtpReversePath, reply_code::SmtpReplyCode},
-    send::{SmtpCommandError, smtp_command_reply, smtp_command_send_owned},
+    send::{SmtpCommandError, smtp_command_reply, smtp_command_send},
 };
 use io_free::{io::Io, net::Handle};
 
@@ -100,7 +100,7 @@ pub async fn smtp_mail<V: SmtpIo>(
     }
     .into();
 
-    let reply = smtp_command_send_owned(io, handle, command).await;
+    let reply = smtp_command_send(io, handle, command).await;
     smtp_command_reply("MAIL FROM", reply, &[SmtpReplyCode::OK])?;
 
     debug!("mail from accepted");
