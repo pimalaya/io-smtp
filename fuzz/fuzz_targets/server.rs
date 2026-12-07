@@ -20,8 +20,8 @@ use io_free::{
 use io_smtp::server::{
     reply::SmtpServerReply,
     session::{
-        SMTP_SERVER_MAX_AUTH_LINE_LEN, SmtpServer, SmtpServerConfig, SmtpServerExtensions,
-        SmtpServerMessageVerdict, SmtpServerMode, SmtpServerOutput, SmtpServerSession,
+        SMTP_SERVER_MAX_AUTH_LINE_LEN, SmtpServer, SmtpServerConfig, SmtpServerDelivery,
+        SmtpServerExtensions, SmtpServerMode, SmtpServerOutput, SmtpServerSession,
         SmtpServerVerdict, SmtpServerYield,
     },
 };
@@ -126,26 +126,26 @@ fuzz_target!(|input: Input| {
                 SmtpServerYield::TlsUpgrade(_) => {
                     answer.reply(SmtpServerOutput::TlsUpgrade(Ok(())));
                 }
-                SmtpServerYield::AuthCheck(_) => {
-                    answer.reply(SmtpServerOutput::AuthCheck(single));
+                SmtpServerYield::CredentialsVerify(_) => {
+                    answer.reply(SmtpServerOutput::CredentialsVerify(single));
                 }
-                SmtpServerYield::SenderCheck(_) => {
-                    answer.reply(SmtpServerOutput::SenderCheck(single));
+                SmtpServerYield::SenderAccept(_) => {
+                    answer.reply(SmtpServerOutput::SenderAccept(single));
                 }
-                SmtpServerYield::RecipientCheck(_) => {
-                    answer.reply(SmtpServerOutput::RecipientCheck(single));
+                SmtpServerYield::RecipientAccept(_) => {
+                    answer.reply(SmtpServerOutput::RecipientAccept(single));
                 }
-                SmtpServerYield::MessageCheck(message) => {
+                SmtpServerYield::MessageDeliver(message) => {
                     let recipients = &message.envelope.recipients;
                     assert!(!recipients.is_empty(), "message without recipient");
 
                     let verdict = match reply {
-                        Some(reply) if replies => SmtpServerMessageVerdict::Replies(vec![reply]),
-                        Some(reply) => SmtpServerMessageVerdict::Reply(reply),
-                        None => SmtpServerMessageVerdict::Accept,
+                        Some(reply) if replies => SmtpServerDelivery::Replies(vec![reply]),
+                        Some(reply) => SmtpServerDelivery::Reply(reply),
+                        None => SmtpServerDelivery::Accept,
                     };
 
-                    answer.reply(SmtpServerOutput::MessageCheck(verdict));
+                    answer.reply(SmtpServerOutput::MessageDeliver(verdict));
                 }
             }
         }

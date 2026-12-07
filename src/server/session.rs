@@ -241,7 +241,7 @@ pub enum SmtpServerVerdict {
 
 /// The host's answer to a message.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum SmtpServerMessageVerdict {
+pub enum SmtpServerDelivery {
     /// Accepts, with the default reply, once per recipient in LMTP.
     Accept,
     /// Answers with this reply, once per recipient in LMTP.
@@ -253,35 +253,35 @@ pub enum SmtpServerMessageVerdict {
 }
 
 /// Asks whether credentials are valid.
-pub enum SmtpServerAuthCheck {}
+pub enum SmtpServerCredentialsVerify {}
 
-impl Request for SmtpServerAuthCheck {
+impl Request for SmtpServerCredentialsVerify {
     type Params = SaslServerCredentials;
     type Output<'a> = SmtpServerVerdict;
 }
 
 /// Asks whether to accept a sender.
-pub enum SmtpServerSenderCheck {}
+pub enum SmtpServerSenderAccept {}
 
-impl Request for SmtpServerSenderCheck {
+impl Request for SmtpServerSenderAccept {
     type Params = SmtpServerSender;
     type Output<'a> = SmtpServerVerdict;
 }
 
 /// Asks whether to accept a recipient.
-pub enum SmtpServerRecipientCheck {}
+pub enum SmtpServerRecipientAccept {}
 
-impl Request for SmtpServerRecipientCheck {
+impl Request for SmtpServerRecipientAccept {
     type Params = SmtpServerRecipient;
     type Output<'a> = SmtpServerVerdict;
 }
 
 /// Asks whether to accept a message, one reply per recipient in LMTP.
-pub enum SmtpServerMessageCheck {}
+pub enum SmtpServerMessageDeliver {}
 
-impl Request for SmtpServerMessageCheck {
+impl Request for SmtpServerMessageDeliver {
     type Params = SmtpServerMessage;
-    type Output<'a> = SmtpServerMessageVerdict;
+    type Output<'a> = SmtpServerDelivery;
 }
 
 /// What serving a session asks of a host.
@@ -292,10 +292,10 @@ pub trait SmtpServerIo:
     Yields<NetRead>
     + Yields<NetWrite>
     + Yields<NetTlsUpgrade>
-    + Yields<SmtpServerAuthCheck>
-    + Yields<SmtpServerSenderCheck>
-    + Yields<SmtpServerRecipientCheck>
-    + Yields<SmtpServerMessageCheck>
+    + Yields<SmtpServerCredentialsVerify>
+    + Yields<SmtpServerSenderAccept>
+    + Yields<SmtpServerRecipientAccept>
+    + Yields<SmtpServerMessageDeliver>
 {
 }
 
@@ -303,10 +303,10 @@ impl<V> SmtpServerIo for V where
     V: Yields<NetRead>
         + Yields<NetWrite>
         + Yields<NetTlsUpgrade>
-        + Yields<SmtpServerAuthCheck>
-        + Yields<SmtpServerSenderCheck>
-        + Yields<SmtpServerRecipientCheck>
-        + Yields<SmtpServerMessageCheck>
+        + Yields<SmtpServerCredentialsVerify>
+        + Yields<SmtpServerSenderAccept>
+        + Yields<SmtpServerRecipientAccept>
+        + Yields<SmtpServerMessageDeliver>
 {
 }
 
@@ -315,10 +315,10 @@ vocab! {
         Read(NetRead),
         Write(NetWrite),
         TlsUpgrade(NetTlsUpgrade),
-        AuthCheck(SmtpServerAuthCheck),
-        SenderCheck(SmtpServerSenderCheck),
-        RecipientCheck(SmtpServerRecipientCheck),
-        MessageCheck(SmtpServerMessageCheck),
+        CredentialsVerify(SmtpServerCredentialsVerify),
+        SenderAccept(SmtpServerSenderAccept),
+        RecipientAccept(SmtpServerRecipientAccept),
+        MessageDeliver(SmtpServerMessageDeliver),
     }
 }
 
@@ -551,31 +551,31 @@ impl SmtpServerSession {
             envelope,
             data: data.bytes,
         };
-        let check = io.r#yield::<SmtpServerMessageCheck, _, _>(message, |verdict| verdict);
+        let check = io.r#yield::<SmtpServerMessageDeliver, _, _>(message, |verdict| verdict);
 
         match (self.mode, check.await) {
-            (SmtpServerMode::Smtp, SmtpServerMessageVerdict::Accept) => {
+            (SmtpServerMode::Smtp, SmtpServerDelivery::Accept) => {
                 self.reply(250, Some((2, 0, 0)), "Message accepted");
             }
-            (SmtpServerMode::Smtp, SmtpServerMessageVerdict::Reply(reply)) => self.write(&reply),
-            (SmtpServerMode::Smtp, SmtpServerMessageVerdict::Replies(replies)) => {
+            (SmtpServerMode::Smtp, SmtpServerDelivery::Reply(reply)) => self.write(&reply),
+            (SmtpServerMode::Smtp, SmtpServerDelivery::Replies(replies)) => {
                 let [reply] = replies.as_slice() else {
                     return Err(SmtpServerError::UnexpectedVerdict);
                 };
 
                 self.write(reply);
             }
-            (SmtpServerMode::Lmtp, SmtpServerMessageVerdict::Accept) => {
+            (SmtpServerMode::Lmtp, SmtpServerDelivery::Accept) => {
                 for _ in 0..count {
                     self.reply(250, Some((2, 1, 5)), "Delivered");
                 }
             }
-            (SmtpServerMode::Lmtp, SmtpServerMessageVerdict::Reply(reply)) => {
+            (SmtpServerMode::Lmtp, SmtpServerDelivery::Reply(reply)) => {
                 for _ in 0..count {
                     self.write(&reply);
                 }
             }
-            (SmtpServerMode::Lmtp, SmtpServerMessageVerdict::Replies(replies)) => {
+            (SmtpServerMode::Lmtp, SmtpServerDelivery::Replies(replies)) => {
                 for i in 0..count {
                     match replies.get(i) {
                         Some(reply) => self.write(reply),
@@ -728,7 +728,7 @@ impl SmtpServerSession {
                 reverse_path,
                 params,
             };
-            let check = io.r#yield::<SmtpServerSenderCheck, _, _>(sender.clone(), verdict_reply);
+            let check = io.r#yield::<SmtpServerSenderAccept, _, _>(sender.clone(), verdict_reply);
             let reply = check.await;
 
             if reply.as_ref().is_none_or(SmtpServerReply::is_positive) {
@@ -790,7 +790,7 @@ impl SmtpServerSession {
             forward_path,
             params,
         };
-        let check = io.r#yield::<SmtpServerRecipientCheck, _, _>(recipient.clone(), verdict_reply);
+        let check = io.r#yield::<SmtpServerRecipientAccept, _, _>(recipient.clone(), verdict_reply);
         let reply = check.await;
 
         if reply.as_ref().is_none_or(SmtpServerReply::is_positive)
@@ -902,7 +902,7 @@ impl SmtpServerSession {
                 return Phase::AuthResponse(sasl);
             }
             SaslServerState::Verify(creds) => {
-                let check = io.r#yield::<SmtpServerAuthCheck, _, _>(creds, verdict_reply);
+                let check = io.r#yield::<SmtpServerCredentialsVerify, _, _>(creds, verdict_reply);
                 let reply = check.await;
                 self.auth_verdict(sasl, reply);
             }

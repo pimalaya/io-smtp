@@ -42,11 +42,11 @@ impl Verdict {
         }
     }
 
-    fn message(self) -> SmtpServerMessageVerdict {
+    fn message(self) -> SmtpServerDelivery {
         match self {
-            Self::Accept => SmtpServerMessageVerdict::Accept,
-            Self::Reply(reply) => SmtpServerMessageVerdict::Reply(reply),
-            Self::Replies(replies) => SmtpServerMessageVerdict::Replies(replies),
+            Self::Accept => SmtpServerDelivery::Accept,
+            Self::Reply(reply) => SmtpServerDelivery::Reply(reply),
+            Self::Replies(replies) => SmtpServerDelivery::Replies(replies),
         }
     }
 }
@@ -238,18 +238,18 @@ impl Harness {
                     seen.events.push(Event::Decision);
 
                     let output = match request {
-                        SmtpServerYield::AuthCheck(_) => {
-                            SmtpServerOutput::AuthCheck(verdict.single())
+                        SmtpServerYield::CredentialsVerify(_) => {
+                            SmtpServerOutput::CredentialsVerify(verdict.single())
                         }
-                        SmtpServerYield::SenderCheck(_) => {
-                            SmtpServerOutput::SenderCheck(verdict.single())
+                        SmtpServerYield::SenderAccept(_) => {
+                            SmtpServerOutput::SenderAccept(verdict.single())
                         }
-                        SmtpServerYield::RecipientCheck(_) => {
-                            SmtpServerOutput::RecipientCheck(verdict.single())
+                        SmtpServerYield::RecipientAccept(_) => {
+                            SmtpServerOutput::RecipientAccept(verdict.single())
                         }
-                        SmtpServerYield::MessageCheck(message) => {
+                        SmtpServerYield::MessageDeliver(message) => {
                             seen.messages.push((message.envelope, message.data));
-                            SmtpServerOutput::MessageCheck(verdict.message())
+                            SmtpServerOutput::MessageDeliver(verdict.message())
                         }
                         _ => unreachable!(),
                     };
@@ -293,7 +293,7 @@ fn reply(code: u16, enhanced: Option<(u8, u16, u16)>, text: &str) -> SmtpServerR
 #[test]
 fn rfc5321_d1_a_typical_transaction() {
     let mut smtp = Harness::new(SmtpServerMode::Smtp, config()).with(|y| match y {
-        SmtpServerYield::RecipientCheck(recipient)
+        SmtpServerYield::RecipientAccept(recipient)
             if recipient.forward_path.to_string() == "<Green@foo.com>" =>
         {
             Verdict::Reply(reply(550, Some((5, 1, 1)), "No such user here"))
@@ -356,7 +356,7 @@ fn rfc5321_d1_a_typical_transaction() {
 #[test]
 fn rfc5321_d2_aborted_transaction_and_d4_verify() {
     let mut smtp = Harness::new(SmtpServerMode::Smtp, config()).with(|y| match y {
-        SmtpServerYield::RecipientCheck(_) => {
+        SmtpServerYield::RecipientAccept(_) => {
             Verdict::Reply(reply(550, Some((5, 1, 1)), "No such user here"))
         }
         _ => Verdict::Accept,
@@ -377,12 +377,12 @@ fn rfc2033_lmtp_replies_once_per_recipient() {
         ..config()
     };
     let mut lmtp = Harness::new(SmtpServerMode::Lmtp, config).with(|y| match y {
-        SmtpServerYield::RecipientCheck(recipient)
+        SmtpServerYield::RecipientAccept(recipient)
             if recipient.forward_path.to_string() == "<jones@foo.edu>" =>
         {
             Verdict::Reply(reply(550, Some((5, 1, 1)), "No such user here"))
         }
-        SmtpServerYield::MessageCheck(_) => Verdict::Replies(vec![
+        SmtpServerYield::MessageDeliver(_) => Verdict::Replies(vec![
             reply(250, Some((2, 1, 5)), "OK"),
             reply(
                 452,
@@ -417,7 +417,7 @@ fn rfc2033_lmtp_replies_once_per_recipient() {
 #[test]
 fn lmtp_missing_replies_default_to_451() {
     let mut lmtp = Harness::new(SmtpServerMode::Lmtp, config()).with(|y| match y {
-        SmtpServerYield::MessageCheck(_) => Verdict::Replies(vec![]),
+        SmtpServerYield::MessageDeliver(_) => Verdict::Replies(vec![]),
         _ => Verdict::Accept,
     });
     lmtp.feed(b"LHLO a\r\nMAIL FROM:<>\r\nRCPT TO:<a@foo.com>\r\nRCPT TO:<b@foo.com>\r\nDATA\r\nx\r\n.\r\n");
@@ -704,10 +704,10 @@ fn auth_plain_then_mail_when_auth_is_required() {
         ..config()
     };
     let mut smtp = Harness::new(SmtpServerMode::Smtp, config).with(|y| match y {
-        SmtpServerYield::AuthCheck(creds) if creds.password.expose_secret() == "pencil" => {
+        SmtpServerYield::CredentialsVerify(creds) if creds.password.expose_secret() == "pencil" => {
             Verdict::Accept
         }
-        SmtpServerYield::AuthCheck(_) => Verdict::Reply(reply(535, Some((5, 7, 8)), "No")),
+        SmtpServerYield::CredentialsVerify(_) => Verdict::Reply(reply(535, Some((5, 7, 8)), "No")),
         _ => Verdict::Accept,
     });
 
@@ -986,12 +986,14 @@ mod client {
             ..config()
         };
         let mut server = Harness::new(SmtpServerMode::Smtp, config).with(|y| match y {
-            SmtpServerYield::AuthCheck(creds)
+            SmtpServerYield::CredentialsVerify(creds)
                 if creds.authcid == "alice" && creds.password.expose_secret() == "pencil" =>
             {
                 Verdict::Accept
             }
-            SmtpServerYield::AuthCheck(_) => Verdict::Reply(reply(535, Some((5, 7, 8)), "No")),
+            SmtpServerYield::CredentialsVerify(_) => {
+                Verdict::Reply(reply(535, Some((5, 7, 8)), "No"))
+            }
             _ => Verdict::Accept,
         });
 
@@ -1104,13 +1106,13 @@ fn answer_off_kind(input: &[u8], mut skip: usize) {
                 skip -= 1;
 
                 match request {
-                    SmtpServerYield::SenderCheck(_) => {
-                        SmtpServerOutput::SenderCheck(SmtpServerVerdict::Accept)
+                    SmtpServerYield::SenderAccept(_) => {
+                        SmtpServerOutput::SenderAccept(SmtpServerVerdict::Accept)
                     }
                     _ => panic!("unexpected request"),
                 }
             }
-            _ => SmtpServerOutput::MessageCheck(SmtpServerMessageVerdict::Accept),
+            _ => SmtpServerOutput::MessageDeliver(SmtpServerDelivery::Accept),
         };
 
         answer.reply(output);
@@ -1137,7 +1139,7 @@ fn every_decision_refuses_an_answer_meant_for_another() {
 
     let data = b"EHLO a\r\nMAIL FROM:<a@b.c>\r\nRCPT TO:<d@e.f>\r\nDATA\r\nx\r\n.\r\n";
     let mut smtp = Harness::new(SmtpServerMode::Smtp, config()).with(|y| match y {
-        SmtpServerYield::MessageCheck(_) => {
+        SmtpServerYield::MessageDeliver(_) => {
             Verdict::Replies(vec![reply(250, None, "a"), reply(250, None, "b")])
         }
         _ => Verdict::Accept,
@@ -1206,7 +1208,7 @@ fn message_verdicts_follow_the_mode() {
         (
             SmtpServerMode::Smtp,
             Box::new(move |y| match y {
-                SmtpServerYield::MessageCheck(_) => Verdict::Reply(refused()),
+                SmtpServerYield::MessageDeliver(_) => Verdict::Reply(refused()),
                 _ => Verdict::Accept,
             }),
             "554 5.7.1 Spam\r\n",
@@ -1214,7 +1216,7 @@ fn message_verdicts_follow_the_mode() {
         (
             SmtpServerMode::Smtp,
             Box::new(move |y| match y {
-                SmtpServerYield::MessageCheck(_) => Verdict::Replies(vec![refused()]),
+                SmtpServerYield::MessageDeliver(_) => Verdict::Replies(vec![refused()]),
                 _ => Verdict::Accept,
             }),
             "554 5.7.1 Spam\r\n",
@@ -1227,7 +1229,7 @@ fn message_verdicts_follow_the_mode() {
         (
             SmtpServerMode::Lmtp,
             Box::new(move |y| match y {
-                SmtpServerYield::MessageCheck(_) => Verdict::Reply(refused()),
+                SmtpServerYield::MessageDeliver(_) => Verdict::Reply(refused()),
                 _ => Verdict::Accept,
             }),
             "554 5.7.1 Spam\r\n554 5.7.1 Spam\r\n",
