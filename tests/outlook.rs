@@ -39,7 +39,11 @@ use io_sasl::{mechanism::Sasl, xoauth2::SaslXoauth2Creds};
 use io_smtp::{
     client::{SmtpClient, SmtpClientStd, SmtpClientStdConnectOptions},
     message::SmtpMessageSendOptions,
-    rfc5321::{SmtpDomain, SmtpForwardPath, SmtpMailbox, SmtpReversePath},
+    rfc5321::{
+        domain::SmtpDomain,
+        mailbox::SmtpMailbox,
+        path::{SmtpForwardPath, SmtpReversePath},
+    },
     session::SmtpSessionOpenOptions,
 };
 use pimalaya_stream::tls::Tls;

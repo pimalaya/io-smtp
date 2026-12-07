@@ -1,4 +1,4 @@
-//! SMTP atom (RFC 5321 §4.1.2).
+//! # SMTP atom (RFC 5321 §4.1.2)
 //!
 //! The bare unquoted string production used by local parts and ESMTP
 //! parameter keywords.
@@ -47,7 +47,7 @@ pub(crate) mod parsers {
 
     use chumsky::prelude::*;
 
-    use crate::{rfc5321::SmtpAtom, utils::parsers::Extra};
+    use crate::{rfc5321::atom::SmtpAtom, utils::parsers::Extra};
 
     /// SMTP atom parser.
     ///

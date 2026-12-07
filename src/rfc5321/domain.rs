@@ -1,4 +1,4 @@
-//! SMTP domain (RFC 5321 §4.1.2).
+//! # SMTP domain (RFC 5321 §4.1.2)
 //!
 //! The dotted hostname production used by greetings, hello commands
 //! and mailbox addresses.
@@ -10,7 +10,7 @@ use alloc::{borrow::Cow, vec::Vec};
 use bounded_static_derive::ToStatic;
 use chumsky::prelude::*;
 
-use crate::rfc5321::SmtpSyntaxError;
+use crate::rfc5321::syntax_error::SmtpSyntaxError;
 
 /// A domain name (hostname).
 #[derive(Clone, Debug, PartialEq, Eq, Ord, PartialOrd, Hash, ToStatic)]
@@ -77,7 +77,7 @@ pub(crate) mod parsers {
 
     use chumsky::prelude::*;
 
-    use crate::{rfc5321::types::domain::SmtpDomain, utils::parsers::Extra};
+    use crate::{rfc5321::domain::SmtpDomain, utils::parsers::Extra};
 
     /// SMTP domain parser.
     ///
@@ -122,48 +122,5 @@ pub(crate) mod parsers {
                     .map(SmtpDomain)
             })
             .labelled("domain")
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::rfc5321::{SmtpDomain, SmtpSyntaxError};
-
-    #[test]
-    fn domain_is_accepted() {
-        for s in [
-            "x",
-            "example.com",
-            "smtp-relay.example.com",
-            "1.2",
-            "bücher.example",
-        ] {
-            assert_eq!(SmtpDomain::try_from(s).unwrap().as_ref(), s);
-        }
-    }
-
-    #[test]
-    fn other_strings_are_refused() {
-        let cases = [
-            "",
-            ".",
-            "example.com.",
-            ".example.com",
-            "a..b",
-            "-a.example",
-            "a-.example",
-            "a_b.example",
-            "a b",
-            "a>b",
-            "[192.0.2.1]",
-            "a\r\nb",
-            "a\nb",
-            "a\0b",
-        ];
-
-        for s in cases {
-            let err = SmtpDomain::try_from(s).unwrap_err();
-            assert_eq!(err, SmtpSyntaxError::Domain, "{s:?}");
-        }
     }
 }

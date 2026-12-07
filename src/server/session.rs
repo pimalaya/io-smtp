@@ -31,7 +31,10 @@ use log::debug;
 
 use crate::{
     coroutine::SmtpCoroutineState,
-    rfc5321::{SmtpForwardPath, SmtpMailbox, SmtpReversePath},
+    rfc5321::{
+        mailbox::SmtpMailbox,
+        path::{SmtpForwardPath, SmtpReversePath},
+    },
     scan::position,
     server::{
         command::{

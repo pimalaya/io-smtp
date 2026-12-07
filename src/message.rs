@@ -13,7 +13,7 @@
 //! use io_smtp::{
 //!     coroutine::{Smtp, SmtpOutput, SmtpYield},
 //!     message::{SmtpMessageSendOptions, smtp_message_send},
-//!     rfc5321::{SmtpForwardPath, SmtpMailbox, SmtpReversePath},
+//!     rfc5321::{path::{SmtpForwardPath, SmtpReversePath}, mailbox::SmtpMailbox},
 //! };
 //! use io_free::{
 //!     buffer::ReadBuffer,
@@ -77,9 +77,10 @@ use log::debug;
 use crate::{
     coroutine::SmtpIo,
     rfc5321::{
-        SmtpForwardPath, SmtpParameter, SmtpReversePath,
         data::{SmtpDataError, smtp_data},
         mail::smtp_mail,
+        parameter::SmtpParameter,
+        path::{SmtpForwardPath, SmtpReversePath},
         rcpt::smtp_rcpt,
         rset::smtp_rset,
     },
@@ -380,22 +381,9 @@ fn is_bcc(line: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use core::pin::pin;
+    use alloc::vec::Vec;
 
-    use alloc::{vec, vec::Vec};
-
-    use crate::{
-        coroutine::{Smtp, SmtpOutput, SmtpYield, script::HANDLE},
-        message::*,
-        rfc3461::parameter::{SmtpDsnNotify, SmtpDsnRet},
-        rfc5321::{SmtpMailbox, data::SmtpDataPieces},
-    };
-    use io_free::{
-        buffer::ReadBuffer,
-        io::Io,
-        net::{NetOutput, NetYield},
-        pump::{Pump, PumpState},
-    };
+    use crate::{message::strip_bcc, rfc5321::data::SmtpDataPieces};
 
     #[test]
     fn removes_the_bcc_field_and_keeps_everything_else() {
@@ -423,20 +411,6 @@ mod tests {
     fn leaves_a_message_without_bcc_byte_identical() {
         let raw = b"From: a@x\nTo: b@x\nX-Bccish: keep\n\nbody\n";
         assert_eq!(&*strip_bcc(raw), raw);
-    }
-
-    #[test]
-    fn removes_the_bcc_field_after_a_bare_cr() {
-        let raw = b"To: b@x\rBcc: c@x\r\n\r\nbody\r\n";
-        let written = transmitted(raw, SmtpMessageSendOptions::default());
-        assert_eq!(written[3], b"To: b@x\r\n\r\nbody\r\n.\r\n");
-    }
-
-    #[test]
-    fn keeps_the_empty_line_between_a_bare_cr_and_a_bare_lf() {
-        let raw = b"To: b@x\rBcc: c@x\n\nbody\n";
-        let written = transmitted(raw, SmtpMessageSendOptions::default());
-        assert_eq!(written[3], b"To: b@x\r\n\r\nbody\r\n.\r\n");
     }
 
     #[test]
@@ -514,259 +488,5 @@ mod tests {
 
         out.extend_from_slice(b".\r\n");
         out
-    }
-
-    #[test]
-    fn transmits_the_bcc_field_only_when_kept() {
-        let raw = b"From: a@x\r\nBcc: c@x\r\n\r\nbody\r\n";
-
-        let removed = transmitted(raw, SmtpMessageSendOptions::default());
-        assert!(!removed[3].windows(4).any(|w| w == b"Bcc:"));
-
-        let options = SmtpMessageSendOptions {
-            keep_bcc: true,
-            ..Default::default()
-        };
-        let kept = transmitted(raw, options);
-        assert!(kept[3].windows(4).any(|w| w == b"Bcc:"));
-    }
-
-    #[test]
-    fn sends_the_parameters_on_mail_from_and_rcpt_to() {
-        let notify = SmtpDsnNotify::SUCCESS | SmtpDsnNotify::FAILURE;
-        let options = SmtpMessageSendOptions {
-            mail_parameters: vec![
-                SmtpDsnRet::Hdrs.into_parameter(),
-                SmtpParameter::envid("abc123").unwrap(),
-            ],
-            rcpt_parameters: vec![notify.into_parameter()],
-            ..Default::default()
-        };
-
-        let written = transmitted(b"\r\nbody\r\n", options);
-        assert_eq!(written[0], b"MAIL FROM:<a@x> RET=HDRS ENVID=abc123\r\n");
-        assert_eq!(written[1], b"RCPT TO:<c@x> NOTIFY=SUCCESS,FAILURE\r\n");
-    }
-
-    #[test]
-    fn names_the_refused_recipient_and_resets() {
-        let replies = [OK, OK, b"550-5.1.1 User\r\n550 unknown\r\n", OK];
-        let (written, result) = sent(&["c@x", "d@x", "e@x"], Default::default(), &replies);
-
-        let Err(SmtpMessageSendError::RcptTo {
-            forward_path,
-            error,
-        }) = result
-        else {
-            panic!("expected SmtpMessageSendError::RcptTo, got {result:?}");
-        };
-
-        let SmtpCommandFailure::Rejected { code, message } = &error.failure else {
-            panic!("expected Rejected, got {error:?}");
-        };
-
-        assert_eq!(*forward_path, path("d@x"));
-        assert_eq!(error.command, "RCPT TO");
-        assert_eq!(*code, 550);
-        assert_eq!(message, "5.1.1 User unknown");
-
-        let commands: [&[u8]; 4] = [
-            b"MAIL FROM:<a@x>\r\n",
-            b"RCPT TO:<c@x>\r\n",
-            b"RCPT TO:<d@x>\r\n",
-            b"RSET\r\n",
-        ];
-        assert_eq!(written, commands);
-    }
-
-    #[test]
-    fn keeps_the_first_error_when_rset_fails() {
-        let replies = [OK, b"550 no such user\r\n", b"500 what\r\n"];
-        let (_, result) = sent(&["c@x"], Default::default(), &replies);
-        assert!(matches!(result, Err(SmtpMessageSendError::RcptTo { .. })));
-    }
-
-    /// An RSET whose reply never came whole leaves the stream out of
-    /// step, so the failure says so around the error it followed.
-    #[test]
-    fn a_lost_rset_wraps_the_first_error() {
-        let replies = [OK, b"550 no such user\r\n", b""];
-        let (_, result) = sent(&["c@x"], Default::default(), &replies);
-
-        let Err(SmtpMessageSendError::ResetFailed { failure, cause }) = result else {
-            panic!("expected SmtpMessageSendError::ResetFailed, got {result:?}");
-        };
-
-        assert!(matches!(*failure, SmtpMessageSendError::RcptTo { .. }));
-        assert!(matches!(cause, SmtpCommandSendError::Eof));
-    }
-
-    #[test]
-    fn sends_no_rset_when_the_session_state_is_unknown() {
-        for rcpt_reply in [b"".as_slice(), b"421 closing\r\n", b"999 x\r\n"] {
-            let replies = [OK, rcpt_reply];
-            let (written, result) = sent(&["c@x"], Default::default(), &replies);
-            assert!(matches!(result, Err(SmtpMessageSendError::RcptTo { .. })));
-            assert_eq!(written.last().unwrap(), b"RCPT TO:<c@x>\r\n");
-        }
-    }
-
-    #[test]
-    fn sends_no_rset_after_a_refused_mail_from() {
-        let replies = [b"550 sender refused\r\n".as_slice()];
-        let (written, result) = sent(&["c@x"], Default::default(), &replies);
-
-        assert!(matches!(result, Err(SmtpMessageSendError::MailFrom(_))));
-        assert_eq!(written.len(), 1);
-    }
-
-    #[test]
-    fn resets_after_a_refused_data_command() {
-        let replies = [OK, OK, b"554 no valid recipients\r\n", OK];
-        let (written, result) = sent(&["c@x"], Default::default(), &replies);
-
-        let Err(SmtpMessageSendError::Data(error)) = result else {
-            panic!("expected SmtpMessageSendError::Data, got {result:?}");
-        };
-
-        assert!(matches!(
-            error,
-            SmtpDataError::CommandRejected { code: 554, .. }
-        ));
-        assert_eq!(written.last().unwrap(), b"RSET\r\n");
-    }
-
-    #[test]
-    fn sends_no_rset_once_the_body_was_answered() {
-        let replies = [OK, OK, b"354 go\r\n", b"552 too large\r\n"];
-        let (written, result) = sent(&["c@x"], Default::default(), &replies);
-
-        assert!(matches!(result, Err(SmtpMessageSendError::Data(_))));
-        assert_eq!(written.len(), 4);
-    }
-
-    #[test]
-    fn a_lost_reply_to_the_body_returns_unconfirmed() {
-        let replies = [OK, OK, b"354 go\r\n", b""];
-        let (written, result) = sent(&["c@x"], Default::default(), &replies);
-
-        assert!(matches!(
-            result,
-            Err(SmtpMessageSendError::Data(SmtpDataError::Unconfirmed(_)))
-        ));
-        assert_eq!(written.len(), 4);
-    }
-
-    #[test]
-    fn skips_the_refused_recipients_when_told_to() {
-        let options = SmtpMessageSendOptions {
-            skip_refused_recipients: true,
-            ..Default::default()
-        };
-
-        let replies = [OK, b"550 no such user\r\n", OK, b"354 go\r\n", OK];
-        let (written, result) = sent(&["c@x", "d@x"], options, &replies);
-
-        let refused = SmtpMessageSendRefusal {
-            forward_path: path("c@x"),
-            code: 550,
-            message: "no such user".into(),
-        };
-        assert_eq!(result.unwrap(), [refused]);
-        assert_eq!(written[3], b"DATA\r\n");
-        assert_eq!(written.len(), 5);
-    }
-
-    #[test]
-    fn fails_when_every_recipient_is_refused() {
-        let options = SmtpMessageSendOptions {
-            skip_refused_recipients: true,
-            ..Default::default()
-        };
-
-        let replies = [OK, b"550 no such user\r\n", b"551 not local\r\n", OK];
-        let (written, result) = sent(&["c@x", "d@x"], options, &replies);
-
-        let Err(SmtpMessageSendError::NoRecipient(refused)) = result else {
-            panic!("expected SmtpMessageSendError::NoRecipient, got {result:?}");
-        };
-
-        let codes: Vec<u16> = refused.iter().map(|refusal| refusal.code).collect();
-        assert_eq!(codes, [550, 551]);
-        assert_eq!(written.last().unwrap(), b"RSET\r\n");
-        assert_eq!(written.len(), 4);
-    }
-
-    const OK: &[u8] = b"250 ok\r\n";
-
-    type SendResult = Result<Vec<SmtpMessageSendRefusal>, SmtpMessageSendError>;
-
-    fn path(address: &'static str) -> SmtpForwardPath<'static> {
-        SmtpForwardPath(SmtpMailbox::try_from(address).unwrap())
-    }
-
-    /// Runs the send of one message against canned replies, returning
-    /// every write.
-    fn transmitted(raw: &[u8], options: SmtpMessageSendOptions) -> Vec<Vec<u8>> {
-        let replies = [OK, OK, b"354 go\r\n", OK];
-        let (written, result) = run(&["c@x"], raw, options, &replies);
-        result.unwrap();
-        written
-    }
-
-    /// Runs a send to the given recipients against canned replies,
-    /// returning every write and how it completed.
-    fn sent(
-        recipients: &[&'static str],
-        options: SmtpMessageSendOptions,
-        replies: &[&[u8]],
-    ) -> (Vec<Vec<u8>>, SendResult) {
-        run(recipients, b"body\r\n", options, replies)
-    }
-
-    /// Drives the send over a host recording every write, its pieces
-    /// joined, and answering each read with the next canned reply, an
-    /// empty one meaning EOF.
-    fn run(
-        recipients: &[&'static str],
-        raw: &[u8],
-        options: SmtpMessageSendOptions,
-        replies: &[&[u8]],
-    ) -> (Vec<Vec<u8>>, SendResult) {
-        let SmtpForwardPath(sender) = path("a@x");
-        let reverse_path = SmtpReversePath::SmtpMailbox(sender);
-        let forward_paths: Vec<_> = recipients.iter().copied().map(path).collect();
-
-        let io = Io::<Smtp>::new();
-        let send = smtp_message_send(io, HANDLE, &reverse_path, &forward_paths, raw, &options);
-        let send = pin!(send);
-
-        let mut pump = Pump::<Smtp, _, _>::new(send, ReadBuffer::new(4096, 1024 * 1024));
-        let mut replies = replies.iter().copied();
-        let mut written = Vec::new();
-
-        let output = loop {
-            match pump.resume() {
-                PumpState::Yielded {
-                    request: ask,
-                    mut answer,
-                } => match ask {
-                    SmtpYield::Net(NetYield::Write((_, pieces))) => {
-                        written.push(pieces);
-                        answer.reply(SmtpOutput::Net(NetOutput::Write(Ok(()))));
-                    }
-                    SmtpYield::Net(NetYield::Read((handle, _))) => {
-                        let reply = replies.next().expect("no canned reply left");
-                        let spare = answer.spare(handle).unwrap();
-                        spare[..reply.len()].copy_from_slice(reply);
-                        answer.filled(handle, reply.len());
-                    }
-                    _ => panic!("expected a read or a write"),
-                },
-                PumpState::Complete(output) => break output,
-            }
-        };
-
-        (written, output)
     }
 }

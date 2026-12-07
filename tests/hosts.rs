@@ -28,7 +28,11 @@ use io_smtp::{
     coroutine::{Smtp, SmtpOutput, SmtpYield},
     message::SmtpMessageSendOptions,
     rfc3207::starttls::SmtpStartTlsError,
-    rfc5321::{SmtpEhloDomain, SmtpForwardPath, SmtpMailbox, SmtpReversePath},
+    rfc5321::{
+        ehlo_domain::SmtpEhloDomain,
+        mailbox::SmtpMailbox,
+        path::{SmtpForwardPath, SmtpReversePath},
+    },
     send::{SmtpCommandError, SmtpCommandFailure, SmtpCommandSendError},
 };
 use tokio::{
@@ -37,7 +41,7 @@ use tokio::{
 };
 use url::Url;
 
-use crate::scripted::Scripted;
+use crate::scripted::Replies;
 
 const MESSAGE: &[u8] = b"Subject: hi\r\n\r\nHello.\r\n";
 
@@ -496,7 +500,7 @@ async fn async_commands_run_on_the_handle_the_client_tracks() {
 /// in its own error, the stream's error whole.
 #[test]
 fn a_failed_read_comes_back_in_the_command_error() {
-    let mut client = Scripted::new([]);
+    let mut client = Replies::new([]);
     let err = client.noop().unwrap_err();
 
     let SmtpClientError::Command(SmtpCommandError {
@@ -793,11 +797,11 @@ fn a_421_reply_loses_the_connection_whatever_the_command() {
     };
     use io_smtp::{
         client::{HANDLE, IO},
-        rfc5321::SmtpDomain,
+        rfc5321::domain::SmtpDomain,
         session::{SmtpSessionOpenOptions, SmtpSessionTransport, smtp_session_start},
     };
 
-    type Command = fn(&mut Scripted) -> Result<(), SmtpClientError>;
+    type Command = fn(&mut Replies) -> Result<(), SmtpClientError>;
 
     const READY: &[u8] = b"220 localhost ESMTP\r\n";
     const OK: &[u8] = b"250 ok\r\n";
@@ -812,7 +816,7 @@ fn a_421_reply_loses_the_connection_whatever_the_command() {
     }
 
     fn start(
-        client: &mut Scripted,
+        client: &mut Replies,
         sasl: Option<Sasl>,
         starttls: bool,
     ) -> Result<(), SmtpClientError> {
@@ -914,7 +918,7 @@ fn a_421_reply_loses_the_connection_whatever_the_command() {
     for (name, accepted, command) in commands {
         for (refusal, lost) in refusals {
             let replies = accepted.iter().copied().chain([refusal, OK]);
-            let mut client = Scripted::new(replies);
+            let mut client = Replies::new(replies);
             let err = command(&mut client).unwrap_err();
             let refusal = String::from_utf8_lossy(refusal);
 

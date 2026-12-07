@@ -4,7 +4,10 @@
 //! method and asserts the result. When a user reports a parsing failure,
 //! add a test case here so the behaviour is preserved forever.
 
-use io_smtp::rfc5321::{SmtpDomain, SmtpEhloResponse, SmtpGreeting, SmtpReplyCode, SmtpResponse};
+use io_smtp::rfc5321::{
+    domain::SmtpDomain, ehlo::SmtpEhloResponse, greeting::SmtpGreeting, reply_code::SmtpReplyCode,
+    response::SmtpResponse,
+};
 
 // NOTE: ReplyCode tests below.
 
@@ -449,7 +452,7 @@ fn real_world_stalwart_greeting() {
 /// cannot smuggle a second reply line.
 #[test]
 fn text_refuses_line_breaks() {
-    use io_smtp::rfc5321::SmtpText;
+    use io_smtp::rfc5321::text::SmtpText;
 
     for bytes in [&b"ok\r\n250 smuggled"[..], b"ok\n", b"ok\r", b""] {
         assert!(SmtpText::parse(bytes).is_err(), "{bytes:?}");
@@ -462,7 +465,7 @@ fn text_refuses_line_breaks() {
 /// Hand-built greetings and replies print and classify as parsed ones.
 #[test]
 fn built_greetings_and_replies_match_parsed_ones() {
-    use io_smtp::rfc5321::SmtpText;
+    use io_smtp::rfc5321::text::SmtpText;
 
     let domain = SmtpText::parse(b"mx.example").unwrap();
     let text = SmtpText::parse(b"ESMTP ready").unwrap();
@@ -496,7 +499,7 @@ fn ehlo_arguments_from_addresses_print_as_literals() {
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     use bounded_static::{IntoBoundedStatic, ToBoundedStatic};
-    use io_smtp::rfc5321::{SmtpAddressLiteral, SmtpEhloDomain};
+    use io_smtp::rfc5321::{address_literal::SmtpAddressLiteral, ehlo_domain::SmtpEhloDomain};
 
     let v4 = SmtpEhloDomain::from(Ipv4Addr::new(192, 0, 2, 1));
     assert_eq!(v4.to_string(), "[192.0.2.1]");

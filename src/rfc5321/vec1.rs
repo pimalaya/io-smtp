@@ -1,4 +1,4 @@
-//! Non-empty vector.
+//! # Non-empty vector
 //!
 //! Backs the response lines, which the grammar guarantees to carry
 //! at least one entry.

@@ -24,7 +24,7 @@
 //!
 //! use io_smtp::{
 //!     coroutine::{Smtp, SmtpOutput, SmtpYield},
-//!     rfc5321::SmtpEhloDomain,
+//!     rfc5321::ehlo_domain::SmtpEhloDomain,
 //!     sasl::auth_plain::{SmtpAuthPlainOptions, smtp_auth_plain},
 //! };
 //! use io_free::{
@@ -83,7 +83,7 @@ use crate::{
         auth_data::SmtpAuthChallengeError,
         exchange::{SmtpAuthFailure, auth_initial_response},
     },
-    rfc5321::{SmtpEhloDomain, ehlo::SmtpEhloError},
+    rfc5321::{ehlo::SmtpEhloError, ehlo_domain::SmtpEhloDomain},
     send::SmtpCommandSendError,
 };
 use io_free::{io::Io, net::Handle};
@@ -230,167 +230,5 @@ impl SmtpAuthFailure<SaslPlain> for SmtpAuthPlainError {
 
     fn expected_continuation() -> Self {
         Self::ExpectedContinuationRequest
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use alloc::string::ToString;
-
-    use secrecy::SecretString;
-
-    use crate::{
-        coroutine::{
-            Smtp,
-            script::{HANDLE, Step, Step::*, script},
-        },
-        rfc5321::SmtpEhloDomain,
-        sasl::auth_plain::*,
-        send::SmtpCommandSendError,
-    };
-    use io_free::io::Io;
-
-    const IR: &[u8] = b"AUTH PLAIN AGFsaWNlAHNlY3JldA==\r\n";
-    const NON_IR: &[u8] = b"AUTH PLAIN\r\n";
-    const CREDS: &[u8] = b"AGFsaWNlAHNlY3JldA==\r\n";
-
-    const NON_IR_OPTS: SmtpAuthPlainOptions = SmtpAuthPlainOptions {
-        initial_request: false,
-        ensure_capabilities: false,
-    };
-
-    fn domain() -> SmtpEhloDomain<'static> {
-        SmtpEhloDomain::try_from("example.com").unwrap()
-    }
-
-    fn password() -> SecretString {
-        SecretString::from("secret".to_string())
-    }
-
-    fn run(
-        password: &SecretString,
-        opts: &SmtpAuthPlainOptions,
-        steps: &[Step<'_>],
-    ) -> Result<(), SmtpAuthPlainError> {
-        let io = Io::<Smtp>::new();
-        let domain = domain();
-        let auth = smtp_auth_plain(io, HANDLE, None, "alice", password, &domain, opts);
-        script(auth, steps)
-    }
-
-    #[test]
-    fn ir_success_does_not_send_ehlo_by_default() {
-        let steps = [Write(IR), Read(b"235 OK\r\n")];
-        run(&password(), &SmtpAuthPlainOptions::default(), &steps).unwrap();
-    }
-
-    /// SASLprep maps the soft hyphen U+00AD to nothing.
-    #[test]
-    fn ir_sends_the_prepared_password() {
-        let password = SecretString::from("pa\u{ad}ss".to_string());
-        let steps = [
-            Write(b"AUTH PLAIN AGFsaWNlAHBhc3M=\r\n"),
-            Read(b"235 OK\r\n"),
-        ];
-        run(&password, &SmtpAuthPlainOptions::default(), &steps).unwrap();
-    }
-
-    #[test]
-    fn ir_success_with_ehlo_returns_ok() {
-        let opts = SmtpAuthPlainOptions {
-            initial_request: true,
-            ensure_capabilities: true,
-        };
-
-        let steps = [
-            Write(IR),
-            Read(b"235 OK\r\n"),
-            Write(b"EHLO example.com\r\n"),
-            Read(b"250-server.example.com\r\n250 AUTH PLAIN\r\n"),
-        ];
-
-        run(&password(), &opts, &steps).unwrap();
-    }
-
-    #[test]
-    fn ir_invalid_credentials_returns_rejected_error() {
-        let steps = [Write(IR), Read(b"535 wrong password\r\n")];
-        let err = run(&password(), &SmtpAuthPlainOptions::default(), &steps).unwrap_err();
-
-        let SmtpAuthPlainError::Rejected { code, message } = err else {
-            panic!("expected SmtpAuthPlainError::Rejected, got {err:?}");
-        };
-        assert_eq!(code, 535);
-        assert_eq!(message, "wrong password");
-    }
-
-    /// A challenge, which PLAIN has nothing left to answer once its
-    /// credentials went inline. The refusal is the mechanism's, this
-    /// crate having no way to know how many messages a mechanism
-    /// exchanges. The last reply is the connection dying under the
-    /// cancellation.
-    #[test]
-    fn ir_extra_challenge_is_cancelled_with_the_mechanism_error() {
-        for reply in [b"501 5.7.0 cancelled\r\n".as_slice(), b"235 ok\r\n", b""] {
-            let steps = [Write(IR), Read(b"334 \r\n"), Write(b"*\r\n"), Read(reply)];
-            let err = run(&password(), &SmtpAuthPlainOptions::default(), &steps).unwrap_err();
-
-            let SmtpAuthPlainError::Mechanism(SaslPlainError::UnexpectedChallenge) = err else {
-                panic!("expected SmtpAuthPlainError::Mechanism, got {err:?}");
-            };
-        }
-    }
-
-    #[test]
-    fn non_ir_invalid_challenge_is_cancelled_with_the_challenge_error() {
-        let steps = [
-            Write(NON_IR),
-            Read(b"334 \r\n"),
-            Write(CREDS),
-            Read(b"334 not!base64\r\n"),
-            Write(b"*\r\n"),
-            Read(b"501 cancelled\r\n"),
-        ];
-
-        let err = run(&password(), &NON_IR_OPTS, &steps).unwrap_err();
-
-        let SmtpAuthPlainError::Challenge(SmtpAuthChallengeError::Base64) = err else {
-            panic!("expected SmtpAuthPlainError::Challenge, got {err:?}");
-        };
-    }
-
-    #[test]
-    fn non_ir_success_returns_ok() {
-        let steps = [
-            Write(NON_IR),
-            Read(b"334 \r\n"),
-            Write(CREDS),
-            Read(b"235 OK\r\n"),
-        ];
-
-        run(&password(), &NON_IR_OPTS, &steps).unwrap();
-    }
-
-    /// Nothing was inlined, so a server accepting here never asked for
-    /// what it claims to have authenticated.
-    #[test]
-    fn non_ir_success_before_credentials_returns_expected_continuation_error() {
-        let steps = [Write(NON_IR), Read(b"235 OK\r\n")];
-        let err = run(&password(), &NON_IR_OPTS, &steps).unwrap_err();
-
-        let SmtpAuthPlainError::ExpectedContinuationRequest = err else {
-            panic!("expected SmtpAuthPlainError::ExpectedContinuationRequest, got {err:?}");
-        };
-    }
-
-    #[test]
-    fn eof_returns_eof_error() {
-        let steps = [Write(IR), Read(b"")];
-        let err = run(&password(), &SmtpAuthPlainOptions::default(), &steps).unwrap_err();
-
-        assert!(matches!(
-            err,
-            SmtpAuthPlainError::Send(SmtpCommandSendError::Eof)
-        ));
     }
 }

@@ -19,7 +19,7 @@ use url::Url;
 
 use crate::{
     client::{HANDLE, IO, SMTP_READ_TIMEOUT, SmtpClient, SmtpClientError, SmtpClientStd},
-    rfc5321::SmtpEhloDomain,
+    rfc5321::ehlo_domain::SmtpEhloDomain,
     session::*,
 };
 

@@ -1,14 +1,13 @@
-//! SMTP text string (RFC 5321 §4.2).
+//! # SMTP text string (RFC 5321 §4.2)
 //!
 //! The human-readable text following the reply code on a response
 //! line.
 
 use core::fmt;
 
-use alloc::{
-    borrow::{Cow, ToOwned},
-    vec::Vec,
-};
+#[cfg(feature = "client")]
+use alloc::borrow::ToOwned;
+use alloc::{borrow::Cow, vec::Vec};
 
 use bounded_static_derive::ToStatic;
 use chumsky::prelude::*;
@@ -28,6 +27,7 @@ impl SmtpText<'_> {
     }
 }
 
+#[cfg(feature = "client")]
 impl<'a> SmtpText<'a> {
     /// Splits the first line of a greeting or of an EHLO response
     /// into the name the server gives itself and the text after it.
@@ -75,7 +75,7 @@ pub(crate) mod parsers {
 
     use chumsky::prelude::*;
 
-    use crate::{rfc5321::SmtpText, utils::parsers::Extra};
+    use crate::{rfc5321::text::SmtpText, utils::parsers::Extra};
 
     /// SMTP text string parser.
     ///

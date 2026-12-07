@@ -25,7 +25,7 @@ use io_sasl::{mechanism::Sasl, rfc4616::plain::SaslPlainCreds};
 use io_smtp::{
     client::{HANDLE, IO, SmtpClientAsync, SmtpClientError},
     coroutine::*,
-    rfc5321::SmtpEhloDomain,
+    rfc5321::ehlo_domain::SmtpEhloDomain,
     session::*,
 };
 use rustls::{ClientConfig, pki_types::ServerName};

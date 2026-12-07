@@ -1,4 +1,4 @@
-//! I/O-free SMTP and LMTP server side.
+//! # I/O-free SMTP and LMTP server side
 //!
 //! Three layers, each usable on its own:
 //!

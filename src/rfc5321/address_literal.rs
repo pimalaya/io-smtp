@@ -1,4 +1,4 @@
-//! SMTP address literal (RFC 5321 §4.1.3).
+//! # SMTP address literal (RFC 5321 §4.1.3)
 //!
 //! The bracketed IP form a client may use instead of a domain name,
 //! in EHLO identities and mailbox addresses.
@@ -13,7 +13,7 @@ use alloc::borrow::Cow;
 use bounded_static::{IntoBoundedStatic, ToBoundedStatic};
 use bounded_static_derive::ToStatic;
 
-use crate::rfc5321::SmtpSyntaxError;
+use crate::rfc5321::syntax_error::SmtpSyntaxError;
 
 /// SMTP address literal.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
@@ -152,83 +152,5 @@ impl<'a> SmtpGeneralAddressLiteral<'a> {
 impl fmt::Display for SmtpGeneralAddressLiteral<'_> {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(f, "{}:{}", self.tag, self.content)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use core::net::{Ipv4Addr, Ipv6Addr};
-
-    use alloc::string::ToString;
-
-    use crate::rfc5321::{SmtpAddressLiteral, SmtpGeneralAddressLiteral, SmtpSyntaxError};
-
-    #[test]
-    fn ipv4_is_parsed() {
-        let literal = SmtpAddressLiteral::try_from("[192.0.2.1]").unwrap();
-        assert_eq!(
-            literal,
-            SmtpAddressLiteral::Ipv4(Ipv4Addr::new(192, 0, 2, 1))
-        );
-    }
-
-    #[test]
-    fn ipv6_is_parsed() {
-        for s in ["[IPv6:2001:db8::1]", "[ipv6:2001:db8::1]"] {
-            let literal = SmtpAddressLiteral::try_from(s).unwrap();
-            let addr = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
-            assert_eq!(literal, SmtpAddressLiteral::Ipv6(addr));
-            assert_eq!(literal.to_string(), "[IPv6:2001:db8::1]");
-        }
-    }
-
-    #[test]
-    fn general_is_parsed() {
-        let literal = SmtpAddressLiteral::try_from("[x-tag:a:b@c]").unwrap();
-        let SmtpAddressLiteral::General(general) = &literal else {
-            panic!("expected a general address literal, got {literal:?}");
-        };
-
-        assert_eq!(general.tag(), "x-tag");
-        assert_eq!(general.content(), "a:b@c");
-        assert_eq!(literal.to_string(), "[x-tag:a:b@c]");
-    }
-
-    #[test]
-    fn other_strings_are_refused() {
-        let cases = [
-            "",
-            "[]",
-            "192.0.2.1",
-            "[192.0.2.1",
-            "[192.0.2]",
-            "[192.0.2.256]",
-            "[192.0.2.1]\r\n",
-            "[IPv6:]",
-            "[IPv6:192.0.2.1]",
-            "[IPv6:::1]\r\nNOOP]",
-            "[tag:]",
-            "[:x]",
-            "[tag-:x]",
-            "[t_g:x]",
-            "[tag:a b]",
-            "[tag:a]b]",
-            "[tag:a[b]",
-            "[tag:a\\b]",
-            "[tag:a\r\nb]",
-            "[tag:a\0b]",
-            "[tag:é]",
-        ];
-
-        for s in cases {
-            let err = SmtpAddressLiteral::try_from(s).unwrap_err();
-            assert_eq!(err, SmtpSyntaxError::AddressLiteral, "{s:?}");
-        }
-    }
-
-    #[test]
-    fn general_content_cannot_close_the_bracket() {
-        let err = SmtpGeneralAddressLiteral::new("tag", "x]\r\nMAIL FROM:<>").unwrap_err();
-        assert_eq!(err, SmtpSyntaxError::AddressLiteral);
     }
 }

@@ -11,7 +11,9 @@ use alloc::{
 };
 use core::fmt::Write;
 
-use crate::{rfc3463::enhanced_status_code::SmtpEnhancedStatusCode, rfc5321::SmtpReplyCode};
+use crate::{
+    rfc3463::enhanced_status_code::SmtpEnhancedStatusCode, rfc5321::reply_code::SmtpReplyCode,
+};
 
 /// A reply a server sends.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -128,52 +130,4 @@ pub fn smtp_reply_code(code: u16) -> Option<SmtpReplyCode> {
         subject: (code / 10 % 10) as u8,
         detail: (code % 10) as u8,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::server::reply::*;
-
-    #[test]
-    fn single_line_with_and_without_enhanced_code() {
-        let reply = SmtpServerReply::from_codes(250, Some((2, 1, 0)), "Sender OK").unwrap();
-        assert_eq!(reply.to_bytes(true), b"250 2.1.0 Sender OK\r\n");
-        assert_eq!(reply.to_bytes(false), b"250 Sender OK\r\n");
-    }
-
-    #[test]
-    fn multiline_marks_every_line_but_the_last() {
-        let reply = SmtpServerReply::from_codes(250, None, "mx.example")
-            .unwrap()
-            .with_line("PIPELINING")
-            .with_line("SIZE 1000");
-        assert_eq!(
-            reply.to_bytes(true),
-            b"250-mx.example\r\n250-PIPELINING\r\n250 SIZE 1000\r\n"
-        );
-    }
-
-    #[test]
-    fn line_breaks_in_text_cannot_inject_a_reply() {
-        let reply = SmtpServerReply::from_codes(550, Some((5, 1, 1)), "no\r\n250 ok").unwrap();
-        assert_eq!(reply.to_bytes(true), b"550 5.1.1 no  250 ok\r\n");
-    }
-
-    #[test]
-    fn empty_text_writes_the_bare_code() {
-        let reply = SmtpServerReply::from_codes(250, None, "").unwrap();
-        assert_eq!(reply.to_bytes(true), b"250\r\n");
-
-        let mut reply = SmtpServerReply::from_codes(250, Some((2, 0, 0)), "").unwrap();
-        assert_eq!(reply.to_bytes(true), b"250 2.0.0\r\n");
-        reply.lines.clear();
-        assert_eq!(reply.to_bytes(false), b"250\r\n");
-    }
-
-    #[test]
-    fn out_of_range_codes_are_refused() {
-        assert!(SmtpServerReply::from_codes(199, None, "").is_none());
-        assert!(SmtpServerReply::from_codes(600, None, "").is_none());
-        assert!(SmtpServerReply::from_codes(250, Some((3, 0, 0)), "").is_none());
-    }
 }

@@ -1,4 +1,4 @@
-//! SMTP reply code (RFC 5321 §4.2).
+//! # SMTP reply code (RFC 5321 §4.2)
 //!
 //! The 3-digit code opening every reply line, with constants for the
 //! codes defined by RFC 5321 and RFC 4954.
@@ -284,7 +284,7 @@ pub(crate) mod parsers {
 
     use chumsky::prelude::*;
 
-    use crate::{rfc5321::SmtpReplyCode, utils::parsers::Extra};
+    use crate::{rfc5321::reply_code::SmtpReplyCode, utils::parsers::Extra};
 
     /// SMTP reply code parser.
     ///

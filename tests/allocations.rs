@@ -20,8 +20,16 @@ use io_free::{
 use io_smtp::{
     coroutine::{Smtp, SmtpOutput, SmtpYield},
     rfc5321::{
-        SmtpDomain, SmtpEhloDomain, SmtpForwardPath, SmtpMailbox, SmtpReversePath, data::smtp_data,
-        ehlo::smtp_ehlo, helo::smtp_helo, mail::smtp_mail, raw::smtp_raw, rcpt::smtp_rcpt,
+        data::smtp_data,
+        domain::SmtpDomain,
+        ehlo::smtp_ehlo,
+        ehlo_domain::SmtpEhloDomain,
+        helo::smtp_helo,
+        mail::smtp_mail,
+        mailbox::SmtpMailbox,
+        path::{SmtpForwardPath, SmtpReversePath},
+        raw::smtp_raw,
+        rcpt::smtp_rcpt,
     },
     sasl::{
         auth_login::{SmtpAuthLoginOptions, smtp_auth_login},

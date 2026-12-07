@@ -1,5 +1,7 @@
-//! SMTP greeting coroutine; reads the initial `220 <domain> …`
-//! banner sent right after the transport handshake.
+//! # SMTP greeting (RFC 5321 §4.2)
+//!
+//! The greeting coroutine reads the initial `220 <domain> …` banner sent
+//! right after the transport handshake into a [`SmtpGreeting`].
 //!
 //! # Example
 //!
@@ -46,19 +48,21 @@
 
 use core::{error::Error, fmt};
 
-use alloc::string::String;
+use alloc::{borrow::Cow, string::String, vec::Vec};
 
 use bounded_static::IntoBoundedStatic;
+use bounded_static_derive::ToStatic;
+use chumsky::prelude::*;
+use io_free::{
+    io::Io,
+    net::{Handle, NetError},
+};
 use log::{debug, trace};
 
 use crate::{
     coroutine::SmtpIo,
-    rfc5321::{SmtpGreeting, SmtpReplyCode},
+    rfc5321::{reply_code::SmtpReplyCode, response::SmtpResponse, text::SmtpText},
     send::{SmtpCommandSendError, response_read},
-};
-use io_free::{
-    io::Io,
-    net::{Handle, NetError},
 };
 
 /// Failure causes while reading the SMTP greeting.
@@ -108,6 +112,59 @@ impl Error for SmtpGreetingGetError {
     }
 }
 
+/// Server greeting sent upon connection.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, ToStatic)]
+pub struct SmtpGreeting<'a> {
+    /// The name the server gives itself, taken as given: the first
+    /// word of the first line, empty when the line is
+    pub domain: SmtpText<'a>,
+    /// Optional greeting text (from the first greeting line)
+    pub text: Option<SmtpText<'a>>,
+}
+
+impl<'a> SmtpGreeting<'a> {
+    /// Reads the greeting out of a reply, whatever its code.
+    pub(crate) fn from_response(response: SmtpResponse<'a>) -> Self {
+        let first = response.lines.into_iter().next();
+        let first = first.unwrap_or(SmtpText(Cow::Borrowed("")));
+        let (domain, text) = first.split_identity();
+
+        Self { domain, text }
+    }
+}
+
+impl SmtpGreeting<'_> {
+    /// Returns true if `buf` contains a complete greeting.
+    ///
+    /// A greeting completes as any response does, see
+    /// [`SmtpResponse::is_complete`].
+    pub fn is_complete(buf: &[u8]) -> bool {
+        SmtpResponse::is_complete(buf)
+    }
+
+    /// Parses a greeting from raw bytes.
+    pub fn parse<'a>(buf: &'a [u8]) -> Result<SmtpGreeting<'a>, Vec<Rich<'a, u8>>> {
+        parsers::greeting().parse(buf).into_result()
+    }
+
+    /// Creates a new greeting.
+    pub fn new<'a>(domain: SmtpText<'a>, text: Option<SmtpText<'a>>) -> SmtpGreeting<'a> {
+        SmtpGreeting { domain, text }
+    }
+}
+
+impl fmt::Display for SmtpGreeting<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "220 {}", self.domain)?;
+
+        if let Some(ref text) = self.text {
+            write!(f, " {text}")?;
+        }
+
+        Ok(())
+    }
+}
+
 /// Reads the server greeting, the first reply of a connection.
 pub async fn smtp_greeting_get<V: SmtpIo>(
     io: Io<V>,
@@ -136,124 +193,43 @@ pub async fn smtp_greeting_get<V: SmtpIo>(
     Ok(greeting)
 }
 
-#[cfg(test)]
-mod tests {
+pub(crate) mod parsers {
+    //! Chumsky parser for the SMTP greeting.
+
+    use chumsky::prelude::*;
+
     use crate::{
-        coroutine::{
-            Smtp,
-            script::{HANDLE, Step::*, script},
-        },
-        rfc5321::greeting::*,
-        send::SMTP_MAX_REPLY_LEN,
+        rfc5321::{greeting::SmtpGreeting, reply_code::SmtpReplyCode, response::parsers::response},
+        utils::parsers::Extra,
     };
-    use io_free::{io::Io, net::NetError};
 
-    #[test]
-    fn single_line_success_returns_ok() {
-        let steps = [Read(b"220 server.example.com ready\r\n")];
-
-        let g = script(smtp_greeting_get(Io::<Smtp>::new(), HANDLE), &steps).unwrap();
-        assert_eq!(g.domain.as_ref(), "server.example.com");
-    }
-
-    #[test]
-    fn multi_line_success_returns_ok() {
-        let reply = b"220-server.example.com hello\r\n220-extra info\r\n220 ready\r\n";
-        let steps = [Read(reply)];
-
-        let g = script(smtp_greeting_get(Io::<Smtp>::new(), HANDLE), &steps).unwrap();
-        assert_eq!(g.domain.as_ref(), "server.example.com");
-    }
-
-    /// The line is 64 bytes, the scripted buffer's first capacity, so
-    /// every read fits the free space while the buffer doubles.
-    #[test]
-    fn endless_greeting_returns_too_large() {
-        let line = [b"220-".as_slice(), &[b'x'; 58], b"\r\n"].concat();
-        let steps = [ReadForever(&line)];
-
-        let err = script(smtp_greeting_get(Io::<Smtp>::new(), HANDLE), &steps).unwrap_err();
-        assert!(matches!(
-            err,
-            SmtpGreetingGetError::TooLarge(SMTP_MAX_REPLY_LEN)
-        ));
-    }
-
-    /// A partial line, missing its CRLF, asks for another read.
-    #[test]
-    fn incomplete_greeting_re_yields_read() {
-        let steps = [Read(b"220 server.example.com"), Read(b" ready\r\n")];
-
-        let g = script(smtp_greeting_get(Io::<Smtp>::new(), HANDLE), &steps).unwrap();
-        assert_eq!(g.domain.as_ref(), "server.example.com");
-        assert_eq!(g.text.unwrap().as_ref(), "ready");
-    }
-
-    #[test]
-    fn server_name_outside_the_grammar_returns_ok() {
-        let names = [
-            "[192.0.2.1]",
-            "mail_gw.corp.local",
-            "mail.example.org.",
-            "***",
-        ];
-
-        for name in names {
-            let reply = [b"220 ", name.as_bytes(), b" ESMTP ready\r\n"].concat();
-            let steps = [Read(&reply)];
-
-            let g = script(smtp_greeting_get(Io::<Smtp>::new(), HANDLE), &steps).unwrap();
-            assert_eq!(g.domain.as_ref(), name);
-            assert_eq!(g.text.unwrap().as_ref(), "ESMTP ready");
-        }
-    }
-
-    #[test]
-    fn bare_code_returns_ok() {
-        let steps = [Read(b"220\r\n")];
-
-        let g = script(smtp_greeting_get(Io::<Smtp>::new(), HANDLE), &steps).unwrap();
-        assert_eq!(g.domain.as_ref(), "");
-        assert_eq!(g.text, None);
-    }
-
-    #[test]
-    fn refused_connection_returns_rejected_error() {
-        let reply = b"554-5.7.1 Service unavailable\r\n554 5.7.1 client host blocked\r\n";
-        let steps = [Read(reply)];
-
-        let err = script(smtp_greeting_get(Io::<Smtp>::new(), HANDLE), &steps).unwrap_err();
-        let SmtpGreetingGetError::Rejected { code, message } = err else {
-            panic!("expected SmtpGreetingGetError::Rejected, got {err:?}");
-        };
-        assert_eq!(code, 554);
-        assert_eq!(
-            message,
-            "5.7.1 Service unavailable 5.7.1 client host blocked"
-        );
-    }
-
-    #[test]
-    fn parse_error_returns_parse_error() {
-        let steps = [Read(b"999 not a reply code\r\n")];
-
-        let err = script(smtp_greeting_get(Io::<Smtp>::new(), HANDLE), &steps).unwrap_err();
-        assert!(matches!(err, SmtpGreetingGetError::ParseResponse(_)));
-    }
-
-    #[test]
-    fn eof_returns_eof_error() {
-        let steps = [Read(b"")];
-
-        let err = script(smtp_greeting_get(Io::<Smtp>::new(), HANDLE), &steps).unwrap_err();
-        assert!(matches!(err, SmtpGreetingGetError::Eof));
-    }
-
-    #[test]
-    fn a_failed_read_returns_net_error() {
-        let steps = [Fail(NetError::TimedOut)];
-
-        let err = script(smtp_greeting_get(Io::<Smtp>::new(), HANDLE), &steps).unwrap_err();
-        assert!(matches!(err, SmtpGreetingGetError::Net(NetError::TimedOut)));
+    /// SMTP greeting parser.
+    ///
+    /// A reply of code 220, single-line or multi-line:
+    ///
+    /// ```abnf
+    /// Greeting       = ( "220 " (Domain / address-literal)
+    ///                [ SP textstring ] CRLF ) /
+    ///                ( "220-" (Domain / address-literal)
+    ///                [ SP textstring ] CRLF
+    ///                *( "220-" [ textstring ] CRLF )
+    ///                "220" [ SP textstring ] CRLF )
+    /// ```
+    ///
+    /// The server name is not checked against the grammar: it is the first
+    /// word of the first line. Only the first line is retained;
+    /// continuation lines carry text clients do not need to act on.
+    ///
+    /// Refs: <https://datatracker.ietf.org/doc/html/rfc5321#section-4.2>
+    pub(crate) fn greeting<'a>() -> impl Parser<'a, &'a [u8], SmtpGreeting<'a>, Extra<'a>> + Clone {
+        response()
+            .try_map(|response, span| {
+                if response.code == SmtpReplyCode::SERVICE_READY {
+                    Ok(SmtpGreeting::from_response(response))
+                } else {
+                    Err(Rich::custom(span, "expected reply code 220"))
+                }
+            })
+            .labelled("greeting")
     }
 }

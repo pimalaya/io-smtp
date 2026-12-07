@@ -14,8 +14,10 @@ use crate::{
         auth_data::{SmtpAuthChallengeError, SmtpAuthData, parse_challenge},
     },
     rfc5321::{
-        SmtpEhloDomain, SmtpReplyCode, SmtpResponse,
         ehlo::{SmtpEhloError, smtp_ehlo},
+        ehlo_domain::SmtpEhloDomain,
+        reply_code::SmtpReplyCode,
+        response::SmtpResponse,
     },
     send::{SmtpCommandSendError, smtp_command_send_owned},
 };

@@ -53,7 +53,7 @@ use io_sasl::{
 };
 use io_smtp::{
     client::{SmtpClientError, SmtpClientStd, SmtpClientStdConnectOptions},
-    rfc5321::SmtpDomain,
+    rfc5321::domain::SmtpDomain,
     sasl::auth_xoauth2::SmtpAuthXoauth2Error,
     session::SmtpSessionOpenError,
 };

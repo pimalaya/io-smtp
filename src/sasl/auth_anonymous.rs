@@ -20,7 +20,7 @@
 //!
 //! use io_smtp::{
 //!     coroutine::{Smtp, SmtpOutput, SmtpYield},
-//!     rfc5321::SmtpEhloDomain,
+//!     rfc5321::ehlo_domain::SmtpEhloDomain,
 //!     sasl::auth_anonymous::{SmtpAuthAnonymousOptions, smtp_auth_anonymous},
 //! };
 //! use io_free::{
@@ -77,7 +77,7 @@ use crate::{
         auth_data::SmtpAuthChallengeError,
         exchange::{SmtpAuthFailure, auth_initial_response},
     },
-    rfc5321::{SmtpEhloDomain, ehlo::SmtpEhloError},
+    rfc5321::{ehlo::SmtpEhloError, ehlo_domain::SmtpEhloDomain},
     send::SmtpCommandSendError,
 };
 use io_free::{io::Io, net::Handle};
@@ -218,140 +218,5 @@ impl SmtpAuthFailure<SaslAnonymous> for SmtpAuthAnonymousError {
 
     fn expected_continuation() -> Self {
         Self::ExpectedContinuationRequest
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::{
-        coroutine::{
-            Smtp,
-            script::{HANDLE, Step, Step::*, script},
-        },
-        rfc5321::SmtpEhloDomain,
-        sasl::auth_anonymous::*,
-        send::SmtpCommandSendError,
-    };
-    use io_free::io::Io;
-
-    const TRACE: Option<&str> = Some("trace@example.com");
-    const IR: &[u8] = b"AUTH ANONYMOUS dHJhY2VAZXhhbXBsZS5jb20=\r\n";
-
-    fn run(
-        trace: Option<&str>,
-        opts: &SmtpAuthAnonymousOptions,
-        steps: &[Step<'_>],
-    ) -> Result<(), SmtpAuthAnonymousError> {
-        let domain = SmtpEhloDomain::try_from("example.com").unwrap();
-        let io = Io::<Smtp>::new();
-        script(smtp_auth_anonymous(io, HANDLE, trace, &domain, opts), steps)
-    }
-
-    #[test]
-    fn ir_success_does_not_send_ehlo_by_default() {
-        let steps = [Write(IR), Read(b"235 OK\r\n")];
-        run(TRACE, &SmtpAuthAnonymousOptions::default(), &steps).unwrap();
-    }
-
-    #[test]
-    fn ir_success_with_ehlo_returns_ok() {
-        let opts = SmtpAuthAnonymousOptions {
-            initial_request: true,
-            ensure_capabilities: true,
-        };
-
-        let steps = [
-            Write(IR),
-            Read(b"235 OK\r\n"),
-            Write(b"EHLO example.com\r\n"),
-            Read(b"250 server.example.com\r\n"),
-        ];
-
-        run(TRACE, &opts, &steps).unwrap();
-    }
-
-    #[test]
-    fn ir_empty_trace_returns_ok() {
-        let opts = SmtpAuthAnonymousOptions {
-            initial_request: true,
-            ensure_capabilities: false,
-        };
-
-        let steps = [Write(b"AUTH ANONYMOUS =\r\n"), Read(b"235 OK\r\n")];
-        run(None, &opts, &steps).unwrap();
-    }
-
-    #[test]
-    fn non_ir_success_returns_ok() {
-        let opts = SmtpAuthAnonymousOptions {
-            initial_request: false,
-            ensure_capabilities: false,
-        };
-
-        let steps = [
-            Write(b"AUTH ANONYMOUS\r\n"),
-            Read(b"334 \r\n"),
-            Write(b"dHJhY2VAZXhhbXBsZS5jb20=\r\n"),
-            Read(b"235 OK\r\n"),
-        ];
-
-        run(TRACE, &opts, &steps).unwrap();
-    }
-
-    #[test]
-    fn rejected_returns_rejected_error() {
-        let steps = [Write(IR), Read(b"535 anonymous disallowed\r\n")];
-        let err = run(TRACE, &SmtpAuthAnonymousOptions::default(), &steps).unwrap_err();
-
-        let SmtpAuthAnonymousError::Rejected { code, message } = err else {
-            panic!("expected SmtpAuthAnonymousError::Rejected, got {err:?}");
-        };
-        assert_eq!(code, 535);
-        assert_eq!(message, "anonymous disallowed");
-    }
-
-    /// A challenge, which ANONYMOUS has nothing left to answer once its
-    /// trace went inline.
-    #[test]
-    fn ir_extra_challenge_is_cancelled_with_the_mechanism_error() {
-        let steps = [
-            Write(IR),
-            Read(b"334 \r\n"),
-            Write(b"*\r\n"),
-            Read(b"501 5.7.0 cancelled\r\n"),
-        ];
-
-        let err = run(TRACE, &SmtpAuthAnonymousOptions::default(), &steps).unwrap_err();
-
-        let SmtpAuthAnonymousError::Mechanism(SaslAnonymousError::UnexpectedChallenge) = err else {
-            panic!("expected SmtpAuthAnonymousError::Mechanism, got {err:?}");
-        };
-    }
-
-    #[test]
-    fn eof_returns_eof_error() {
-        let steps = [Write(IR), Read(b"")];
-        let err = run(TRACE, &SmtpAuthAnonymousOptions::default(), &steps).unwrap_err();
-
-        assert!(matches!(
-            err,
-            SmtpAuthAnonymousError::Send(SmtpCommandSendError::Eof)
-        ));
-    }
-
-    /// Without an initial response, a server accepting before asking for
-    /// the trace never saw what it claims to accept.
-    #[test]
-    fn non_ir_success_before_the_trace_returns_expected_continuation_error() {
-        let opts = SmtpAuthAnonymousOptions {
-            initial_request: false,
-            ..Default::default()
-        };
-        let steps = [Write(b"AUTH ANONYMOUS\r\n"), Read(b"235 OK\r\n")];
-        let err = run(TRACE, &opts, &steps).unwrap_err();
-        assert!(
-            matches!(err, SmtpAuthAnonymousError::ExpectedContinuationRequest),
-            "{err:?}"
-        );
     }
 }

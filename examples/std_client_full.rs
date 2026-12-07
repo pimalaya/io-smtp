@@ -15,7 +15,7 @@ use std::{env, error::Error};
 
 use io_smtp::{
     client::{SmtpClientStd, SmtpClientStdConnectOptions},
-    rfc5321::SmtpEhloDomain,
+    rfc5321::ehlo_domain::SmtpEhloDomain,
 };
 use url::Url;
 

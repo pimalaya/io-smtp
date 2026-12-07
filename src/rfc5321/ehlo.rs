@@ -1,5 +1,7 @@
-//! SMTP EHLO coroutine; returns the raw capability lines the
-//! server advertises in its multi-line `250` reply.
+//! # SMTP EHLO (RFC 5321 §4.1.1.1)
+//!
+//! The EHLO coroutine returns the raw capability lines the server
+//! advertises in its multi-line `250` reply, read as a [`SmtpEhloResponse`].
 //!
 //! # Example
 //!
@@ -12,7 +14,7 @@
 //!
 //! use io_smtp::{
 //!     coroutine::{Smtp, SmtpOutput, SmtpYield},
-//!     rfc5321::{SmtpEhloDomain, ehlo::smtp_ehlo},
+//!     rfc5321::{ehlo_domain::SmtpEhloDomain, ehlo::smtp_ehlo},
 //! };
 //! use io_free::{
 //!     buffer::ReadBuffer,
@@ -62,16 +64,21 @@ use alloc::{
 };
 
 use bounded_static::IntoBoundedStatic;
+use bounded_static_derive::ToStatic;
+use chumsky::prelude::*;
+use io_free::{
+    io::Io,
+    net::{Handle, NetError},
+};
 use log::{debug, trace};
 
 use crate::{
     coroutine::SmtpIo,
-    rfc5321::{SmtpEhloDomain, SmtpEhloResponse, SmtpReplyCode},
+    rfc5321::{
+        ehlo_domain::SmtpEhloDomain, reply_code::SmtpReplyCode, response::SmtpResponse,
+        text::SmtpText,
+    },
     send::{SmtpCommandSendError, response_read},
-};
-use io_free::{
-    io::Io,
-    net::{Handle, NetError},
 };
 
 /// The EHLO command (RFC 5321 §4.1.1.1).
@@ -138,6 +145,86 @@ impl From<NetError> for SmtpEhloError {
     }
 }
 
+/// EHLO response containing server capabilities.
+///
+/// Each capability is stored as a raw string exactly as advertised by
+/// the server (e.g. `"AUTH PLAIN LOGIN"`, `"SIZE 10485760"`,
+/// `"STARTTLS"`).  Individual RFC modules are responsible for parsing
+/// the parameters of their own capability.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, ToStatic)]
+pub struct SmtpEhloResponse<'a> {
+    /// The name the server gives itself, taken as given: the first
+    /// word of the first line, empty when the line is
+    pub domain: SmtpText<'a>,
+    /// Optional greeting text on the first line.
+    pub greet: Option<SmtpText<'a>>,
+    /// Server capabilities as raw keyword strings.
+    pub capabilities: Vec<Cow<'a, str>>,
+}
+
+impl<'a> SmtpEhloResponse<'a> {
+    /// Reads the EHLO response out of a reply, whatever its code.
+    pub(crate) fn from_response(response: SmtpResponse<'a>) -> Self {
+        let mut lines = response.lines.into_iter();
+
+        let first = lines.next().unwrap_or(SmtpText(Cow::Borrowed("")));
+        let (domain, greet) = first.split_identity();
+
+        let capabilities = lines
+            .filter(|line| !line.as_ref().is_empty())
+            .map(Cow::from)
+            .collect();
+
+        Self {
+            domain,
+            greet,
+            capabilities,
+        }
+    }
+}
+
+impl SmtpEhloResponse<'_> {
+    /// Returns true if `buf` contains a complete EHLO response.
+    ///
+    /// It completes as any response does, see [`SmtpResponse::is_complete`].
+    pub fn is_complete(buf: &[u8]) -> bool {
+        SmtpResponse::is_complete(buf)
+    }
+
+    /// Parses an EHLO response from raw bytes.
+    pub fn parse<'a>(buf: &'a [u8]) -> Result<SmtpEhloResponse<'a>, Vec<Rich<'a, u8>>> {
+        parsers::ehlo_response().parse(buf).into_result()
+    }
+
+    /// Returns true if the server advertised the given capability keyword.
+    ///
+    /// The comparison is case-insensitive and matches only the keyword part
+    /// (e.g. `"AUTH"` matches `"AUTH PLAIN LOGIN"`).
+    pub fn has_capability(&self, keyword: &str) -> bool {
+        self.get_capability(keyword).is_some()
+    }
+
+    /// Returns the full capability line for the given keyword, if
+    /// advertised.
+    ///
+    /// The returned string is the raw line including the keyword and
+    /// any parameters (e.g. `"AUTH PLAIN LOGIN"`, `"SIZE 52428800"`).
+    /// Parse capability-specific values with `str::parse::<T>()`
+    /// using the type from the relevant RFC module.
+    ///
+    /// The keyword comparison is case-insensitive.
+    pub fn get_capability(&self, keyword: &str) -> Option<&str> {
+        self.capabilities
+            .iter()
+            .find(|cap| {
+                cap.split_ascii_whitespace()
+                    .next()
+                    .is_some_and(|k| k.eq_ignore_ascii_case(keyword))
+            })
+            .map(|cap| cap.as_ref())
+    }
+}
+
 /// Sends `EHLO <domain>` and returns the capability lines.
 pub async fn smtp_ehlo<V: SmtpIo>(
     io: Io<V>,
@@ -176,141 +263,39 @@ pub async fn smtp_ehlo<V: SmtpIo>(
     Ok(capabilities)
 }
 
-#[cfg(test)]
-mod tests {
+pub(crate) mod parsers {
+    //! Chumsky parser for the SMTP EHLO response.
+
+    use chumsky::prelude::*;
+
     use crate::{
-        coroutine::{
-            Smtp,
-            script::{HANDLE, Step::*, script},
-        },
-        rfc5321::{SmtpEhloDomain, ehlo::*},
-        send::SMTP_MAX_REPLY_LEN,
+        rfc5321::{ehlo::SmtpEhloResponse, reply_code::SmtpReplyCode, response::parsers::response},
+        utils::parsers::Extra,
     };
-    use io_free::{io::Io, net::NetError};
 
-    fn ehlo_domain() -> SmtpEhloDomain<'static> {
-        SmtpEhloDomain::try_from("example.com").unwrap()
-    }
-
-    #[test]
-    fn single_line_success_returns_empty_capabilities() {
-        let domain = ehlo_domain();
-        let steps = [
-            Write(b"EHLO example.com\r\n"),
-            Read(b"250 server.example.com\r\n"),
-        ];
-
-        let caps = script(smtp_ehlo(Io::<Smtp>::new(), HANDLE, &domain), &steps).unwrap();
-        assert!(caps.is_empty());
-    }
-
-    /// The reply comes in two reads, the first one filling the scripted
-    /// buffer's 64 bytes of first capacity.
-    #[test]
-    fn multi_line_success_returns_capabilities() {
-        let domain = ehlo_domain();
-        let reply = b"250-server.example.com\r\n250-AUTH PLAIN LOGIN\r\n250 SIZE 10485760\r\n";
-        let (head, tail) = reply.split_at(64);
-        let steps = [Write(b"EHLO example.com\r\n"), Read(head), Read(tail)];
-
-        let caps = script(smtp_ehlo(Io::<Smtp>::new(), HANDLE, &domain), &steps).unwrap();
-        assert_eq!(caps.len(), 2);
-        assert!(caps.iter().any(|c| c.as_ref() == "AUTH PLAIN LOGIN"));
-        assert!(caps.iter().any(|c| c.as_ref() == "SIZE 10485760"));
-    }
-
-    /// The line is 64 bytes, the scripted buffer's first capacity, so
-    /// every read fits the free space while the buffer doubles.
-    #[test]
-    fn endless_response_returns_too_large() {
-        let domain = ehlo_domain();
-        let line = [b"250-".as_slice(), &[b'x'; 58], b"\r\n"].concat();
-        let steps = [Write(b"EHLO example.com\r\n"), ReadForever(&line)];
-
-        let err = script(smtp_ehlo(Io::<Smtp>::new(), HANDLE, &domain), &steps).unwrap_err();
-        assert!(matches!(err, SmtpEhloError::TooLarge(SMTP_MAX_REPLY_LEN)));
-    }
-
-    #[test]
-    fn incomplete_response_re_yields_read() {
-        let domain = ehlo_domain();
-        let steps = [
-            Write(b"EHLO example.com\r\n"),
-            Read(b"250-server.example.com\r\n250-AUTH PLAIN"),
-            Read(b"\r\n250 SIZE 10485760\r\n"),
-        ];
-
-        let caps = script(smtp_ehlo(Io::<Smtp>::new(), HANDLE, &domain), &steps).unwrap();
-        assert_eq!(caps, ["AUTH PLAIN", "SIZE 10485760"]);
-    }
-
-    #[test]
-    fn server_name_outside_the_grammar_returns_capabilities() {
-        let domain = ehlo_domain();
-
-        for name in ["[192.0.2.1]", "mail_gw.corp.local", "mail.example.org."] {
-            let reply = [b"250-", name.as_bytes(), b" Hello\r\n250 PIPELINING\r\n"].concat();
-            let steps = [Write(b"EHLO example.com\r\n"), Read(&reply)];
-
-            let caps = script(smtp_ehlo(Io::<Smtp>::new(), HANDLE, &domain), &steps).unwrap();
-            assert_eq!(caps, ["PIPELINING"]);
-        }
-    }
-
-    #[test]
-    fn refused_ehlo_returns_rejected_error() {
-        let domain = ehlo_domain();
-        let steps = [
-            Write(b"EHLO example.com\r\n"),
-            Read(b"550-Access denied\r\n550 Invalid HELO name\r\n"),
-        ];
-
-        let err = script(smtp_ehlo(Io::<Smtp>::new(), HANDLE, &domain), &steps).unwrap_err();
-        let SmtpEhloError::Rejected { code, message } = err else {
-            panic!("expected SmtpEhloError::Rejected, got {err:?}");
-        };
-        assert_eq!(code, 550);
-        assert_eq!(message, "Access denied Invalid HELO name");
-    }
-
-    #[test]
-    fn parse_error_returns_parse_error() {
-        let domain = ehlo_domain();
-        let steps = [
-            Write(b"EHLO example.com\r\n"),
-            Read(b"999 not a reply code\r\n"),
-        ];
-
-        let err = script(smtp_ehlo(Io::<Smtp>::new(), HANDLE, &domain), &steps).unwrap_err();
-        assert!(matches!(err, SmtpEhloError::ParseResponse(_)));
-    }
-
-    #[test]
-    fn eof_returns_eof_error() {
-        let domain = ehlo_domain();
-        let steps = [Write(b"EHLO example.com\r\n"), Read(b"")];
-
-        let err = script(smtp_ehlo(Io::<Smtp>::new(), HANDLE, &domain), &steps).unwrap_err();
-        assert!(matches!(err, SmtpEhloError::Eof));
-    }
-
-    #[test]
-    fn a_failed_write_returns_net_error() {
-        let steps = [Fail(NetError::Interrupted)];
-
-        let domain = ehlo_domain();
-        let ehlo = smtp_ehlo(Io::<Smtp>::new(), HANDLE, &domain);
-        let err = script(ehlo, &steps).unwrap_err();
-        assert!(matches!(err, SmtpEhloError::Net(NetError::Interrupted)));
-    }
-
-    #[test]
-    fn a_failed_read_returns_net_error() {
-        let steps = [Write(b"EHLO example.com\r\n"), Fail(NetError::TimedOut)];
-
-        let domain = ehlo_domain();
-        let ehlo = smtp_ehlo(Io::<Smtp>::new(), HANDLE, &domain);
-        let err = script(ehlo, &steps).unwrap_err();
-        assert!(matches!(err, SmtpEhloError::Net(NetError::TimedOut)));
+    /// SMTP EHLO response parser.
+    ///
+    /// A reply of code 250, single-line or multi-line:
+    ///
+    /// ```abnf
+    /// ehlo-ok-rsp    = ( "250" SP Domain [ SP ehlo-greet ] CRLF )
+    ///                / ( "250-" Domain [ SP ehlo-greet ] CRLF
+    ///                  *( "250-" ehlo-line CRLF )
+    ///                  "250" [ SP ehlo-line ] CRLF )
+    /// ehlo-line      = ehlo-keyword *( SP ehlo-param )
+    /// ```
+    ///
+    /// The server name is not checked against the grammar: it is the first
+    /// word of the first line. Every other line that is not empty is a
+    /// capability.
+    pub(crate) fn ehlo_response<'a>() -> impl Parser<'a, &'a [u8], SmtpEhloResponse<'a>, Extra<'a>>
+    {
+        response().try_map(|response, span| {
+            if response.code == SmtpReplyCode::OK {
+                Ok(SmtpEhloResponse::from_response(response))
+            } else {
+                Err(Rich::custom(span, "expected reply code 250"))
+            }
+        })
     }
 }

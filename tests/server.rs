@@ -5,6 +5,8 @@
 
 #![cfg(feature = "server")]
 
+extern crate alloc;
+
 use io_sasl::server::SaslServerMechanism;
 use io_smtp::{
     coroutine::SmtpCoroutineState,
@@ -728,7 +730,11 @@ mod client {
     use io_smtp::{
         coroutine::*,
         message::{SmtpMessageSendOptions, smtp_message_send},
-        rfc5321::{SmtpEhloDomain, SmtpForwardPath, SmtpMailbox, SmtpReversePath},
+        rfc5321::{
+            ehlo_domain::SmtpEhloDomain,
+            mailbox::SmtpMailbox,
+            path::{SmtpForwardPath, SmtpReversePath},
+        },
         server::session::*,
         session::{SmtpSessionOpenOptions, SmtpSessionTransport, smtp_session_open},
     };
@@ -1169,4 +1175,356 @@ fn the_session_debug_holds_no_client_bytes() {
         "SmtpServerSession { mode: Lmtp, helo: Some(\"a\"), identity: None, \
          tls: false, errors: 0, .. }"
     );
+}
+
+mod command {
+    use alloc::{string::ToString, vec};
+
+    use io_smtp::{
+        rfc3461::parameter::{SmtpDsnNotify, SmtpDsnRet},
+        rfc5321::path::SmtpReversePath,
+        server::command::*,
+    };
+
+    fn parse(line: &str) -> Result<SmtpServerCommand, SmtpServerCommandError> {
+        SmtpServerCommand::parse(line.as_bytes())
+    }
+
+    #[test]
+    fn verbs_are_case_insensitive() {
+        assert_eq!(
+            parse("ehlo a.example").unwrap(),
+            SmtpServerCommand::Ehlo("a.example".into())
+        );
+        assert_eq!(
+            parse("HeLo a.example").unwrap(),
+            SmtpServerCommand::Helo("a.example".into())
+        );
+        assert_eq!(
+            parse("LHLO a.example").unwrap(),
+            SmtpServerCommand::Lhlo("a.example".into())
+        );
+        assert_eq!(parse("data").unwrap(), SmtpServerCommand::Data);
+        assert_eq!(parse("Rset").unwrap(), SmtpServerCommand::Rset);
+        assert_eq!(parse("NOOP whatever").unwrap(), SmtpServerCommand::Noop);
+        assert_eq!(parse("quit").unwrap(), SmtpServerCommand::Quit);
+        assert_eq!(parse("StartTLS").unwrap(), SmtpServerCommand::StartTls);
+        assert_eq!(parse("HELP").unwrap(), SmtpServerCommand::Help(None));
+        assert_eq!(
+            parse("VRFY Smith").unwrap(),
+            SmtpServerCommand::Vrfy("Smith".into())
+        );
+    }
+
+    #[test]
+    fn unknown_and_unimplemented_verbs_are_told_apart() {
+        assert_eq!(parse("FOO").unwrap_err(), SmtpServerCommandError::Unknown);
+        assert_eq!(parse("").unwrap_err(), SmtpServerCommandError::Unknown);
+        assert_eq!(
+            parse("EXPN list").unwrap_err(),
+            SmtpServerCommandError::NotImplemented
+        );
+        assert_eq!(
+            parse("BDAT 10 LAST").unwrap_err(),
+            SmtpServerCommandError::NotImplemented
+        );
+    }
+
+    #[test]
+    fn bare_commands_refuse_arguments() {
+        for line in [
+            "DATA x",
+            "RSET x",
+            "QUIT x",
+            "STARTTLS x",
+            "EHLO",
+            "VRFY",
+            "AUTH",
+        ] {
+            assert_eq!(
+                parse(line).unwrap_err(),
+                SmtpServerCommandError::Syntax,
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn null_reverse_path_and_source_route() {
+        let SmtpServerCommand::Mail { reverse_path, .. } = parse("MAIL FROM:<>").unwrap() else {
+            panic!();
+        };
+        assert_eq!(reverse_path, SmtpReversePath::Null);
+
+        let line = "RCPT TO:<@hosta.int,@jkl.org:userc@d.bar.org>";
+        let SmtpServerCommand::Rcpt { forward_path, .. } = parse(line).unwrap() else {
+            panic!();
+        };
+        assert_eq!(forward_path.unwrap().to_string(), "<userc@d.bar.org>");
+    }
+
+    #[test]
+    fn postmaster_and_utf8_addresses() {
+        let SmtpServerCommand::Rcpt { forward_path, .. } = parse("RCPT TO:<Postmaster>").unwrap()
+        else {
+            panic!();
+        };
+        assert_eq!(forward_path, None);
+
+        let line = "MAIL FROM:<jörg@bücher.example> SMTPUTF8";
+        let SmtpServerCommand::Mail {
+            reverse_path,
+            params,
+        } = parse(line).unwrap()
+        else {
+            panic!();
+        };
+        assert_eq!(reverse_path.to_string(), "<jörg@bücher.example>");
+        assert!(params.smtputf8);
+    }
+
+    #[test]
+    fn lenient_space_after_colon_and_quoted_local_part() {
+        let line = r#"mail from: <"a>b"@example.org> size=100"#;
+        let SmtpServerCommand::Mail {
+            reverse_path,
+            params,
+        } = parse(line).unwrap()
+        else {
+            panic!();
+        };
+        assert_eq!(reverse_path.to_string(), r#"<"a>b"@example.org>"#);
+        assert_eq!(params.size, Some(100));
+    }
+
+    #[test]
+    fn mail_parameters_are_parsed() {
+        let line =
+            "MAIL FROM:<a@b.example> SIZE=1234 BODY=8BITMIME RET=HDRS ENVID=QQ+2B314 AUTH=<>";
+        let SmtpServerCommand::Mail { params, .. } = parse(line).unwrap() else {
+            panic!();
+        };
+        assert_eq!(
+            params,
+            SmtpServerMailParams {
+                size: Some(1234),
+                body: Some(SmtpServerBody::EightBitMime),
+                smtputf8: false,
+                ret: Some(SmtpDsnRet::Hdrs),
+                envid: Some("QQ+314".into()),
+                auth: Some("<>".into()),
+            }
+        );
+
+        let line = "MAIL FROM:<a@b.example> BODY=binarymime";
+        let SmtpServerCommand::Mail { params, .. } = parse(line).unwrap() else {
+            panic!();
+        };
+        assert_eq!(params.body, Some(SmtpServerBody::BinaryMime));
+    }
+
+    #[test]
+    fn rcpt_dsn_parameters_follow_rfc3461() {
+        let line =
+            "RCPT TO:<Bob@Example.COM> NOTIFY=SUCCESS,FAILURE ORCPT=rfc822;Bob+2BBobby@Example.COM";
+        let SmtpServerCommand::Rcpt { params, .. } = parse(line).unwrap() else {
+            panic!();
+        };
+        assert_eq!(
+            params.notify,
+            Some(SmtpDsnNotify::SUCCESS | SmtpDsnNotify::FAILURE)
+        );
+        assert_eq!(
+            params.orcpt,
+            Some(SmtpServerOrcpt {
+                addr_type: "rfc822".into(),
+                addr: "Bob+Bobby@Example.COM".into(),
+            })
+        );
+
+        let line = "RCPT TO:<a@b.example> NOTIFY=NEVER";
+        let SmtpServerCommand::Rcpt { params, .. } = parse(line).unwrap() else {
+            panic!();
+        };
+        assert!(params.notify.unwrap().is_never());
+    }
+
+    #[test]
+    fn invalid_parameters_are_refused() {
+        let cases = vec![
+            (
+                "MAIL FROM:<a@b.example> SIZE=abc",
+                SmtpServerCommandError::InvalidParam("SIZE".into()),
+            ),
+            (
+                "MAIL FROM:<a@b.example> SIZE=1 SIZE=2",
+                SmtpServerCommandError::InvalidParam("SIZE".into()),
+            ),
+            (
+                "MAIL FROM:<a@b.example> BODY=9BIT",
+                SmtpServerCommandError::InvalidParam("BODY".into()),
+            ),
+            (
+                "MAIL FROM:<a@b.example> ENVID=a+2",
+                SmtpServerCommandError::InvalidParam("ENVID".into()),
+            ),
+            (
+                "MAIL FROM:<a@b.example> FOO=bar",
+                SmtpServerCommandError::UnknownParam("FOO".into()),
+            ),
+            (
+                "RCPT TO:<a@b.example> NOTIFY=NEVER,SUCCESS",
+                SmtpServerCommandError::InvalidParam("NOTIFY".into()),
+            ),
+            (
+                "RCPT TO:<a@b.example> NOTIFY=SUCCESS,SUCCESS",
+                SmtpServerCommandError::InvalidParam("NOTIFY".into()),
+            ),
+            (
+                "RCPT TO:<a@b.example> ORCPT=rfc822",
+                SmtpServerCommandError::InvalidParam("ORCPT".into()),
+            ),
+            (
+                "RCPT TO:<a@b.example> SIZE=1",
+                SmtpServerCommandError::UnknownParam("SIZE".into()),
+            ),
+            ("RCPT TO:<>", SmtpServerCommandError::Address),
+            ("RCPT TO:<a b@c>", SmtpServerCommandError::Address),
+            ("MAIL FROM:a@b.example", SmtpServerCommandError::Syntax),
+            ("MAIL FROM:<a@b.example", SmtpServerCommandError::Syntax),
+            (
+                "MAIL FROM:<a@b.example>SIZE=1",
+                SmtpServerCommandError::Syntax,
+            ),
+            ("MAIL TO:<a@b.example>", SmtpServerCommandError::Syntax),
+        ];
+
+        for (line, expected) in cases {
+            assert_eq!(parse(line).unwrap_err(), expected, "{line}");
+        }
+    }
+
+    #[test]
+    fn auth_takes_a_mechanism_and_an_optional_response() {
+        assert_eq!(
+            parse("AUTH PLAIN AGFsaWNlAHBlbmNpbA==").unwrap(),
+            SmtpServerCommand::Auth {
+                mechanism: "PLAIN".into(),
+                initial_response: Some("AGFsaWNlAHBlbmNpbA==".into()),
+            }
+        );
+        assert_eq!(
+            parse("auth login").unwrap(),
+            SmtpServerCommand::Auth {
+                mechanism: "login".into(),
+                initial_response: None,
+            }
+        );
+        assert_eq!(
+            parse("AUTH PLAIN a b").unwrap_err(),
+            SmtpServerCommandError::Syntax
+        );
+    }
+
+    #[test]
+    fn invalid_utf8_is_a_syntax_error() {
+        let err = SmtpServerCommand::parse(b"MAIL FROM:<\xff@b>").unwrap_err();
+        assert_eq!(err, SmtpServerCommandError::Syntax);
+    }
+
+    #[test]
+    fn edge_arguments_are_read_or_refused() {
+        let line = r#"MAIL FROM:<"a\>b\"c"@x.example>"#;
+        let SmtpServerCommand::Mail { reverse_path, .. } = parse(line).unwrap() else {
+            panic!();
+        };
+        assert_eq!(reverse_path.to_string(), r#"<"a\>b\"c"@x.example>"#);
+
+        let line = "RCPT TO:<a@b.example> NOTIFY=delay,Failure";
+        let SmtpServerCommand::Rcpt { params, .. } = parse(line).unwrap() else {
+            panic!();
+        };
+        assert_eq!(
+            params.notify,
+            Some(SmtpDsnNotify::DELAY | SmtpDsnNotify::FAILURE)
+        );
+
+        let cases = vec![
+            ("AUTH PLAIN ", SmtpServerCommandError::Syntax),
+            ("HELO a\x01b", SmtpServerCommandError::Syntax),
+            ("RCPT TO:<@a.example:>", SmtpServerCommandError::Address),
+            ("RCPT TO:<@a.example>", SmtpServerCommandError::Address),
+            (
+                "MAIL FROM:<a@b.example> SMTPUTF8=yes",
+                SmtpServerCommandError::InvalidParam("SMTPUTF8".into()),
+            ),
+            (
+                "MAIL FROM:<a@b.example> SMTPUTF8 SMTPUTF8",
+                SmtpServerCommandError::InvalidParam("SMTPUTF8".into()),
+            ),
+            (
+                "MAIL FROM:<a@b.example> RET=BODY",
+                SmtpServerCommandError::InvalidParam("RET".into()),
+            ),
+            (
+                "RCPT TO:<a@b.example> ORCPT=rfc822;",
+                SmtpServerCommandError::InvalidParam("ORCPT".into()),
+            ),
+            (
+                "RCPT TO:<a@b.example> ORCPT=rfc_822;a@b.example",
+                SmtpServerCommandError::InvalidParam("ORCPT".into()),
+            ),
+        ];
+
+        for (line, expected) in cases {
+            assert_eq!(parse(line).unwrap_err(), expected, "{line:?}");
+        }
+    }
+}
+
+mod reply {
+    use io_smtp::server::reply::*;
+
+    #[test]
+    fn single_line_with_and_without_enhanced_code() {
+        let reply = SmtpServerReply::from_codes(250, Some((2, 1, 0)), "Sender OK").unwrap();
+        assert_eq!(reply.to_bytes(true), b"250 2.1.0 Sender OK\r\n");
+        assert_eq!(reply.to_bytes(false), b"250 Sender OK\r\n");
+    }
+
+    #[test]
+    fn multiline_marks_every_line_but_the_last() {
+        let reply = SmtpServerReply::from_codes(250, None, "mx.example")
+            .unwrap()
+            .with_line("PIPELINING")
+            .with_line("SIZE 1000");
+        assert_eq!(
+            reply.to_bytes(true),
+            b"250-mx.example\r\n250-PIPELINING\r\n250 SIZE 1000\r\n"
+        );
+    }
+
+    #[test]
+    fn line_breaks_in_text_cannot_inject_a_reply() {
+        let reply = SmtpServerReply::from_codes(550, Some((5, 1, 1)), "no\r\n250 ok").unwrap();
+        assert_eq!(reply.to_bytes(true), b"550 5.1.1 no  250 ok\r\n");
+    }
+
+    #[test]
+    fn empty_text_writes_the_bare_code() {
+        let reply = SmtpServerReply::from_codes(250, None, "").unwrap();
+        assert_eq!(reply.to_bytes(true), b"250\r\n");
+
+        let mut reply = SmtpServerReply::from_codes(250, Some((2, 0, 0)), "").unwrap();
+        assert_eq!(reply.to_bytes(true), b"250 2.0.0\r\n");
+        reply.lines.clear();
+        assert_eq!(reply.to_bytes(false), b"250\r\n");
+    }
+
+    #[test]
+    fn out_of_range_codes_are_refused() {
+        assert!(SmtpServerReply::from_codes(199, None, "").is_none());
+        assert!(SmtpServerReply::from_codes(600, None, "").is_none());
+        assert!(SmtpServerReply::from_codes(250, Some((3, 0, 0)), "").is_none());
+    }
 }

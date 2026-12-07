@@ -1,4 +1,4 @@
-//! SMTP response (RFC 5321 §4.2).
+//! # SMTP response (RFC 5321 §4.2)
 //!
 //! A complete reply, one code and one or more text lines, as parsed
 //! from the wire.
@@ -8,7 +8,7 @@ use alloc::{string::String, vec::Vec};
 use bounded_static_derive::ToStatic;
 use chumsky::prelude::*;
 
-use crate::rfc5321::types::{reply_code::SmtpReplyCode, text::SmtpText, vec1::SmtpVec1};
+use crate::rfc5321::{reply_code::SmtpReplyCode, text::SmtpText, vec1::SmtpVec1};
 
 /// A complete SMTP response (possibly multi-line).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, ToStatic)]
@@ -154,7 +154,7 @@ pub(crate) mod parsers {
     use chumsky::prelude::*;
 
     use crate::{
-        rfc5321::types::{
+        rfc5321::{
             reply_code::parsers::reply_code as reply_code_parser,
             response::SmtpResponse,
             text::{SmtpText, parsers::text as text_parser},
@@ -205,7 +205,7 @@ mod tests {
 
     use chumsky::Parser;
 
-    use crate::rfc5321::types::response::{parse_well_formed, parsers};
+    use crate::rfc5321::response::{parse_well_formed, parsers};
 
     /// The hand-written reader and the parser agree on every input one byte
     /// away from a reply: each byte replaced by every value, every value

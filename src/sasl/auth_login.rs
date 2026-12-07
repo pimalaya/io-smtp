@@ -26,7 +26,7 @@
 //!
 //! use io_smtp::{
 //!     coroutine::{Smtp, SmtpOutput, SmtpYield},
-//!     rfc5321::SmtpEhloDomain,
+//!     rfc5321::ehlo_domain::SmtpEhloDomain,
 //!     sasl::auth_login::{SmtpAuthLoginOptions, smtp_auth_login},
 //! };
 //! use io_free::{
@@ -95,7 +95,10 @@ use crate::{
             auth_cancel, auth_cancel_refused, auth_continue, auth_done, sasl_answer, sasl_resume,
         },
     },
-    rfc5321::{SmtpEhloDomain, SmtpReplyCode, SmtpResponse, ehlo::SmtpEhloError},
+    rfc5321::{
+        ehlo::SmtpEhloError, ehlo_domain::SmtpEhloDomain, reply_code::SmtpReplyCode,
+        response::SmtpResponse,
+    },
     send::{SmtpCommandSendError, smtp_command_send_owned},
 };
 use io_free::{io::Io, net::Handle};
@@ -274,198 +277,5 @@ fn rejected_or_missing_challenge(response: &SmtpResponse<'_>) -> SmtpAuthLoginEr
             code: response.code.code(),
             message: response.text().to_string(),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use alloc::string::ToString;
-
-    use secrecy::SecretString;
-
-    use crate::{
-        coroutine::{
-            Smtp,
-            script::{HANDLE, Step, Step::*, script},
-        },
-        rfc5321::SmtpEhloDomain,
-        sasl::auth_login::*,
-        send::SmtpCommandSendError,
-    };
-    use io_free::io::Io;
-
-    const AUTH: &[u8] = b"AUTH LOGIN\r\n";
-    const USERNAME_PROMPT: &[u8] = b"334 VXNlcm5hbWU6\r\n";
-    const USERNAME: &[u8] = b"YWxpY2U=\r\n";
-    const PASSWORD_PROMPT: &[u8] = b"334 UGFzc3dvcmQ6\r\n";
-    const PASSWORD: &[u8] = b"c2VjcmV0\r\n";
-
-    fn run(opts: &SmtpAuthLoginOptions, steps: &[Step<'_>]) -> Result<(), SmtpAuthLoginError> {
-        let password = SecretString::from("secret".to_string());
-        let domain = SmtpEhloDomain::try_from("example.com").unwrap();
-        let io = Io::<Smtp>::new();
-        script(
-            smtp_auth_login(io, HANDLE, "alice", &password, &domain, opts),
-            steps,
-        )
-    }
-
-    #[test]
-    fn success_does_not_send_ehlo_by_default() {
-        let steps = [
-            Write(AUTH),
-            Read(USERNAME_PROMPT),
-            Write(USERNAME),
-            Read(PASSWORD_PROMPT),
-            Write(PASSWORD),
-            Read(b"235 OK\r\n"),
-        ];
-
-        run(&SmtpAuthLoginOptions::default(), &steps).unwrap();
-    }
-
-    #[test]
-    fn success_with_ehlo_returns_ok() {
-        let opts = SmtpAuthLoginOptions {
-            initial_request: false,
-            ensure_capabilities: true,
-        };
-
-        let steps = [
-            Write(AUTH),
-            Read(USERNAME_PROMPT),
-            Write(USERNAME),
-            Read(PASSWORD_PROMPT),
-            Write(PASSWORD),
-            Read(b"235 OK\r\n"),
-            Write(b"EHLO example.com\r\n"),
-            Read(b"250 server.example.com\r\n"),
-        ];
-
-        run(&opts, &steps).unwrap();
-    }
-
-    #[test]
-    fn rejected_returns_rejected_error() {
-        let steps = [
-            Write(AUTH),
-            Read(USERNAME_PROMPT),
-            Write(USERNAME),
-            Read(PASSWORD_PROMPT),
-            Write(PASSWORD),
-            Read(b"535 bad credentials\r\n"),
-        ];
-
-        let err = run(&SmtpAuthLoginOptions::default(), &steps).unwrap_err();
-
-        let SmtpAuthLoginError::Rejected { code, message } = err else {
-            panic!("expected SmtpAuthLoginError::Rejected, got {err:?}");
-        };
-        assert_eq!(code, 535);
-        assert_eq!(message, "bad credentials");
-    }
-
-    #[test]
-    fn missing_first_challenge_returns_rejected_error() {
-        let steps = [Write(AUTH), Read(b"504 AUTH LOGIN not enabled\r\n")];
-        let err = run(&SmtpAuthLoginOptions::default(), &steps).unwrap_err();
-
-        let SmtpAuthLoginError::Rejected { code, .. } = err else {
-            panic!("expected SmtpAuthLoginError::Rejected, got {err:?}");
-        };
-        assert_eq!(code, 504);
-    }
-
-    /// The password was never asked for, so the server authenticated on
-    /// a username alone.
-    #[test]
-    fn success_before_password_returns_expected_continuation_error() {
-        let steps = [
-            Write(AUTH),
-            Read(USERNAME_PROMPT),
-            Write(USERNAME),
-            Read(b"235 OK\r\n"),
-        ];
-
-        let err = run(&SmtpAuthLoginOptions::default(), &steps).unwrap_err();
-
-        let SmtpAuthLoginError::ExpectedContinuationRequest = err else {
-            panic!("expected SmtpAuthLoginError::ExpectedContinuationRequest, got {err:?}");
-        };
-    }
-
-    /// The last reply is the connection dying under the cancellation.
-    #[test]
-    fn invalid_challenge_is_cancelled_with_the_challenge_error() {
-        for reply in [b"501 5.7.0 cancelled\r\n".as_slice(), b""] {
-            let steps = [
-                Write(AUTH),
-                Read(USERNAME_PROMPT),
-                Write(USERNAME),
-                Read(b"334 not!base64\r\n"),
-                Write(b"*\r\n"),
-                Read(reply),
-            ];
-
-            let err = run(&SmtpAuthLoginOptions::default(), &steps).unwrap_err();
-
-            let SmtpAuthLoginError::Challenge(SmtpAuthChallengeError::Base64) = err else {
-                panic!("expected SmtpAuthLoginError::Challenge, got {err:?}");
-            };
-        }
-    }
-
-    #[test]
-    fn third_prompt_is_cancelled_with_a_rejection() {
-        let steps = [
-            Write(AUTH),
-            Read(USERNAME_PROMPT),
-            Write(USERNAME),
-            Read(PASSWORD_PROMPT),
-            Write(PASSWORD),
-            Read(b"334 T1RQOg==\r\n"),
-            Write(b"*\r\n"),
-            Read(b"501 5.7.0 cancelled\r\n"),
-        ];
-
-        let err = run(&SmtpAuthLoginOptions::default(), &steps).unwrap_err();
-
-        let SmtpAuthLoginError::Rejected { code, .. } = err else {
-            panic!("expected SmtpAuthLoginError::Rejected, got {err:?}");
-        };
-        assert_eq!(code, 334);
-    }
-
-    /// A cancellation never answered leaves the stream out of step, so
-    /// the exchange fails with the failure of the cancellation.
-    #[test]
-    fn third_prompt_cancelled_without_a_reply_returns_send_error() {
-        let steps = [
-            Write(AUTH),
-            Read(USERNAME_PROMPT),
-            Write(USERNAME),
-            Read(PASSWORD_PROMPT),
-            Write(PASSWORD),
-            Read(b"334 T1RQOg==\r\n"),
-            Write(b"*\r\n"),
-            Read(b""),
-        ];
-
-        let err = run(&SmtpAuthLoginOptions::default(), &steps).unwrap_err();
-
-        let SmtpAuthLoginError::Send(SmtpCommandSendError::Eof) = err else {
-            panic!("expected SmtpAuthLoginError::Send(Eof), got {err:?}");
-        };
-    }
-
-    #[test]
-    fn eof_returns_eof_error() {
-        let steps = [Write(AUTH), Read(b"")];
-        let err = run(&SmtpAuthLoginOptions::default(), &steps).unwrap_err();
-
-        assert!(matches!(
-            err,
-            SmtpAuthLoginError::Send(SmtpCommandSendError::Eof)
-        ));
     }
 }

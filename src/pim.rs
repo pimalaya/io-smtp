@@ -45,8 +45,12 @@ use crate::{
     coroutine::SmtpSessionIo,
     message::{SmtpMessageSendOptions, smtp_message_send},
     rfc5321::{
-        SmtpEhloDomain, SmtpForwardPath, SmtpMailbox, SmtpReversePath, SmtpSyntaxError,
-        quit::smtp_quit, rset::smtp_rset,
+        ehlo_domain::SmtpEhloDomain,
+        mailbox::SmtpMailbox,
+        path::{SmtpForwardPath, SmtpReversePath},
+        quit::smtp_quit,
+        rset::smtp_rset,
+        syntax_error::SmtpSyntaxError,
     },
     rfc7628::auth_oauthbearer::SmtpAuthOauthbearerError,
     sasl::{

@@ -26,7 +26,7 @@ use io_smtp::{
     rfc3207::starttls::smtp_start_tls,
     rfc4954::auth_data::{SmtpAuthData, parse_challenge},
     rfc5321::{
-        SmtpEhloDomain, SmtpEhloResponse, SmtpGreeting, SmtpResponse,
+        ehlo_domain::SmtpEhloDomain, ehlo::SmtpEhloResponse, greeting::SmtpGreeting, response::SmtpResponse,
         ehlo::{SmtpEhloError, smtp_ehlo},
         greeting::{SmtpGreetingGetError, smtp_greeting_get},
     },

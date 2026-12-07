@@ -73,9 +73,6 @@
 //! [`SmtpCoroutineState`] is the state of the server session, still a
 //! hand-written state machine.
 
-#[cfg(all(test, feature = "client"))]
-pub(crate) mod script;
-
 #[cfg(feature = "client")]
 use io_free::{
     net::{NetConnect, NetRead, NetTlsUpgrade, NetWrite},

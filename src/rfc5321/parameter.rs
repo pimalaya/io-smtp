@@ -1,4 +1,4 @@
-//! ESMTP parameter (RFC 5321 §4.1.2).
+//! # ESMTP parameter (RFC 5321 §4.1.2)
 //!
 //! The keyword and optional value pair appended to MAIL FROM and
 //! RCPT TO commands by SMTP extensions.
@@ -9,7 +9,7 @@ use alloc::borrow::Cow;
 
 use bounded_static_derive::ToStatic;
 
-use crate::rfc5321::SmtpSyntaxError;
+use crate::rfc5321::syntax_error::SmtpSyntaxError;
 
 /// An ESMTP parameter (keyword[=value]).
 ///
@@ -68,47 +68,6 @@ impl fmt::Display for SmtpParameter<'_> {
         match &self.value {
             Some(value) => write!(f, "{}={}", self.keyword, value),
             None => write!(f, "{}", self.keyword),
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use alloc::string::ToString;
-
-    use crate::rfc5321::{SmtpParameter, SmtpSyntaxError};
-
-    #[test]
-    fn parameter_is_accepted() {
-        let cases = [
-            ("SMTPUTF8", None, "SMTPUTF8"),
-            ("SIZE", Some("1024"), "SIZE=1024"),
-            ("BODY", Some("8BITMIME"), "BODY=8BITMIME"),
-            ("AUTH", Some("<>"), "AUTH=<>"),
-            ("X-A1", Some("é"), "X-A1=é"),
-        ];
-
-        for (keyword, value, wire) in cases {
-            let parameter = SmtpParameter::new(keyword, value).unwrap();
-            assert_eq!(parameter.keyword(), keyword);
-            assert_eq!(parameter.value(), value);
-            assert_eq!(parameter.to_string(), wire);
-        }
-    }
-
-    #[test]
-    fn keyword_outside_the_production_is_refused() {
-        for keyword in ["", "-A", "A=B", "A B", "A_B", "A\r\nB", "É"] {
-            let err = SmtpParameter::new(keyword, None).unwrap_err();
-            assert_eq!(err, SmtpSyntaxError::ParameterKeyword, "{keyword:?}");
-        }
-    }
-
-    #[test]
-    fn value_outside_the_production_is_refused() {
-        for value in ["", "a b", "a=b", "a\tb", "a\rb", "a\nb", "a\0b", "a\x7fb"] {
-            let err = SmtpParameter::new("SIZE", Some(value)).unwrap_err();
-            assert_eq!(err, SmtpSyntaxError::ParameterValue, "{value:?}");
         }
     }
 }

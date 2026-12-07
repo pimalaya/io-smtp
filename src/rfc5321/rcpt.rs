@@ -11,7 +11,7 @@
 //!
 //! use io_smtp::{
 //!     coroutine::{Smtp, SmtpOutput, SmtpYield},
-//!     rfc5321::{SmtpForwardPath, SmtpMailbox, rcpt::smtp_rcpt},
+//!     rfc5321::{path::SmtpForwardPath, mailbox::SmtpMailbox, rcpt::smtp_rcpt},
 //! };
 //! use io_free::{
 //!     buffer::ReadBuffer,
@@ -61,7 +61,7 @@ use log::debug;
 
 use crate::{
     coroutine::SmtpIo,
-    rfc5321::{SmtpForwardPath, SmtpParameter, SmtpReplyCode},
+    rfc5321::{parameter::SmtpParameter, path::SmtpForwardPath, reply_code::SmtpReplyCode},
     send::{SmtpCommandError, smtp_command_reply, smtp_command_send_owned},
 };
 use io_free::{io::Io, net::Handle};
@@ -111,71 +111,4 @@ pub async fn smtp_rcpt<V: SmtpIo>(
 
     debug!("rcpt to accepted");
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::{
-        coroutine::{
-            Smtp,
-            script::{HANDLE, Step::*, script},
-        },
-        rfc5321::{SmtpForwardPath, SmtpMailbox, rcpt::*},
-        send::{SmtpCommandFailure, SmtpCommandSendError},
-    };
-    use io_free::io::Io;
-
-    fn forward_path() -> SmtpForwardPath<'static> {
-        SmtpForwardPath(SmtpMailbox::try_from("alice@example.com").unwrap())
-    }
-
-    #[test]
-    fn success_returns_ok() {
-        let path = forward_path();
-        let steps = [
-            Write(b"RCPT TO:<alice@example.com>\r\n"),
-            Read(b"250 recipient ok\r\n"),
-        ];
-
-        script(smtp_rcpt(Io::<Smtp>::new(), HANDLE, &path, &[]), &steps).unwrap();
-    }
-
-    #[test]
-    fn forwarded_returns_ok() {
-        let path = forward_path();
-        let steps = [
-            Write(b"RCPT TO:<alice@example.com>\r\n"),
-            Read(b"251 user not local, forwarding\r\n"),
-        ];
-
-        script(smtp_rcpt(Io::<Smtp>::new(), HANDLE, &path, &[]), &steps).unwrap();
-    }
-
-    #[test]
-    fn rejected_returns_rejected_error() {
-        let path = forward_path();
-        let steps = [
-            Write(b"RCPT TO:<alice@example.com>\r\n"),
-            Read(b"550 no such user\r\n"),
-        ];
-
-        let err = script(smtp_rcpt(Io::<Smtp>::new(), HANDLE, &path, &[]), &steps).unwrap_err();
-        let SmtpCommandFailure::Rejected { code, message } = &err.failure else {
-            panic!("expected Rejected, got {err:?}");
-        };
-        assert_eq!(*code, 550);
-        assert_eq!(message, "no such user");
-    }
-
-    #[test]
-    fn eof_returns_eof_error() {
-        let path = forward_path();
-        let steps = [Write(b"RCPT TO:<alice@example.com>\r\n"), Read(b"")];
-
-        let err = script(smtp_rcpt(Io::<Smtp>::new(), HANDLE, &path, &[]), &steps).unwrap_err();
-        assert!(matches!(
-            err.failure,
-            SmtpCommandFailure::Send(SmtpCommandSendError::Eof)
-        ));
-    }
 }

@@ -1,4 +1,4 @@
-//! SMTP EHLO domain (RFC 5321 §4.1.1.1).
+//! # SMTP EHLO domain (RFC 5321 §4.1.1.1)
 //!
 //! The client identity sent in EHLO and HELO commands: either a
 //! domain name or an address literal.
@@ -11,8 +11,7 @@ use core::{
 use bounded_static_derive::ToStatic;
 
 use crate::rfc5321::{
-    SmtpSyntaxError,
-    types::{address_literal::SmtpAddressLiteral, domain::SmtpDomain},
+    address_literal::SmtpAddressLiteral, domain::SmtpDomain, syntax_error::SmtpSyntaxError,
 };
 
 /// The domain identifier used in EHLO/HELO commands.

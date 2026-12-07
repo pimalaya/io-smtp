@@ -21,7 +21,7 @@
 //! use io_smtp::{
 //!     coroutine::{Smtp, SmtpOutput, SmtpYield},
 //!     rfc4954::authenticate::smtp_authenticate,
-//!     rfc5321::SmtpEhloDomain,
+//!     rfc5321::ehlo_domain::SmtpEhloDomain,
 //! };
 //!
 //! let mut stream = TcpStream::connect("localhost:587").unwrap();
@@ -82,7 +82,7 @@ use log::debug;
 use crate::rfc7677::auth_scram_sha_256::*;
 use crate::{
     coroutine::SmtpIo,
-    rfc5321::SmtpEhloDomain,
+    rfc5321::ehlo_domain::SmtpEhloDomain,
     rfc7628::auth_oauthbearer::*,
     sasl::{auth_anonymous::*, auth_login::*, auth_plain::*, auth_xoauth2::*},
 };
@@ -295,64 +295,4 @@ pub async fn smtp_authenticate<V: SmtpIo>(
     }
 
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use alloc::string::{String, ToString};
-
-    use io_free::io::Io;
-    use io_sasl::{
-        mechanism::{Sasl, SaslMechanism},
-        rfc4422::external::SaslExternalCreds,
-        rfc4616::plain::SaslPlainCreds,
-    };
-
-    use crate::{
-        coroutine::{
-            Smtp,
-            script::{HANDLE, Step::*, script},
-        },
-        rfc4954::authenticate::*,
-        rfc5321::SmtpEhloDomain,
-    };
-
-    const IO: Io<Smtp> = Io::new();
-
-    /// The credentials pick the mechanism, its coroutine writing the
-    /// command with the initial response inline.
-    #[test]
-    fn plain_credentials_run_auth_plain() {
-        let domain = SmtpEhloDomain::try_from("example.com").unwrap();
-        let sasl = Sasl::Plain(SaslPlainCreds {
-            authzid: None,
-            authcid: String::from("alice"),
-            passwd: String::from("secret").into(),
-        });
-        let opts = SmtpAuthenticateOptions::default();
-        let steps = [
-            Write(b"AUTH PLAIN AGFsaWNlAHNlY3JldA==\r\n"),
-            Read(b"235 2.7.0 Authentication successful\r\n"),
-        ];
-
-        script(smtp_authenticate(IO, HANDLE, sasl, &domain, &opts), &steps).unwrap();
-    }
-
-    /// A mechanism this crate does not frame is named, nothing written.
-    #[test]
-    fn an_unsupported_mechanism_fails_unwritten() {
-        let domain = SmtpEhloDomain::try_from("example.com").unwrap();
-        let sasl = Sasl::External(SaslExternalCreds { authzid: None });
-        let opts = SmtpAuthenticateOptions::default();
-        let err = script(smtp_authenticate(IO, HANDLE, sasl, &domain, &opts), &[]).unwrap_err();
-
-        assert!(matches!(
-            err,
-            SmtpAuthenticateError::UnsupportedMechanism(SaslMechanism::External)
-        ));
-        assert_eq!(
-            err.to_string(),
-            "EXTERNAL SASL mechanism is not supported by this crate"
-        );
-    }
 }

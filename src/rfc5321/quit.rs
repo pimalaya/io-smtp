@@ -54,7 +54,7 @@ use log::debug;
 
 use crate::{
     coroutine::SmtpIo,
-    rfc5321::SmtpReplyCode,
+    rfc5321::reply_code::SmtpReplyCode,
     send::{SmtpCommandError, smtp_command_reply, smtp_command_send},
 };
 use io_free::{io::Io, net::Handle};
@@ -66,45 +66,4 @@ pub async fn smtp_quit<V: SmtpIo>(io: Io<V>, handle: Handle) -> Result<(), SmtpC
 
     debug!("quit accepted");
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::{
-        coroutine::{
-            Smtp,
-            script::{HANDLE, Step::*, script},
-        },
-        rfc5321::quit::*,
-        send::{SmtpCommandFailure, SmtpCommandSendError},
-    };
-    use io_free::io::Io;
-
-    #[test]
-    fn success_returns_ok() {
-        let steps = [Write(b"QUIT\r\n"), Read(b"221 service closing\r\n")];
-        script(smtp_quit(Io::<Smtp>::new(), HANDLE), &steps).unwrap();
-    }
-
-    #[test]
-    fn rejected_returns_rejected_error() {
-        let steps = [Write(b"QUIT\r\n"), Read(b"500 syntax error\r\n")];
-        let err = script(smtp_quit(Io::<Smtp>::new(), HANDLE), &steps).unwrap_err();
-
-        let SmtpCommandFailure::Rejected { code, message } = &err.failure else {
-            panic!("expected Rejected, got {err:?}");
-        };
-        assert_eq!(*code, 500);
-        assert_eq!(message, "syntax error");
-    }
-
-    #[test]
-    fn eof_returns_eof_error() {
-        let steps = [Write(b"QUIT\r\n"), Read(b"")];
-        let err = script(smtp_quit(Io::<Smtp>::new(), HANDLE), &steps).unwrap_err();
-        assert!(matches!(
-            err.failure,
-            SmtpCommandFailure::Send(SmtpCommandSendError::Eof)
-        ));
-    }
 }

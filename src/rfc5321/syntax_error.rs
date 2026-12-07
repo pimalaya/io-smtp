@@ -1,4 +1,4 @@
-//! SMTP syntax error (RFC 5321 §4.1.2).
+//! # SMTP syntax error (RFC 5321 §4.1.2)
 //!
 //! What the validating constructors of the command arguments return
 //! when a string is not the production it should be.

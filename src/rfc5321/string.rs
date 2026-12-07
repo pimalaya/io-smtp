@@ -1,4 +1,4 @@
-//! SMTP string (RFC 5321 §4.1.2).
+//! # SMTP string (RFC 5321 §4.1.2)
 //!
 //! The atom or quoted string a command such as NOOP takes as its
 //! argument.
@@ -9,7 +9,7 @@ use alloc::borrow::Cow;
 
 use bounded_static_derive::ToStatic;
 
-use crate::rfc5321::{SmtpLocalPart, SmtpSyntaxError};
+use crate::rfc5321::{local_part::SmtpLocalPart, syntax_error::SmtpSyntaxError};
 
 /// A string argument, in wire form.
 ///
@@ -44,40 +44,5 @@ impl fmt::Display for SmtpString<'_> {
 impl AsRef<str> for SmtpString<'_> {
     fn as_ref(&self) -> &str {
         self.0.as_ref()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::rfc5321::{SmtpString, SmtpSyntaxError};
-
-    #[test]
-    fn atom_and_quoted_string_are_accepted() {
-        for s in [
-            "keep-alive",
-            "a+b",
-            r#""""#,
-            r#""still here.""#,
-            r#""a\"b""#,
-        ] {
-            assert_eq!(SmtpString::try_from(s).unwrap().as_ref(), s);
-        }
-    }
-
-    #[test]
-    fn other_strings_are_refused() {
-        for s in [
-            "",
-            "a.b",
-            "a b",
-            "a\r\nb",
-            "a\nb",
-            "a\0b",
-            r#""a"#,
-            "\"a\r\nb\"",
-        ] {
-            let err = SmtpString::try_from(s).unwrap_err();
-            assert_eq!(err, SmtpSyntaxError::String, "{s:?}");
-        }
     }
 }

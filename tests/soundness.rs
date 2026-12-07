@@ -24,7 +24,12 @@ use io_sasl::mechanism::Sasl;
 use io_smtp::{
     coroutine::{Smtp, SmtpSessionIo, SmtpYield},
     message::{SmtpMessageSendOptions, smtp_message_send},
-    rfc5321::{SmtpEhloDomain, SmtpForwardPath, SmtpMailbox, SmtpReversePath, quit::smtp_quit},
+    rfc5321::{
+        ehlo_domain::SmtpEhloDomain,
+        mailbox::SmtpMailbox,
+        path::{SmtpForwardPath, SmtpReversePath},
+        quit::smtp_quit,
+    },
     session::{SmtpSessionOpenOptions, SmtpSessionTransport, smtp_session_open},
 };
 

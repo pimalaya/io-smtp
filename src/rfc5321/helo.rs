@@ -13,7 +13,7 @@
 //!
 //! use io_smtp::{
 //!     coroutine::{Smtp, SmtpOutput, SmtpYield},
-//!     rfc5321::{SmtpDomain, helo::smtp_helo},
+//!     rfc5321::{domain::SmtpDomain, helo::smtp_helo},
 //! };
 //! use io_free::{
 //!     buffer::ReadBuffer,
@@ -59,7 +59,7 @@ use log::debug;
 
 use crate::{
     coroutine::SmtpIo,
-    rfc5321::{SmtpDomain, SmtpReplyCode},
+    rfc5321::{domain::SmtpDomain, reply_code::SmtpReplyCode},
     send::{SmtpCommandError, smtp_command_reply, smtp_command_send_owned},
 };
 use io_free::{io::Io, net::Handle};
@@ -95,57 +95,4 @@ pub async fn smtp_helo<V: SmtpIo>(
 
     debug!("helo accepted");
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::{
-        coroutine::{
-            Smtp,
-            script::{HANDLE, Step::*, script},
-        },
-        rfc5321::{SmtpDomain, helo::*},
-        send::{SmtpCommandFailure, SmtpCommandSendError},
-    };
-    use io_free::io::Io;
-
-    fn domain() -> SmtpDomain<'static> {
-        SmtpDomain::try_from("example.com").unwrap()
-    }
-
-    #[test]
-    fn success_returns_ok() {
-        let domain = domain();
-        let steps = [
-            Write(b"HELO example.com\r\n"),
-            Read(b"250 server.example.com\r\n"),
-        ];
-
-        script(smtp_helo(Io::<Smtp>::new(), HANDLE, &domain), &steps).unwrap();
-    }
-
-    #[test]
-    fn rejected_returns_rejected_error() {
-        let domain = domain();
-        let steps = [Write(b"HELO example.com\r\n"), Read(b"550 bad domain\r\n")];
-
-        let err = script(smtp_helo(Io::<Smtp>::new(), HANDLE, &domain), &steps).unwrap_err();
-        let SmtpCommandFailure::Rejected { code, message } = &err.failure else {
-            panic!("expected Rejected, got {err:?}");
-        };
-        assert_eq!(*code, 550);
-        assert_eq!(message, "bad domain");
-    }
-
-    #[test]
-    fn eof_returns_eof_error() {
-        let domain = domain();
-        let steps = [Write(b"HELO example.com\r\n"), Read(b"")];
-
-        let err = script(smtp_helo(Io::<Smtp>::new(), HANDLE, &domain), &steps).unwrap_err();
-        assert!(matches!(
-            err.failure,
-            SmtpCommandFailure::Send(SmtpCommandSendError::Eof)
-        ));
-    }
 }

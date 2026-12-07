@@ -11,7 +11,7 @@
 //!
 //! use io_smtp::{
 //!     coroutine::{Smtp, SmtpOutput, SmtpYield},
-//!     rfc5321::{SmtpReversePath, mail::smtp_mail},
+//!     rfc5321::{path::SmtpReversePath, mail::smtp_mail},
 //! };
 //! use io_free::{
 //!     buffer::ReadBuffer,
@@ -60,7 +60,7 @@ use log::debug;
 
 use crate::{
     coroutine::SmtpIo,
-    rfc5321::{SmtpParameter, SmtpReplyCode, SmtpReversePath},
+    rfc5321::{parameter::SmtpParameter, path::SmtpReversePath, reply_code::SmtpReplyCode},
     send::{SmtpCommandError, smtp_command_reply, smtp_command_send_owned},
 };
 use io_free::{io::Io, net::Handle};
@@ -105,57 +105,4 @@ pub async fn smtp_mail<V: SmtpIo>(
 
     debug!("mail from accepted");
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::{
-        coroutine::{
-            Smtp,
-            script::{HANDLE, Step::*, script},
-        },
-        rfc5321::{SmtpReversePath, mail::*},
-        send::{SmtpCommandFailure, SmtpCommandSendError},
-    };
-    use io_free::io::Io;
-
-    fn null_path() -> SmtpReversePath<'static> {
-        SmtpReversePath::Null
-    }
-
-    #[test]
-    fn success_returns_ok() {
-        let path = null_path();
-        let steps = [Write(b"MAIL FROM:<>\r\n"), Read(b"250 sender ok\r\n")];
-
-        script(smtp_mail(Io::<Smtp>::new(), HANDLE, &path, &[]), &steps).unwrap();
-    }
-
-    #[test]
-    fn rejected_returns_rejected_error() {
-        let path = null_path();
-        let steps = [
-            Write(b"MAIL FROM:<>\r\n"),
-            Read(b"550 mailbox unavailable\r\n"),
-        ];
-
-        let err = script(smtp_mail(Io::<Smtp>::new(), HANDLE, &path, &[]), &steps).unwrap_err();
-        let SmtpCommandFailure::Rejected { code, message } = &err.failure else {
-            panic!("expected Rejected, got {err:?}");
-        };
-        assert_eq!(*code, 550);
-        assert_eq!(message, "mailbox unavailable");
-    }
-
-    #[test]
-    fn eof_returns_eof_error() {
-        let path = null_path();
-        let steps = [Write(b"MAIL FROM:<>\r\n"), Read(b"")];
-
-        let err = script(smtp_mail(Io::<Smtp>::new(), HANDLE, &path, &[]), &steps).unwrap_err();
-        assert!(matches!(
-            err.failure,
-            SmtpCommandFailure::Send(SmtpCommandSendError::Eof)
-        ));
-    }
 }

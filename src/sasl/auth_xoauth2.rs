@@ -26,7 +26,7 @@
 //!
 //! use io_smtp::{
 //!     coroutine::{Smtp, SmtpOutput, SmtpYield},
-//!     rfc5321::SmtpEhloDomain,
+//!     rfc5321::ehlo_domain::SmtpEhloDomain,
 //!     sasl::auth_xoauth2::{SmtpAuthXoauth2Options, smtp_auth_xoauth2},
 //! };
 //! use io_free::{
@@ -88,7 +88,7 @@ use crate::{
         auth_data::SmtpAuthChallengeError,
         exchange::{SmtpAuthFailure, auth_initial_response},
     },
-    rfc5321::{SmtpEhloDomain, ehlo::SmtpEhloError},
+    rfc5321::{ehlo::SmtpEhloError, ehlo_domain::SmtpEhloDomain},
     send::SmtpCommandSendError,
 };
 use io_free::{io::Io, net::Handle};
@@ -250,135 +250,5 @@ impl SmtpAuthFailure<SaslXoauth2> for SmtpAuthXoauth2Error {
 
     fn expected_continuation() -> Self {
         Self::ExpectedContinuationRequest
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use alloc::string::ToString;
-
-    use secrecy::SecretString;
-
-    use crate::{
-        coroutine::{
-            Smtp,
-            script::{HANDLE, Step, Step::*, script},
-        },
-        rfc5321::SmtpEhloDomain,
-        sasl::auth_xoauth2::*,
-        send::SmtpCommandSendError,
-    };
-    use io_free::io::Io;
-
-    /// `user=alice@example.com^Aauth=Bearer ya29.tokenvalue^A^A`, base64
-    /// encoded.
-    const IR: &[u8] = b"AUTH XOAUTH2 \
-        dXNlcj1hbGljZUBleGFtcGxlLmNvbQFhdXRoPUJlYXJlciB5YTI5LnRva2VudmFsdWUBAQ==\r\n";
-
-    fn run(opts: &SmtpAuthXoauth2Options, steps: &[Step<'_>]) -> Result<(), SmtpAuthXoauth2Error> {
-        let token = SecretString::from("ya29.tokenvalue".to_string());
-        let domain = SmtpEhloDomain::try_from("example.com").unwrap();
-        let io = Io::<Smtp>::new();
-        let auth = smtp_auth_xoauth2(io, HANDLE, "alice@example.com", &token, &domain, opts);
-        script(auth, steps)
-    }
-
-    #[test]
-    fn ir_success_does_not_send_ehlo_by_default() {
-        let steps = [Write(IR), Read(b"235 OK\r\n")];
-        run(&SmtpAuthXoauth2Options::default(), &steps).unwrap();
-    }
-
-    #[test]
-    fn ir_success_with_ehlo_returns_ok() {
-        let opts = SmtpAuthXoauth2Options {
-            initial_request: true,
-            ensure_capabilities: true,
-        };
-
-        let steps = [
-            Write(IR),
-            Read(b"235 OK\r\n"),
-            Write(b"EHLO example.com\r\n"),
-            Read(b"250 server.example.com\r\n"),
-        ];
-
-        run(&opts, &steps).unwrap();
-    }
-
-    /// The JSON is read and acknowledged by the mechanism, which hands it
-    /// back once the server ends the exchange.
-    #[test]
-    fn error_detail_returns_rejected_with_error() {
-        let steps = [
-            Write(IR),
-            Read(b"334 eyJzdGF0dXMiOiI0MDEifQ==\r\n"),
-            Write(b"\r\n"),
-            Read(b"535 authentication failed\r\n"),
-        ];
-
-        let err = run(&SmtpAuthXoauth2Options::default(), &steps).unwrap_err();
-
-        let SmtpAuthXoauth2Error::RejectedWithError { code, message, err } = err else {
-            panic!("expected SmtpAuthXoauth2Error::RejectedWithError, got {err:?}");
-        };
-        assert_eq!(code, 535);
-        assert_eq!(message, "authentication failed");
-        assert_eq!(err, r#"{"status":"401"}"#);
-    }
-
-    #[test]
-    fn rejected_returns_rejected_error() {
-        let steps = [Write(IR), Read(b"504 mechanism disabled\r\n")];
-        let err = run(&SmtpAuthXoauth2Options::default(), &steps).unwrap_err();
-
-        let SmtpAuthXoauth2Error::Rejected { code, message } = err else {
-            panic!("expected SmtpAuthXoauth2Error::Rejected, got {err:?}");
-        };
-        assert_eq!(code, 504);
-        assert_eq!(message, "mechanism disabled");
-    }
-
-    #[test]
-    fn invalid_challenge_is_cancelled_with_the_challenge_error() {
-        let steps = [
-            Write(IR),
-            Read(b"334 not!base64\r\n"),
-            Write(b"*\r\n"),
-            Read(b"501 5.7.0 cancelled\r\n"),
-        ];
-
-        let err = run(&SmtpAuthXoauth2Options::default(), &steps).unwrap_err();
-
-        let SmtpAuthXoauth2Error::Challenge(SmtpAuthChallengeError::Base64) = err else {
-            panic!("expected SmtpAuthXoauth2Error::Challenge, got {err:?}");
-        };
-    }
-
-    #[test]
-    fn eof_returns_eof_error() {
-        let steps = [Write(IR), Read(b"")];
-        let err = run(&SmtpAuthXoauth2Options::default(), &steps).unwrap_err();
-
-        assert!(matches!(
-            err,
-            SmtpAuthXoauth2Error::Send(SmtpCommandSendError::Eof)
-        ));
-    }
-
-    /// Without an initial response, a server accepting before asking for
-    /// the token never saw what it claims to accept.
-    #[test]
-    fn non_ir_success_before_the_token_returns_expected_continuation_error() {
-        let opts = SmtpAuthXoauth2Options {
-            initial_request: false,
-            ..Default::default()
-        };
-        let steps = [Write(b"AUTH XOAUTH2\r\n"), Read(b"235 OK\r\n")];
-        let err = run(&opts, &steps).unwrap_err();
-        assert!(
-            matches!(err, SmtpAuthXoauth2Error::ExpectedContinuationRequest),
-            "{err:?}"
-        );
     }
 }
