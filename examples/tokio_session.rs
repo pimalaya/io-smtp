@@ -23,10 +23,10 @@ use std::{borrow::Cow, env, error::Error, io, pin::pin, sync::Arc};
 use io_free::{buffer::*, net::*, pump::*};
 use io_sasl::{mechanism::Sasl, rfc4616::plain::SaslPlainCreds};
 use io_smtp::{
-    client::{HANDLE, IO, SmtpClientAsync, SmtpClientError},
+    client::{HANDLE, IO, SmtpClientAsync, error::SmtpClientError},
     coroutine::*,
     rfc5321::ehlo_domain::SmtpEhloDomain,
-    session::*,
+    session::{transport::*, *},
 };
 use rustls::{ClientConfig, pki_types::ServerName};
 use rustls_platform_verifier::ConfigVerifierExt;

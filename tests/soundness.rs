@@ -30,7 +30,7 @@ use io_smtp::{
         path::{SmtpForwardPath, SmtpReversePath},
         quit::smtp_quit,
     },
-    session::{SmtpSessionOpenOptions, SmtpSessionTransport, smtp_session_open},
+    session::{SmtpSessionOpenOptions, smtp_session_open, transport::SmtpSessionTransport},
 };
 
 vocab! {

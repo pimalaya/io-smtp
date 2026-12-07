@@ -14,7 +14,7 @@
 use std::{env, error::Error};
 
 use io_smtp::{
-    client::{SmtpClientStd, SmtpClientStdConnectOptions},
+    client::{connect::SmtpClientConnectOptions, std::SmtpClientStd},
     rfc5321::ehlo_domain::SmtpEhloDomain,
 };
 use url::Url;
@@ -25,7 +25,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let url = Url::parse(&env::var("URL")?)?;
     let domain = env::var("DOMAIN").unwrap_or_else(|_| "localhost".to_string());
     let domain = SmtpEhloDomain::try_from(domain.as_str())?;
-    let opts = SmtpClientStdConnectOptions::default();
+    let opts = SmtpClientConnectOptions::default();
 
     let (_client, capabilities) = SmtpClientStd::connect(&url, domain, opts)?;
 

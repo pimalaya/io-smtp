@@ -26,7 +26,8 @@ use io_smtp::{
         quit::smtp_quit,
     },
     session::{
-        SmtpSessionOpenError, SmtpSessionOpenOptions, SmtpSessionTransport, smtp_session_open,
+        SmtpSessionOpenOptions, error::SmtpSessionOpenError, smtp_session_open,
+        transport::SmtpSessionTransport,
     },
 };
 

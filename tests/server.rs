@@ -736,7 +736,7 @@ mod client {
             path::{SmtpForwardPath, SmtpReversePath},
         },
         server::session::*,
-        session::{SmtpSessionOpenOptions, SmtpSessionTransport, smtp_session_open},
+        session::{SmtpSessionOpenOptions, smtp_session_open, transport::SmtpSessionTransport},
     };
     use secrecy::ExposeSecret;
 

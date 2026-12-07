@@ -52,10 +52,10 @@ use io_sasl::{
     mechanism::Sasl, rfc7628::oauthbearer::SaslOauthbearerCreds, xoauth2::SaslXoauth2Creds,
 };
 use io_smtp::{
-    client::{SmtpClientError, SmtpClientStd, SmtpClientStdConnectOptions},
+    client::{connect::SmtpClientConnectOptions, error::SmtpClientError, std::SmtpClientStd},
     rfc5321::domain::SmtpDomain,
     sasl::auth_xoauth2::SmtpAuthXoauth2Error,
-    session::SmtpSessionOpenError,
+    session::error::SmtpSessionOpenError,
 };
 use pimalaya_stream::tls::Tls;
 use secrecy::ExposeSecret;
@@ -122,7 +122,7 @@ fn oauth_xoauth2_rejected() {
         username: String::from("io-xoauth2-test-nobody@pimalaya.org"),
         token: String::from("io-smtp-test-not-a-token").into(),
     };
-    let opts = SmtpClientStdConnectOptions {
+    let opts = SmtpClientConnectOptions {
         sasl: Some(Sasl::Xoauth2(creds)),
         ..Default::default()
     };

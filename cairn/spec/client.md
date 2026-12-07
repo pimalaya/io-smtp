@@ -10,7 +10,7 @@ The session coroutines, the client traits, and the std-blocking client implement
 
 ## Requirement: Features
 
-The client traits (`SmtpClient`, `SmtpClientAsync`), `SmtpClientError`, `IO` and `HANDLE` SHALL sit behind the `client` feature, the feature gating the client coroutines, and SHALL build without std: `client` SHALL pull neither pimalaya-stream nor `rand`. `io-free` SHALL be optional, pulled by `client`. The std-blocking client, its options and its connect SHALL sit behind the `std` feature, which implies `client` and `url` and pulls pimalaya-stream with its `net` feature and `rand`. `std` SHALL be a default feature, next to `client` and `scram`. The io-pim backend SHALL sit behind the `pim` feature, which implies `client` and pulls io-pim.
+The client traits (`SmtpClient`, `SmtpClientAsync`), `SmtpClientError`, `IO` and `HANDLE` SHALL sit behind the `client` feature, the feature gating the client coroutines, and SHALL build without std: `client` SHALL pull neither pimalaya-stream nor `rand`. `io-free` SHALL be optional, pulled by `client`. The connect options (`client::connect::SmtpClientConnectOptions`, `SMTP_READ_TIMEOUT`) and their runtime-free preparation SHALL sit behind the `stream` feature, which implies `client` and `url` and pulls pimalaya-stream with its `std` feature (not `net`) and `rand`, so that a client on another runtime shares them without the blocking one. The std-blocking client (`client::std::SmtpClientStd`) and its connect SHALL sit behind the `std` feature, which implies `stream` and adds pimalaya-stream's `net`. `std` SHALL be a default feature, next to `client` and `scram`. The io-pim backend SHALL sit behind the `pim` feature, which implies `client` and pulls io-pim.
 
 ## Requirement: The application picks the TLS provider
 
@@ -25,10 +25,12 @@ io-smtp SHALL declare no TLS cargo feature. The std client SHALL reach TLS throu
 
 `SmtpClientStd::connect` SHALL open a whole authenticated session from a URL and an EHLO domain, running the session coroutine through the client's own `run` over a `NetHost` built from the `tls` and `proxy` options, SHALL keep the handle the session opened for the commands after it, and SHALL own no protocol decision of its own.
 
-It SHALL take the URL and the EHLO domain as its only required arguments and every optional setting in `SmtpClientStdConnectOptions` (`tls`, `proxy`, `sasl`, `session`, `read_timeout`), whose default connects directly or through the proxy the environment names, without authenticating, and waits `SMTP_READ_TIMEOUT` at most. The proxy SHALL tunnel the TCP and TLS transports and SHALL be ignored for a local socket.
+Every step of a connect a runtime does not change SHALL live in `SmtpClientConnectOptions::prepare`, before any socket opens: the profile check, the ALPN lists reconciled, the URL read into a `SmtpSessionTransport`, an empty SCRAM nonce drawn, and the `smtp_session_open` coroutine built. It SHALL return the host's settings (`tls`, `proxy`, `read_timeout`) and that coroutine in a `SmtpClientConnect`, so a runtime only builds its host and pumps.
+
+It SHALL take the URL and the EHLO domain as its only required arguments and every optional setting in `SmtpClientConnectOptions` (`tls`, `proxy`, `sasl`, `session`, `read_timeout`), whose default connects directly or through the proxy the environment names, without authenticating, and waits `SMTP_READ_TIMEOUT` at most. The proxy SHALL tunnel the TCP and TLS transports and SHALL be ignored for a local socket.
 
 ### Scenario: Default options
-- GIVEN `SmtpClientStdConnectOptions::default()`
+- GIVEN `SmtpClientConnectOptions::default()`
 - WHEN connecting to `smtps://host`
 - THEN the connection goes through `Proxy::System` and no `AUTH` is sent
 
@@ -66,10 +68,10 @@ It SHALL take the URL and the EHLO domain as its only required arguments and eve
 
 ## Requirement: The session asks its TLS name and protocols
 
-`smtp_session_open` SHALL ask the TLS session to offer `SmtpSessionOpenOptions::alpn`, empty by default, on the implicit TLS connect and on the STARTTLS upgrade, and SHALL name the transport host on the upgrade as the one the certificate must carry. STARTTLS on a unix socket SHALL fail with `StartTlsOverUnix` before connecting. `SmtpClientStd` SHALL hand the asked endpoint, host and protocols to `NetHost::connect` and `NetHost::tls_upgrade` unchanged, the host offering them and refusing an upgrade naming a host other than the one the stream connected to. `SmtpClientStd::connect` SHALL NOT drop a configured ALPN list: when `session.alpn` is empty it SHALL ask `tls.rustls.alpn` in its place, and when both are set and differ it SHALL fail with `AlpnConflict` before connecting.
+`smtp_session_open` SHALL ask the TLS session to offer `SmtpSessionOpenOptions::alpn`, empty by default, on the implicit TLS connect and on the STARTTLS upgrade, and SHALL name the transport host on the upgrade as the one the certificate must carry. STARTTLS on a unix socket SHALL fail with `StartTlsOverUnix` before connecting. `SmtpClientStd` SHALL hand the asked endpoint, host and protocols to `NetHost::connect` and `NetHost::tls_upgrade` unchanged, the host offering them and refusing an upgrade naming a host other than the one the stream connected to. `SmtpClientConnectOptions::prepare`, and through it `SmtpClientStd::connect`, SHALL NOT drop a configured ALPN list: when `session.alpn` is empty it SHALL ask `tls.rustls.alpn` in its place, and when both are set and differ it SHALL fail with `AlpnConflict` before connecting.
 
 ### Scenario: STARTTLS with the SMTP protocol
-- GIVEN `smtp://localhost:587`, STARTTLS and `alpn: default_alpn()`
+- GIVEN `smtp://localhost:587`, STARTTLS and `alpn: session::transport::default_alpn()`
 - WHEN the session upgrades
 - THEN the upgrade asks `localhost` and `["smtp"]`
 
@@ -149,7 +151,7 @@ The methods of `SmtpClient` and `SmtpClientAsync` SHALL accept their paths, doma
 
 ## Requirement: The std client waits a minute at most
 
-`SmtpClientStdConnectOptions::read_timeout` SHALL default to `SMTP_READ_TIMEOUT`, 60 s, and `SmtpClientStd::connect` SHALL set it as the read, connect and write timeouts of the `NetHost` it builds: each socket read of a read asking no timeout, each socket operation of the connect (the TCP connect to each resolved address, a proxy's connect and handshake, a TLS handshake of the connect or of an upgrade) and each socket write SHALL wait that long at most, then fail with `NetError::TimedOut`. A read asking its own timeout SHALL keep it. `None` SHALL wait for ever. The name resolution and the connect of a Unix-domain socket are not bounded.
+`SmtpClientConnectOptions::read_timeout` SHALL default to `SMTP_READ_TIMEOUT`, 60 s, and `SmtpClientStd::connect` SHALL set it as the read, connect and write timeouts of the `NetHost` it builds: each socket read of a read asking no timeout, each socket operation of the connect (the TCP connect to each resolved address, a proxy's connect and handshake, a TLS handshake of the connect or of an upgrade) and each socket write SHALL wait that long at most, then fail with `NetError::TimedOut`. A read asking its own timeout SHALL keep it. `None` SHALL wait for ever. The name resolution and the connect of a Unix-domain socket are not bounded.
 
 ### Scenario: A server that never greets
 - GIVEN a server accepting the connection and sending nothing
@@ -176,7 +178,7 @@ The docs of `SmtpClientAsync` SHALL say that a `run` future dropped before it co
 
 ## Requirement: Only the network profile the std client holds
 
-`SmtpClientStd::connect` SHALL fail with `SmtpClientError::ProfileUnsupported`, naming the profile, when `session.profile` is not `NetProfile(0)`, before opening any socket: its `NetHost` holds the TLS and proxy of its options as profile 0 only. The error SHALL NOT tell a lost connection.
+`SmtpClientConnectOptions::prepare`, and through it `SmtpClientStd::connect`, SHALL fail with `SmtpClientError::ProfileUnsupported`, naming the profile, when `session.profile` is not `NetProfile(0)`, before opening any socket: the host built from the options holds their TLS and proxy as profile 0 only. The error SHALL NOT tell a lost connection.
 
 ### Scenario: Profile 3
 - GIVEN session options naming `NetProfile(3)`

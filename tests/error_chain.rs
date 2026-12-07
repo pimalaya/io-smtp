@@ -19,7 +19,7 @@ use io_sasl::{
     xoauth2::SaslXoauth2Creds,
 };
 use io_smtp::{
-    client::{SmtpClient, SmtpClientError},
+    client::{SmtpClient, error::SmtpClientError},
     message::SmtpMessageSendOptions,
     rfc5321::{
         domain::SmtpDomain,
@@ -248,14 +248,14 @@ fn a_refused_mechanism_names_each_cause_once() {
 #[cfg(feature = "std")]
 #[test]
 fn a_refused_connection_names_each_cause_once() {
-    use io_smtp::client::{SmtpClientStd, SmtpClientStdConnectOptions};
+    use io_smtp::client::{connect::SmtpClientConnectOptions, std::SmtpClientStd};
 
     let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("smtp://{}", closed.local_addr().unwrap());
     let url = url::Url::parse(&url).unwrap();
     drop(closed);
 
-    let opts = SmtpClientStdConnectOptions::default();
+    let opts = SmtpClientConnectOptions::default();
     let err = SmtpClientStd::connect(&url, domain(), opts).unwrap_err();
 
     if let Some(messages) = repeated_cause(&err) {
@@ -276,7 +276,7 @@ mod client {
     use io_free::net::NetError;
     use io_sasl::{mechanism::Sasl, rfc4616::plain::SaslPlainCreds};
     use io_smtp::{
-        client::*,
+        client::{error::SmtpClientError, *},
         rfc4954::authenticate::SmtpAuthenticateOptions,
         rfc5321::{
             domain::SmtpDomain,

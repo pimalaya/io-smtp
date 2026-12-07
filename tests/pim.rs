@@ -49,7 +49,9 @@ use io_smtp::{
     rfc5321::ehlo_domain::SmtpEhloDomain,
     sasl::auth_plain::SmtpAuthPlainError,
     send::{SmtpCommandError, SmtpCommandFailure, SmtpCommandSendError},
-    session::{SmtpSessionOpenError, SmtpSessionOpenOptions, SmtpSessionTransport},
+    session::{
+        SmtpSessionOpenOptions, error::SmtpSessionOpenError, transport::SmtpSessionTransport,
+    },
 };
 use pimalaya_stream::{net::NetHost, proxy::Proxy, tls::Tls};
 #[cfg(feature = "scram")]

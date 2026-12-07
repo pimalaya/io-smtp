@@ -18,7 +18,7 @@ use bounded_static::IntoBoundedStatic;
 use io_free::{buffer::*, io::*, net::*, pump::*};
 use io_sasl::mechanism::Sasl;
 use io_smtp::{
-    client::{SmtpClient, SmtpClientStd, SmtpClientStdConnectOptions},
+    client::{SmtpClient, connect::SmtpClientConnectOptions, std::SmtpClientStd},
     coroutine::*,
     message::{SmtpMessageSendOptions, smtp_message_send},
     rfc1870::size::SmtpSizeCapability,
@@ -242,7 +242,7 @@ pub fn run_client(url: &str, sasl: Option<Sasl>, email: &str, starttls: bool) {
     let url = Url::parse(url).expect("parse SMTP URL");
     let domain = SmtpDomain::try_from("pimalaya.org").unwrap();
 
-    let opts = SmtpClientStdConnectOptions {
+    let opts = SmtpClientConnectOptions {
         sasl,
         session: SmtpSessionOpenOptions {
             starttls,

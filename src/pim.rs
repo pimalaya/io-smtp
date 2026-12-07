@@ -58,8 +58,8 @@ use crate::{
         auth_xoauth2::SmtpAuthXoauth2Error,
     },
     session::{
-        SmtpSessionOpenError, SmtpSessionOpenOptions, SmtpSessionTransport, smtp_session_connect,
-        smtp_session_start,
+        SmtpSessionOpenOptions, error::SmtpSessionOpenError, smtp_session_connect,
+        smtp_session_start, transport::SmtpSessionTransport,
     },
 };
 
@@ -462,7 +462,7 @@ mod tests {
 
     use crate::{
         pim::{SmtpPimSasl, smtp_pim_sasl},
-        session::SmtpSessionTransport,
+        session::transport::SmtpSessionTransport,
     };
 
     vocab! {

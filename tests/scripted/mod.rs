@@ -23,7 +23,7 @@ use io_free::{
     pump::{Pump, PumpState},
 };
 use io_smtp::{
-    client::{SmtpClient, SmtpClientError},
+    client::{SmtpClient, error::SmtpClientError},
     coroutine::{Smtp, SmtpOutput, SmtpYield},
     send::SMTP_MAX_REPLY_LEN,
 };

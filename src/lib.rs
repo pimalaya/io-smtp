@@ -15,8 +15,9 @@
 //! The wire-format types (reply codes, enhanced status codes, paths,
 //! addresses, parameters, capabilities) compile in every build. The
 //! `client` feature (default) adds the client coroutines and the client
-//! traits, `server` the server side ([`server`]), `std` (default) the
-//! std-blocking client on top of `client`, answering the coroutines with
+//! traits, `server` the server side ([`server`]), `stream` the connect
+//! options and checks every runtime shares, `std` (default) the
+//! std-blocking client on top of `stream`, answering the coroutines with
 //! pimalaya-stream's `NetHost`, and `scram` (default) the SCRAM-SHA-256
 //! mechanism.
 //!
@@ -36,7 +37,7 @@
 //! else) and answers it. Reads land in the host's buffers, bounded by a
 //! limit the host sets, and the coroutine parses them in place. Each
 //! module ships a runnable example of the pump loop, and
-//! [`client::SmtpClientStd`] implements it once for blocking std
+//! [`client::std::SmtpClientStd`] implements it once for blocking std
 //! streams.
 //!
 //! Most coroutines delegate their wire exchange to

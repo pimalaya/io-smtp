@@ -37,7 +37,7 @@ use bounded_static::IntoBoundedStatic;
 use io_oauth::{client::Oauth20ClientStd, rfc6749::client_credentials::*};
 use io_sasl::{mechanism::Sasl, xoauth2::SaslXoauth2Creds};
 use io_smtp::{
-    client::{SmtpClient, SmtpClientStd, SmtpClientStdConnectOptions},
+    client::{SmtpClient, connect::SmtpClientConnectOptions, std::SmtpClientStd},
     message::SmtpMessageSendOptions,
     rfc5321::{
         domain::SmtpDomain,
@@ -90,7 +90,7 @@ fn oauth_xoauth2_rejected() {
         username: user(),
         token: String::from("io-smtp-test-not-a-token").into(),
     };
-    let opts = SmtpClientStdConnectOptions {
+    let opts = SmtpClientConnectOptions {
         sasl: Some(Sasl::Xoauth2(creds)),
         session: SmtpSessionOpenOptions {
             starttls: true,
@@ -123,7 +123,7 @@ fn oauth_message_send() {
         username: user.clone(),
         token: token().into(),
     };
-    let opts = SmtpClientStdConnectOptions {
+    let opts = SmtpClientConnectOptions {
         sasl: Some(Sasl::Xoauth2(creds)),
         session: SmtpSessionOpenOptions {
             starttls: true,

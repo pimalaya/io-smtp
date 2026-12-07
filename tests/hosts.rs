@@ -23,7 +23,8 @@ use io_free::{
 };
 use io_smtp::{
     client::{
-        SmtpClient, SmtpClientAsync, SmtpClientError, SmtpClientStd, SmtpClientStdConnectOptions,
+        SmtpClient, SmtpClientAsync, connect::SmtpClientConnectOptions, error::SmtpClientError,
+        std::SmtpClientStd,
     },
     coroutine::{Smtp, SmtpOutput, SmtpYield},
     message::SmtpMessageSendOptions,
@@ -132,7 +133,7 @@ where
 /// `domain`.
 fn connect(addr: SocketAddr, domain: SmtpEhloDomain<'_>) -> SmtpClientStd {
     let url = Url::parse(&format!("smtp://{addr}")).unwrap();
-    let opts = SmtpClientStdConnectOptions::default();
+    let opts = SmtpClientConnectOptions::default();
     SmtpClientStd::connect(&url, domain, opts).unwrap().0
 }
 
@@ -525,7 +526,7 @@ fn a_failed_read_comes_back_in_the_command_error() {
 fn an_alpn_list_set_on_the_tls_options_is_offered() {
     use std::io::Read;
 
-    use io_smtp::client::SmtpClientStdConnectOptions;
+    use io_smtp::client::connect::SmtpClientConnectOptions;
     use pimalaya_stream::{
         proxy::Proxy,
         tls::{Rustls, Tls, TlsProvider},
@@ -554,7 +555,7 @@ fn an_alpn_list_set_on_the_tls_options_is_offered() {
         ..Default::default()
     };
 
-    let opts = SmtpClientStdConnectOptions {
+    let opts = SmtpClientConnectOptions {
         tls,
         proxy: Proxy::None,
         ..Default::default()
@@ -572,7 +573,7 @@ fn an_alpn_list_set_on_the_tls_options_is_offered() {
 /// different, fail the connect before any socket opens.
 #[test]
 fn conflicting_alpn_lists_fail_before_connecting() {
-    use io_smtp::{client::SmtpClientStdConnectOptions, session::SmtpSessionOpenOptions};
+    use io_smtp::{client::connect::SmtpClientConnectOptions, session::SmtpSessionOpenOptions};
     use pimalaya_stream::tls::{Rustls, Tls};
     use url::Url;
 
@@ -589,7 +590,7 @@ fn conflicting_alpn_lists_fail_before_connecting() {
         ..Default::default()
     };
 
-    let opts = SmtpClientStdConnectOptions {
+    let opts = SmtpClientConnectOptions {
         tls,
         session,
         ..Default::default()
@@ -614,7 +615,9 @@ fn conflicting_alpn_lists_fail_before_connecting() {
 #[test]
 fn starttls_plaintext_blocks_the_upgrade_after_it() {
     use io_free::net::TlsUpgradeUnread;
-    use io_smtp::{client::IO, rfc3207::starttls::smtp_start_tls, session::SmtpSessionOpenError};
+    use io_smtp::{
+        client::IO, rfc3207::starttls::smtp_start_tls, session::error::SmtpSessionOpenError,
+    };
 
     fn serve_injection() -> SocketAddr {
         serve_then(|_, reader, writer| {
@@ -671,7 +674,7 @@ fn starttls_plaintext_blocks_the_upgrade_after_it() {
 /// after it fails with `BufferFull`, the stream not read past the limit.
 #[test]
 fn unconsumed_bytes_past_the_buffer_limit_fail_the_read() {
-    use io_smtp::{client::IO, send::SMTP_MAX_REPLY_LEN, session::SmtpSessionOpenError};
+    use io_smtp::{client::IO, send::SMTP_MAX_REPLY_LEN, session::error::SmtpSessionOpenError};
 
     let flood = vec![b'x'; 4 * SMTP_MAX_REPLY_LEN];
     let addr = serve_then(move |_, _, writer| {
@@ -697,17 +700,6 @@ fn unconsumed_bytes_past_the_buffer_limit_fail_the_read() {
     );
 }
 
-/// The ALPN token of RFC 7595, and the port each scheme defaults to,
-/// whatever the scheme's case.
-#[test]
-fn defaults_follow_the_scheme() {
-    assert_eq!(SmtpClientStd::default_alpn(), ["smtp"]);
-    assert_eq!(SmtpClientStd::default_port("smtps"), 465);
-    assert_eq!(SmtpClientStd::default_port("SMTPS"), 465);
-    assert_eq!(SmtpClientStd::default_port("smtp"), 25);
-    assert_eq!(SmtpClientStd::default_port("unix"), 25);
-}
-
 /// Only a failure that may leave a reply, or part of one, on the stream
 /// loses the connection: a refusal read whole does not.
 #[test]
@@ -717,7 +709,7 @@ fn the_connection_is_lost_mid_reply_only() {
         rfc4954::{auth_data::SmtpAuthChallengeError, authenticate::SmtpAuthenticateError},
         rfc5321::{data::SmtpDataError, greeting::SmtpGreetingGetError},
         sasl::auth_login::SmtpAuthLoginError,
-        session::SmtpSessionOpenError,
+        session::error::SmtpSessionOpenError,
     };
 
     let noop = |failure| {
@@ -798,7 +790,7 @@ fn a_421_reply_loses_the_connection_whatever_the_command() {
     use io_smtp::{
         client::{HANDLE, IO},
         rfc5321::domain::SmtpDomain,
-        session::{SmtpSessionOpenOptions, SmtpSessionTransport, smtp_session_start},
+        session::{SmtpSessionOpenOptions, smtp_session_start, transport::SmtpSessionTransport},
     };
 
     type Command = fn(&mut Replies) -> Result<(), SmtpClientError>;
@@ -946,10 +938,13 @@ mod connect {
     use io_free::net::NetError;
     use io_sasl::mechanism::Sasl;
     use io_smtp::{
-        client::{IO, SmtpClient, SmtpClientError, SmtpClientStd, SmtpClientStdConnectOptions},
+        client::{
+            IO, SmtpClient, connect::SmtpClientConnectOptions, error::SmtpClientError,
+            std::SmtpClientStd,
+        },
         rfc5321::greeting::SmtpGreetingGetError,
         send::{SmtpCommandError, SmtpCommandFailure, SmtpCommandSendError},
-        session::{SmtpSessionOpenError, SmtpSessionOpenOptions},
+        session::{SmtpSessionOpenOptions, error::SmtpSessionOpenError},
     };
     use pimalaya_stream::{
         proxy::Proxy,
@@ -990,8 +985,8 @@ mod connect {
         received
     }
 
-    fn options(sasl: Option<Sasl>) -> SmtpClientStdConnectOptions {
-        SmtpClientStdConnectOptions {
+    fn options(sasl: Option<Sasl>) -> SmtpClientConnectOptions {
+        SmtpClientConnectOptions {
             proxy: Proxy::None,
             sasl,
             ..Default::default()
@@ -1047,7 +1042,7 @@ mod connect {
         let port = listener.local_addr().unwrap().port();
 
         let url = Url::parse(&format!("smtp://127.0.0.1:{port}")).unwrap();
-        let opts = SmtpClientStdConnectOptions {
+        let opts = SmtpClientConnectOptions {
             session: SmtpSessionOpenOptions {
                 profile: NetProfile(3),
                 ..Default::default()
@@ -1244,8 +1239,8 @@ mod connect {
         (port, server)
     }
 
-    fn tls_options(starttls: bool, tls: Tls) -> SmtpClientStdConnectOptions {
-        SmtpClientStdConnectOptions {
+    fn tls_options(starttls: bool, tls: Tls) -> SmtpClientConnectOptions {
+        SmtpClientConnectOptions {
             tls,
             session: SmtpSessionOpenOptions {
                 starttls,
@@ -1332,8 +1327,8 @@ mod connect {
     }
 
     /// Options connecting directly with a read deadline of [`DEADLINE`].
-    fn bounded() -> SmtpClientStdConnectOptions {
-        SmtpClientStdConnectOptions {
+    fn bounded() -> SmtpClientConnectOptions {
+        SmtpClientConnectOptions {
             proxy: Proxy::None,
             read_timeout: Some(DEADLINE),
             ..Default::default()

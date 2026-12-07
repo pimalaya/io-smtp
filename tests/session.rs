@@ -29,7 +29,7 @@ mod session {
             auth_anonymous::SmtpAuthAnonymousError, auth_login::SmtpAuthLoginError,
             auth_plain::SmtpAuthPlainError, auth_xoauth2::SmtpAuthXoauth2Error,
         },
-        session::*,
+        session::{error::*, transport::*, *},
     };
     #[cfg(feature = "url")]
     use url::Url;
@@ -254,6 +254,17 @@ mod session {
             port: 465,
         };
         assert_eq!(SmtpSessionTransport::from_url(&url).unwrap(), expected);
+    }
+
+    /// The ALPN token of RFC 7595, and the port each scheme defaults to,
+    /// whatever the scheme's case.
+    #[test]
+    fn defaults_follow_the_scheme() {
+        assert_eq!(default_alpn(), ["smtp"]);
+        assert_eq!(default_port("smtps"), 465);
+        assert_eq!(default_port("SMTPS"), 465);
+        assert_eq!(default_port("smtp"), 25);
+        assert_eq!(default_port("unix"), 25);
     }
 
     /// The challenge outgrows the 64 free bytes of the scripted host's

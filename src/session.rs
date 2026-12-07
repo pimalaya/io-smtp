@@ -33,7 +33,9 @@
 //! use io_smtp::{
 //!     coroutine::{Smtp, SmtpOutput, SmtpYield},
 //!     rfc5321::ehlo_domain::SmtpEhloDomain,
-//!     session::{SmtpSessionOpenOptions, SmtpSessionTransport, smtp_session_open},
+//!     session::{
+//!         SmtpSessionOpenOptions, smtp_session_open, transport::SmtpSessionTransport,
+//!     },
 //! };
 //! use io_free::{
 //!     buffer::ReadBuffer,
@@ -96,306 +98,27 @@
 //! println!("{:?}", session.capabilities);
 //! ```
 
-use core::{error::Error, fmt};
+pub mod error;
+pub mod transport;
 
-use alloc::{borrow::Cow, string::String, vec, vec::Vec};
-#[cfg(feature = "url")]
-use alloc::{format, string::ToString};
+use alloc::{borrow::Cow, string::String, vec::Vec};
 
-use io_sasl::mechanism::{Sasl, SaslMechanism};
+use io_free::{
+    io::Io,
+    net::{Handle, NetEndpoint, NetProfile},
+};
+use io_sasl::mechanism::Sasl;
 #[cfg(feature = "scram")]
 use io_sasl::rfc5802::SaslScramOptions;
 use log::debug;
-#[cfg(feature = "url")]
-use url::{Host, Url};
 
-#[cfg(feature = "scram")]
-use crate::rfc7677::auth_scram_sha_256::*;
 use crate::{
-    coroutine::{SmtpIo, SmtpSessionIo},
+    coroutine::SmtpSessionIo,
     rfc3207::starttls::*,
     rfc4954::authenticate::*,
     rfc5321::{ehlo::*, ehlo_domain::SmtpEhloDomain, greeting::*},
-    rfc7628::auth_oauthbearer::*,
-    sasl::{auth_anonymous::*, auth_login::*, auth_plain::*, auth_xoauth2::*},
+    session::{error::SmtpSessionOpenError, transport::SmtpSessionTransport},
 };
-use io_free::{
-    io::Io,
-    net::{Handle, NetEndpoint, NetError, NetProfile},
-};
-
-/// Failure causes while opening an SMTP session.
-#[derive(Debug)]
-pub enum SmtpSessionOpenError {
-    /// STARTTLS was requested on a transport that is already TLS.
-    StartTlsOverTls,
-    /// STARTTLS was requested on a local socket, which has no host name
-    /// for the server's certificate to carry.
-    StartTlsOverUnix,
-    /// The server sent bytes past the STARTTLS 220 reply.
-    ///
-    /// RFC 3207 §4 forbids them, so their presence means an attacker
-    /// injected plaintext commands the server will replay inside the TLS
-    /// session. The upgrade is refused rather than performed: this is
-    /// [`SmtpStartTlsError::Injection`] lifted to the session.
-    StartTlsInjection,
-    /// Credentials were given for a mechanism this crate does not
-    /// frame.
-    ///
-    /// io-sasl computes more mechanisms than SMTP wires up here; the
-    /// ones left out are named rather than silently skipped, so a
-    /// caller learns which of its credentials this crate cannot use.
-    UnsupportedMechanism(SaslMechanism),
-    /// The host failed to connect or to upgrade the stream to TLS.
-    Net(NetError),
-    /// The URL carries no host to connect to.
-    #[cfg(feature = "url")]
-    UrlMissingHost(String),
-    /// The URL scheme is none of smtp, smtps and unix.
-    #[cfg(feature = "url")]
-    UrlUnsupportedScheme(String, String),
-    /// The greeting coroutine failed.
-    Greeting(SmtpGreetingGetError),
-    /// The EHLO coroutine failed.
-    Ehlo(SmtpEhloError),
-    /// The STARTTLS coroutine failed.
-    StartTls(SmtpStartTlsError),
-    /// The AUTH ANONYMOUS coroutine failed.
-    AuthAnonymous(SmtpAuthAnonymousError),
-    /// The AUTH LOGIN coroutine failed.
-    AuthLogin(SmtpAuthLoginError),
-    /// The AUTH PLAIN coroutine failed.
-    AuthPlain(SmtpAuthPlainError),
-    /// The AUTH OAUTHBEARER coroutine failed.
-    AuthOauthbearer(SmtpAuthOauthbearerError),
-    /// The AUTH XOAUTH2 coroutine failed.
-    AuthXoauth2(SmtpAuthXoauth2Error),
-    /// The AUTH SCRAM-SHA-256 coroutine failed.
-    #[cfg(feature = "scram")]
-    AuthScramSha256(SmtpAuthScramSha256Error),
-}
-
-impl fmt::Display for SmtpSessionOpenError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::StartTlsOverTls => f.write_str(
-                "STARTTLS requested on an already-encrypted transport: TLS is active",
-            ),
-            Self::StartTlsOverUnix => f.write_str(
-                "STARTTLS requested on a unix socket: no host name to verify the certificate against",
-            ),
-            Self::StartTlsInjection => f.write_str(
-                "SMTP STARTTLS reply carried trailing bytes: refusing the TLS upgrade",
-            ),
-            Self::UnsupportedMechanism(mechanism) => write!(
-                f,
-                "{} SASL mechanism is not supported by this crate",
-                mechanism.as_str()
-            ),
-            Self::Net(_) => f.write_str("SMTP session failed"),
-            #[cfg(feature = "url")]
-            Self::UrlMissingHost(url) => write!(f, "SMTP URL `{url}` has no host"),
-            #[cfg(feature = "url")]
-            Self::UrlUnsupportedScheme(url, scheme) => write!(
-                f,
-                "SMTP URL `{url}` has unsupported scheme `{scheme}` (expected `smtp`, `smtps` or `unix`)"
-            ),
-            Self::Greeting(err) => fmt::Display::fmt(err, f),
-            Self::Ehlo(err) => fmt::Display::fmt(err, f),
-            Self::StartTls(err) => fmt::Display::fmt(err, f),
-            Self::AuthAnonymous(err) => fmt::Display::fmt(err, f),
-            Self::AuthLogin(err) => fmt::Display::fmt(err, f),
-            Self::AuthPlain(err) => fmt::Display::fmt(err, f),
-            Self::AuthOauthbearer(err) => fmt::Display::fmt(err, f),
-            Self::AuthXoauth2(err) => fmt::Display::fmt(err, f),
-            #[cfg(feature = "scram")]
-            Self::AuthScramSha256(err) => fmt::Display::fmt(err, f),
-        }
-    }
-}
-
-impl Error for SmtpSessionOpenError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Net(err) => Some(err),
-            Self::Greeting(err) => err.source(),
-            Self::Ehlo(err) => err.source(),
-            Self::StartTls(err) => err.source(),
-            Self::AuthAnonymous(err) => err.source(),
-            Self::AuthLogin(err) => err.source(),
-            Self::AuthPlain(err) => err.source(),
-            Self::AuthOauthbearer(err) => err.source(),
-            Self::AuthXoauth2(err) => err.source(),
-            #[cfg(feature = "scram")]
-            Self::AuthScramSha256(err) => err.source(),
-            _ => None,
-        }
-    }
-}
-
-impl From<NetError> for SmtpSessionOpenError {
-    fn from(err: NetError) -> Self {
-        Self::Net(err)
-    }
-}
-
-impl From<SmtpGreetingGetError> for SmtpSessionOpenError {
-    fn from(err: SmtpGreetingGetError) -> Self {
-        Self::Greeting(err)
-    }
-}
-
-impl From<SmtpEhloError> for SmtpSessionOpenError {
-    fn from(err: SmtpEhloError) -> Self {
-        Self::Ehlo(err)
-    }
-}
-
-impl From<SmtpStartTlsError> for SmtpSessionOpenError {
-    fn from(err: SmtpStartTlsError) -> Self {
-        Self::StartTls(err)
-    }
-}
-
-impl From<SmtpAuthAnonymousError> for SmtpSessionOpenError {
-    fn from(err: SmtpAuthAnonymousError) -> Self {
-        Self::AuthAnonymous(err)
-    }
-}
-
-impl From<SmtpAuthLoginError> for SmtpSessionOpenError {
-    fn from(err: SmtpAuthLoginError) -> Self {
-        Self::AuthLogin(err)
-    }
-}
-
-impl From<SmtpAuthPlainError> for SmtpSessionOpenError {
-    fn from(err: SmtpAuthPlainError) -> Self {
-        Self::AuthPlain(err)
-    }
-}
-
-impl From<SmtpAuthOauthbearerError> for SmtpSessionOpenError {
-    fn from(err: SmtpAuthOauthbearerError) -> Self {
-        Self::AuthOauthbearer(err)
-    }
-}
-
-impl From<SmtpAuthXoauth2Error> for SmtpSessionOpenError {
-    fn from(err: SmtpAuthXoauth2Error) -> Self {
-        Self::AuthXoauth2(err)
-    }
-}
-
-#[cfg(feature = "scram")]
-impl From<SmtpAuthScramSha256Error> for SmtpSessionOpenError {
-    fn from(err: SmtpAuthScramSha256Error) -> Self {
-        Self::AuthScramSha256(err)
-    }
-}
-
-/// Lifts the failure of the mechanism to the session, each to its own
-/// variant.
-impl From<SmtpAuthenticateError> for SmtpSessionOpenError {
-    fn from(err: SmtpAuthenticateError) -> Self {
-        match err {
-            SmtpAuthenticateError::UnsupportedMechanism(mechanism) => {
-                Self::UnsupportedMechanism(mechanism)
-            }
-            SmtpAuthenticateError::Anonymous(err) => Self::AuthAnonymous(err),
-            SmtpAuthenticateError::Login(err) => Self::AuthLogin(err),
-            SmtpAuthenticateError::Plain(err) => Self::AuthPlain(err),
-            SmtpAuthenticateError::Oauthbearer(err) => Self::AuthOauthbearer(err),
-            SmtpAuthenticateError::Xoauth2(err) => Self::AuthXoauth2(err),
-            #[cfg(feature = "scram")]
-            SmtpAuthenticateError::ScramSha256(err) => Self::AuthScramSha256(err),
-        }
-    }
-}
-
-/// Where and how the connection is opened.
-///
-/// The scheme table that maps an SMTP URL onto one of these variants is
-/// protocol knowledge, so it lives here rather than in the transport
-/// layer; see [`SmtpSessionTransport::from_url`].
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum SmtpSessionTransport {
-    /// Plain TCP, the `smtp://` scheme. Pair it with
-    /// [`SmtpSessionOpenOptions::starttls`] to reach a TLS session.
-    Tcp {
-        /// The server host name.
-        host: String,
-        /// The server port, conventionally 25.
-        port: u16,
-    },
-    /// Implicit TLS, the `smtps://` scheme.
-    Tls {
-        /// The server host name.
-        host: String,
-        /// The server port, conventionally 465.
-        port: u16,
-    },
-    /// A local unix domain socket, the `unix://` scheme, typically a
-    /// pre-authenticated socket proxy such as sirup.
-    Unix(String),
-}
-
-#[cfg(feature = "url")]
-impl SmtpSessionTransport {
-    /// Reads the transport out of an SMTP URL.
-    ///
-    /// `smtp://` is plain TCP on port 25, `smtps://` is implicit TLS on
-    /// port 465 and `unix://` is a local socket path; an explicit port
-    /// in the URL wins over the default.
-    pub fn from_url(url: &Url) -> Result<Self, SmtpSessionOpenError> {
-        let scheme = url.scheme();
-
-        if scheme.eq_ignore_ascii_case("unix") {
-            return Ok(Self::Unix(String::from(url.path())));
-        }
-
-        // NOTE: host_str would keep the brackets of an IPv6 address
-        let host = match url.host() {
-            Some(Host::Domain(domain)) => String::from(domain),
-            Some(Host::Ipv4(addr)) => addr.to_string(),
-            Some(Host::Ipv6(addr)) => addr.to_string(),
-            None => {
-                let url = url_location(url);
-                return Err(SmtpSessionOpenError::UrlMissingHost(url));
-            }
-        };
-
-        let port = url.port().unwrap_or_else(|| default_port(scheme));
-
-        if scheme.eq_ignore_ascii_case("smtp") {
-            Ok(Self::Tcp { host, port })
-        } else if scheme.eq_ignore_ascii_case("smtps") {
-            Ok(Self::Tls { host, port })
-        } else {
-            let scheme = String::from(scheme);
-            let url = url_location(url);
-            Err(SmtpSessionOpenError::UrlUnsupportedScheme(url, scheme))
-        }
-    }
-}
-
-/// The scheme, host and port of `url`, all an error shows of it: its
-/// userinfo, path and query may hold credentials.
-///
-/// A URL with no host shows its scheme only when it is an SMTP scheme: a
-/// value written without one, `alice:secret@host`, parses with the
-/// username as its scheme.
-#[cfg(feature = "url")]
-fn url_location(url: &Url) -> String {
-    let scheme = url.scheme();
-
-    match (url.host_str(), url.port()) {
-        (Some(host), Some(port)) => format!("{scheme}://{host}:{port}"),
-        (Some(host), None) => format!("{scheme}://{host}"),
-        (None, _) if matches!(scheme, "smtp" | "smtps" | "unix") => format!("{scheme}:"),
-        (None, _) => String::from("without a `scheme://`"),
-    }
-}
 
 /// Policy options for [`smtp_session_open`].
 ///
@@ -416,10 +139,27 @@ pub struct SmtpSessionOpenOptions {
     /// The application protocols offered through ALPN on the TLS
     /// session, implicit or after STARTTLS, none skipping ALPN (see
     /// [`default_alpn`] for the SMTP one).
+    ///
+    /// [`default_alpn`]: crate::session::transport::default_alpn
     pub alpn: Vec<String>,
     /// The network settings the connection opens with, as the
     /// application numbers them; the host maps it to its TLS and proxy.
     pub profile: NetProfile,
+}
+
+impl SmtpSessionOpenOptions {
+    /// The options of the AUTH exchange: the defaults of each mechanism
+    /// but the SCRAM iteration bounds of these options.
+    fn authenticate_options(&self) -> SmtpAuthenticateOptions {
+        SmtpAuthenticateOptions {
+            #[cfg(feature = "scram")]
+            scram: SaslScramOptions {
+                min_iterations: self.scram_min_iterations,
+                max_iterations: self.scram_max_iterations,
+            },
+            ..Default::default()
+        }
+    }
 }
 
 /// An opened SMTP session.
@@ -532,7 +272,8 @@ pub async fn smtp_session_start<V: SmtpSessionIo>(
         return Ok(SmtpSessionOpenData { capabilities });
     };
 
-    auth(io, handle, sasl.into(), domain, opts).await?;
+    let auth = opts.authenticate_options();
+    smtp_authenticate(io, handle, sasl.into(), domain, &auth).await?;
 
     Ok(SmtpSessionOpenData { capabilities })
 }
@@ -552,43 +293,5 @@ fn starttls_host<'a>(
             Err(SmtpSessionOpenError::StartTlsOverUnix)
         }
         _ => Ok(None),
-    }
-}
-
-/// Runs the exchange of the mechanism the credentials name, with the
-/// defaults of each mechanism but the SCRAM iteration bounds of `opts`.
-#[cfg_attr(not(feature = "scram"), allow(unused_variables))]
-async fn auth<V: SmtpIo>(
-    io: Io<V>,
-    handle: Handle,
-    sasl: Sasl,
-    domain: &SmtpEhloDomain<'_>,
-    opts: &SmtpSessionOpenOptions,
-) -> Result<(), SmtpSessionOpenError> {
-    let opts = SmtpAuthenticateOptions {
-        #[cfg(feature = "scram")]
-        scram: SaslScramOptions {
-            min_iterations: opts.scram_min_iterations,
-            max_iterations: opts.scram_max_iterations,
-        },
-        ..Default::default()
-    };
-
-    Ok(smtp_authenticate(io, handle, sasl, domain, &opts).await?)
-}
-
-/// Default ALPN identifier for SMTP submission over TLS ([RFC 7595]).
-///
-/// [RFC 7595]: https://www.rfc-editor.org/rfc/rfc7595
-pub fn default_alpn() -> Vec<String> {
-    vec![String::from("smtp")]
-}
-
-/// Default SMTP port for `scheme`: 465 for `smtps`, 25 otherwise.
-pub fn default_port(scheme: &str) -> u16 {
-    if scheme.eq_ignore_ascii_case("smtps") {
-        465
-    } else {
-        25
     }
 }
