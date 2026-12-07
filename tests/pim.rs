@@ -45,7 +45,7 @@ use io_sasl::rfc5802::SaslScramError;
 use io_smtp::rfc7677::auth_scram_sha_256::SmtpAuthScramSha256Error;
 use io_smtp::{
     message::SmtpMessageSendError,
-    pim::{SmtpPimBackend, SmtpPimConfig, SmtpPimSasl},
+    pim::{SmtpPimBackend, SmtpPimConfig, sasl::SmtpPimSasl},
     rfc5321::ehlo_domain::SmtpEhloDomain,
     sasl::auth_plain::SmtpAuthPlainError,
     send::{SmtpCommandError, SmtpCommandFailure, SmtpCommandSendError},
