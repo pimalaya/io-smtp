@@ -69,41 +69,23 @@
 //! With no [`Smtp`] elsewhere in the binary, running over the application
 //! vocabulary directly is cheaper: the layer adds its own pump and copies
 //! each read into its buffer.
-//!
-//! [`SmtpCoroutineState`] is the state of the server session, still a
-//! hand-written state machine.
 
-#[cfg(feature = "client")]
 use io_free::{
     net::{NetConnect, NetRead, NetTlsUpgrade, NetWrite},
     vocab,
     vocab::Yields,
 };
 
-/// State yielded by a hand-written coroutine step (the server session).
-#[derive(Debug)]
-pub enum SmtpCoroutineState<Y, R> {
-    /// Intermediate yield; the caller reacts and resumes.
-    Yielded(Y),
-    /// Terminal yield; by convention `R = Result<Output, Error>`.
-    Complete(R),
-}
-
 /// What every SMTP command consumes.
-#[cfg(feature = "client")]
 pub trait SmtpIo: Yields<NetRead> + Yields<NetWrite> {}
 
-#[cfg(feature = "client")]
 impl<V: Yields<NetRead> + Yields<NetWrite>> SmtpIo for V {}
 
 /// What opening an SMTP session consumes.
-#[cfg(feature = "client")]
 pub trait SmtpSessionIo: SmtpIo + Yields<NetConnect> + Yields<NetTlsUpgrade> {}
 
-#[cfg(feature = "client")]
 impl<V: SmtpIo + Yields<NetConnect> + Yields<NetTlsUpgrade>> SmtpSessionIo for V {}
 
-#[cfg(feature = "client")]
 vocab! {
     Smtp, SmtpYield, SmtpOutput {
         Net(group io_free::net_group),

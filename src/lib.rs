@@ -87,12 +87,10 @@
 //!
 //! ## Serving
 //!
-//! [`server`] holds the other side: a command parser, a reply writer
-//! and `SmtpServerSession`, one state machine for SMTP submission and
-//! LMTP. It is fed the bytes the caller reads and yields the bytes to
-//! write next to the decisions only the caller can take (credentials,
-//! sender, recipients, message, TLS upgrade), authenticating through
-//! the server side of io-sasl.
+//! [`server`] holds the other side: a command parser, a reply writer and
+//! `SmtpServerSession`, whose `serve` runs an SMTP or LMTP session over
+//! io-free requests: the stream's, and the decisions only the host takes
+//! (credentials, sender, recipients, message); AUTH runs on io-sasl's server.
 //!
 //! ## Conventions
 //!
@@ -115,6 +113,8 @@ extern crate std;
 #[cfg(feature = "client")]
 #[cfg_attr(docsrs, doc(cfg(feature = "client")))]
 pub mod client;
+#[cfg(feature = "client")]
+#[cfg_attr(docsrs, doc(cfg(feature = "client")))]
 pub mod coroutine;
 #[cfg(feature = "client")]
 #[cfg_attr(docsrs, doc(cfg(feature = "client")))]

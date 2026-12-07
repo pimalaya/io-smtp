@@ -5,6 +5,8 @@
 //! user reports a parsing failure, add a test case here so the behaviour is
 //! preserved forever.
 
+#![cfg(feature = "client")]
+
 use io_smtp::rfc5321::{
     domain::SmtpDomain,
     ehlo::SmtpEhloResponse,
