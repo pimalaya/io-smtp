@@ -7,7 +7,7 @@ change: the-owner-review
 - [x] Step 1: tasks 7, 1, 11 (gate green: 419 passed, 13 ignored; himalaya and neverest paths to `rfc5321::<module>::SmtpX` left for step 4)
 - [x] Step 2, lane A: tasks 14, 6, 10, 9
 - [x] Step 2, lane B: tasks 2, 13 (new `stream` feature, name open)
-- [ ] Step 2, lane C: task 3
+- [x] Step 2, lane C: task 3
 - [x] Step 2, lane D: task 4
 - [ ] Step 3: tasks 12, 5, 8, the guard script, then 15
 - [ ] Step 4: the family (tasks 1, 2, 4, 9 beyond io-smtp)
