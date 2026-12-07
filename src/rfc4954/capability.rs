@@ -26,14 +26,17 @@ impl Error for SmtpAuthCapabilityError {}
 
 /// The SASL mechanisms offered, borrowed from the AUTH capability line.
 ///
-/// ```ignore
-/// use io_smtp::rfc4954::capability::{AUTH, SmtpAuthCapability};
-/// use io_smtp::rfc4616::plain::PLAIN;
-/// use io_smtp::login::LOGIN;
+/// ```
+/// use io_sasl::mechanism::SaslMechanism;
+/// use io_smtp::rfc4954::capability::SmtpAuthCapability;
 ///
-/// let cap = SmtpAuthCapability::parse(ehlo.get_capability(AUTH).unwrap()).unwrap();
-/// assert!(cap.has(PLAIN));
-/// assert!(cap.has(LOGIN));
+/// let cap = SmtpAuthCapability::parse("AUTH LOGIN plain CRAM-MD5").unwrap();
+///
+/// assert!(cap.has("PLAIN"));
+/// assert!(cap.has("CRAM-MD5"));
+///
+/// let available = cap.available_mechanisms();
+/// assert_eq!(available, [SaslMechanism::Plain, SaslMechanism::Login]);
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SmtpAuthCapability<'a>(Vec<&'a str>);

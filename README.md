@@ -1,12 +1,6 @@
 # I/O SMTP [![Documentation](https://img.shields.io/docsrs/io-smtp?style=flat&logo=docs.rs&logoColor=white)](https://docs.rs/io-smtp/latest/io_smtp) [![Matrix](https://img.shields.io/badge/chat-%23pimalaya-blue?style=flat&logo=matrix&logoColor=white)](https://matrix.to/#/#pimalaya:matrix.org) [![Mastodon](https://img.shields.io/badge/news-%40pimalaya-blue?style=flat&logo=mastodon&logoColor=white)](https://fosstodon.org/@pimalaya) [![Sponsor](https://img.shields.io/badge/sponsor-pink?style=flat&logo=github-sponsors&logoColor=white)](https://pimalaya.org/sponsor/)
 
-SMTP client library for Rust
-
-This library is composed of 3 feature-gated layers:
-
-- Low-level **I/O-free** coroutines: no_std-compatible state machines containing the whole SMTP logic, usable anywhere
-- Mid-level **light client**: a standard, blocking client wrapping a stream you opened yourself
-- High-level **full client**: the light client plus TCP connections and TLS negotiations handled for you
+I/O-free SMTP library for Rust: client coroutines, an SMTP and LMTP server session, and an io-pim backend
 
 ## Table of contents
 
@@ -22,17 +16,12 @@ This library is composed of 3 feature-gated layers:
 
 ## Features
 
-- **I/O-free coroutines**: no_std state machines; no sockets, no async runtime, run them from any blocking, async or fuzz harness.
-- **Message submission**: greeting, capability discovery, sender and recipient declaration, message data with automatic dot-stuffing, session reset and teardown, plus an all-in-one send.
-- **STARTTLS**: upgrade a plain connection to an encrypted one, detecting bytes injected before the handshake.
-- **Authentication**: the PLAIN, LOGIN, ANONYMOUS, XOAUTH2, OAUTHBEARER and SCRAM-SHA-256 mechanisms, with or without inline initial response.
-- **Delivery status notifications**: ask the server to report successful, failed or delayed delivery, per recipient.
-- **Server limits and diagnostics**: declared maximum message size and enhanced status codes.
-- **Client traits** (requires `client` feature, enabled by default): `SmtpClient` and `SmtpClientAsync` carry every command over one `run` method an application implements on its own host.
-- **Full client** (requires `std` feature, enabled by default): TCP, unix sockets, implicit TLS and STARTTLS, answered by [pimalaya-stream](https://crates.io/crates/pimalaya-stream). The application picks the TLS provider on its own pimalaya-stream dependency:
-  - [Rustls](https://crates.io/crates/rustls) with ring crypto (`pimalaya-stream/rustls-ring`)
-  - [Rustls](https://crates.io/crates/rustls) with aws crypto (`pimalaya-stream/rustls-aws`)
-  - [Native TLS](https://crates.io/crates/native-tls) (`pimalaya-stream/native-tls`)
+- **I/O-free client** (`client`, default): no_std coroutines for every SMTP command, SCRAM-SHA-256 behind `scram` (default).
+- **Blocking client** (`std`, default): TCP, unix and TLS via [pimalaya-stream](https://crates.io/crates/pimalaya-stream)'s `rustls-ring`, `rustls-aws` or `native-tls`.
+- **Connect options** (`connect`): the TLS, proxy and timeout settings of a connect, shared by clients on any runtime.
+- **Transport URLs** (`url`): read where the server listens from an `smtp://`, `smtps://` or `unix://` URL.
+- **SMTP and LMTP server** (`server`): an I/O-free submission or LMTP session, the host deciding what to accept.
+- **io-pim backend** (`pim`): message submission for [io-pim](https://github.com/pimalaya/io-pim), one session kept between submissions.
 
 > [!TIP]
 > I/O SMTP is written in [Rust](https://www.rust-lang.org/) and uses [cargo features](https://doc.rust-lang.org/cargo/reference/features.html) to gate backend support. The default feature set is declared in [Cargo.toml](./Cargo.toml) or on [docs.rs](https://docs.rs/crate/io-smtp/latest/features).
@@ -41,20 +30,28 @@ This library is composed of 3 feature-gated layers:
 
 | RFC    | What is covered                                                                                          |
 |--------|----------------------------------------------------------------------------------------------------------|
-| [5321] | SMTP itself: greeting, hello handshakes, sender and recipient declaration, message data, reset, keep-alive and quit |
-| [1870] | Message size declaration: read the maximum message size the server accepts                               |
-| [3207] | STARTTLS: upgrade a plain connection to TLS, refusing upgrades preceded by injected bytes                |
-| [3461] | Delivery status notifications: the notify, return, envelope and original-recipient submission parameters |
+| [5321] | SMTP itself: greeting, hello handshakes, sender and recipient declaration, message data, reset, keep-alive and quit, as a client or a server |
+| [1870] | Message size declaration: read the maximum message size a server accepts, or declare and enforce one as a server |
+| [2033] | LMTP: the server session speaks it too, one reply per recipient after the message                       |
+| [2034] | The enhanced status codes extension: the server advertises it and puts the codes in front of its replies |
+| [2920] | Command pipelining: the server answers pipelined commands in order, in one write                         |
+| [3207] | STARTTLS: upgrade a plain connection to TLS, refusing bytes injected before the handshake, as a client or a server |
+| [3461] | Delivery status notifications: the notify, return, envelope and original-recipient parameters, sent by the client and read by the server |
 | [3463] | Enhanced status codes: the refined three-part codes some servers attach to their replies                 |
-| [4954] | The authentication extension: the exchange wrapping every mechanism, with optional inline initial response |
+| [4954] | The authentication extension: the exchange wrapping every mechanism, with optional inline initial response, as a client or a server |
 | [4505] | The ANONYMOUS authentication mechanism                                                                   |
-| [4616] | The PLAIN authentication mechanism                                                                       |
+| [4616] | The PLAIN authentication mechanism, as a client or a server                                              |
+| [6152] | 8-bit MIME transport: the server advertises it and reads the body type of a message                     |
+| [6531] | Internationalized email: UTF-8 addresses, the server advertising it and refusing them to a client that did not ask |
 | [7628] | The OAUTHBEARER authentication mechanism, signing in with an OAuth 2.0 bearer token                      |
 | [7677] | The SCRAM-SHA-256 authentication mechanism, verifying the server signature against replay                |
 
-The LOGIN and XOAUTH2 mechanisms have no RFC: they follow the historical draft and the Google specification respectively.
+The LOGIN and XOAUTH2 mechanisms have no RFC: they follow the historical draft and the Google specification respectively. The server takes LOGIN as well as PLAIN.
 
 [1870]: https://www.rfc-editor.org/rfc/rfc1870
+[2033]: https://www.rfc-editor.org/rfc/rfc2033
+[2034]: https://www.rfc-editor.org/rfc/rfc2034
+[2920]: https://www.rfc-editor.org/rfc/rfc2920
 [3207]: https://www.rfc-editor.org/rfc/rfc3207
 [3461]: https://www.rfc-editor.org/rfc/rfc3461
 [3463]: https://www.rfc-editor.org/rfc/rfc3463
@@ -62,6 +59,8 @@ The LOGIN and XOAUTH2 mechanisms have no RFC: they follow the historical draft a
 [4616]: https://www.rfc-editor.org/rfc/rfc4616
 [4954]: https://www.rfc-editor.org/rfc/rfc4954
 [5321]: https://www.rfc-editor.org/rfc/rfc5321
+[6152]: https://www.rfc-editor.org/rfc/rfc6152
+[6531]: https://www.rfc-editor.org/rfc/rfc6531
 [7628]: https://www.rfc-editor.org/rfc/rfc7628
 [7677]: https://www.rfc-editor.org/rfc/rfc7677
 

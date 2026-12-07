@@ -48,8 +48,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     let n = stream.read(answer.spare(handle)?).await?;
                     answer.filled(handle, n);
                 }
-                SmtpYield::Net(NetYield::Write((_, pieces))) => {
-                    stream.write_all(&pieces).await?;
+                SmtpYield::Net(NetYield::Write((_, bytes))) => {
+                    stream.write_all(&bytes).await?;
                     stream.flush().await?;
 
                     answer.reply(SmtpOutput::Net(NetOutput::Write(Ok(()))));

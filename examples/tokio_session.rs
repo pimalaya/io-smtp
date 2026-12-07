@@ -154,10 +154,10 @@ impl SmtpClientTokio {
                         let n = stream.read(answer.spare(handle)?).await?;
                         answer.filled(handle, n);
                     }
-                    SmtpYield::Net(NetYield::Write((_, pieces))) => {
+                    SmtpYield::Net(NetYield::Write((_, bytes))) => {
                         let stream = stream.as_mut().ok_or_else(missing)?;
 
-                        stream.write_all(&pieces).await?;
+                        stream.write_all(&bytes).await?;
 
                         answer.reply(SmtpOutput::Net(NetOutput::Write(Ok(()))));
                     }
@@ -262,7 +262,7 @@ impl TokioStream {
         }
     }
 
-    /// Writes the whole piece and flushes it.
+    /// Writes the bytes whole and flushes them.
     ///
     /// A short write would desynchronise the exchange, and TLS bytes left in
     /// the session would keep the next reply from ever coming.

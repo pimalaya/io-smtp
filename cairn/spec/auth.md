@@ -10,11 +10,11 @@ The `AUTH` extension (RFC 4954) and the SASL mechanisms io-smtp frames over it. 
 
 ## Requirement: One coroutine per framed mechanism
 
-io-smtp SHALL frame ANONYMOUS (RFC 4505), LOGIN, PLAIN (RFC 4616), OAUTHBEARER (RFC 7628), XOAUTH2 and SCRAM-SHA-256 (RFC 7677), each as its own coroutine under the `sasl` module. SCRAM-SHA-256 SHALL sit behind the `scram` feature, which is what pulls the hash crates; the rest SHALL be unconditional.
+io-smtp SHALL frame ANONYMOUS (RFC 4505), LOGIN, PLAIN (RFC 4616), OAUTHBEARER (RFC 7628), XOAUTH2 and SCRAM-SHA-256 (RFC 7677), each as its own coroutine: ANONYMOUS, LOGIN, PLAIN and XOAUTH2 under the `sasl` module, OAUTHBEARER under `rfc7628`, SCRAM-SHA-256 under `rfc7677`. SCRAM-SHA-256 SHALL sit behind the `scram` feature, which is what pulls the hash crates; the rest SHALL be unconditional.
 
 `rfc4954::authenticate::smtp_authenticate` SHALL run the coroutine of the mechanism the credentials (io-sasl's `Sasl`) name, with `SmtpAuthenticateOptions`, and SHALL be the only SASL method of the client traits, `authenticate(sasl, domain, opts)`, and the SASL step of `smtp_session_open`.
 
-The `scram` feature SHALL NOT pull `rand`: the coroutine takes the client nonce with the credentials, so the coroutine layer with `scram` builds without std. `rand` SHALL come with the `std` feature, `SmtpClientStd::connect` being the only code drawing a nonce (the `pim` backend asks its host the random bytes of its own), and without its default features beyond `thread_rng`.
+The `scram` feature SHALL NOT pull `rand`: the coroutine takes the client nonce with the credentials, so the coroutine layer with `scram` builds without std. `rand` SHALL come with the `connect` feature, `SmtpClientConnectOptions::prepare` (which `SmtpClientStd::connect` runs) being the only code drawing a nonce (the `pim` backend asks its host the random bytes of its own), and without its default features beyond `thread_rng`.
 
 io-sasl computes more mechanisms than this crate frames. Credentials for one io-smtp has no coroutine for SHALL fail `smtp_authenticate` with `SmtpAuthenticateError::UnsupportedMechanism`, and a session with `SmtpSessionOpenError::UnsupportedMechanism`, naming the mechanism, before anything is written, rather than skipping the exchange silently: a caller learns which of its credentials this crate cannot use. A mechanism io-sasl gains under a feature this crate does not enable falls into that same arm, so a build combining the two cannot authenticate by accident.
 

@@ -32,7 +32,7 @@
 //! [`io_free::pump::Pump`]; reads land in the host's bounded buffers.
 //!
 //! Most coroutines send through [`send::smtp_command_send`], one command and
-//! its reply, and only read the reply code. Each coroutine module compiles an
+//! its reply, and only read the reply code. Each command module compiles an
 //! example of the pump loop, which [`client::std::SmtpClientStd`] runs once
 //! for blocking streams.
 //!

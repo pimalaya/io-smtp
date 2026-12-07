@@ -39,7 +39,7 @@ required-features = ["client"]
 [[example]]
 name = "tokio_session"
 path = "examples/tokio_session.rs"
-required-features = ["std", "url"]
+required-features = ["client", "url"]
 
 [[example]]
 name = "std_client_full"

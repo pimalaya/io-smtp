@@ -10,6 +10,6 @@ change: the-owner-review
 - [x] Step 2, lane C: task 3
 - [x] Step 2, lane D: task 4
 - [x] Step 3: tasks 12, 5, 8, the guard script (.github/scripts/check-rust-layout.sh)
-- [ ] Task 15, after the owner settles the server names
-- [ ] Step 4: the family (tasks 1, 2, 4, 9 beyond io-smtp)
-- [ ] Fold every delta into cairn/spec, log, archive
+- [x] Task 15 (server names ruled 2026-12-07: CredentialsVerify, SenderAccept, RecipientAccept, MessageDeliver, SmtpServerDelivery)
+- [x] Step 4 handed to io-free cairn/changes/family-migration (rulings of 2026-12-07)
+- [x] Deltas folded into cairn/spec by each lane, log 2026-12-07-the-owner-review, archived

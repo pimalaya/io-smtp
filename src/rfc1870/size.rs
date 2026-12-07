@@ -44,11 +44,14 @@ impl Error for SmtpSizeCapabilityError {
 ///
 /// `0` means no declared limit (RFC 1870 §5).
 ///
-/// ```ignore
-/// use io_smtp::rfc1870::size::{SIZE, SmtpSizeCapability};
+/// ```
+/// use io_smtp::rfc1870::size::SmtpSizeCapability;
 ///
-/// let cap = SmtpSizeCapability::parse(ehlo.get_capability(SIZE).unwrap()).unwrap();
-/// println!("max size: {}", cap.0);
+/// let cap = SmtpSizeCapability::parse("SIZE 52428800").unwrap();
+/// assert_eq!(cap.0, 52428800);
+///
+/// let cap = SmtpSizeCapability::parse("SIZE").unwrap();
+/// assert_eq!(cap.0, 0);
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SmtpSizeCapability(pub u64);

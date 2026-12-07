@@ -5,20 +5,23 @@
 //!
 //! # Example
 //!
-//! ```rust,ignore
+//! The parameters of MAIL FROM and RCPT TO, as `smtp_mail`, `smtp_rcpt` and
+//! the options of `smtp_message_send` take them:
+//!
+//! ```
 //! use io_smtp::{
 //!     rfc3461::parameter::{SmtpDsnNotify, SmtpDsnRet},
-//!     rfc5321::{mail::SmtpMail, rcpt::SmtpRcpt, parameter::SmtpParameter},
+//!     rfc5321::parameter::SmtpParameter,
 //! };
 //!
-//! // MAIL FROM with RET=HDRS and ENVID
-//! let envid = SmtpParameter::envid("abc123")?;
-//! let params = vec![SmtpDsnRet::Hdrs.into_parameter(), envid];
-//! let coroutine = SmtpMail::new(reverse_path, params);
+//! let ret = SmtpDsnRet::Hdrs.into_parameter();
+//! let envid = SmtpParameter::envid("abc 123").unwrap();
+//! assert_eq!(ret.to_string(), "RET=HDRS");
+//! assert_eq!(envid.to_string(), "ENVID=abc+20123");
 //!
-//! // RCPT TO with NOTIFY=SUCCESS,FAILURE
-//! let params = vec![(SmtpDsnNotify::SUCCESS | SmtpDsnNotify::FAILURE).into_parameter()];
-//! let coroutine = SmtpRcpt::new(forward_path, params);
+//! let notify = SmtpDsnNotify::SUCCESS | SmtpDsnNotify::FAILURE;
+//! let notify = notify.into_parameter();
+//! assert_eq!(notify.to_string(), "NOTIFY=SUCCESS,FAILURE");
 //! ```
 
 use core::ops::BitOr;
