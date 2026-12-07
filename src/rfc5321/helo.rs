@@ -53,8 +53,6 @@
 //! output.unwrap();
 //! ```
 
-use core::{error::Error, fmt};
-
 use alloc::{string::String, vec::Vec};
 
 use log::debug;
@@ -62,7 +60,7 @@ use log::debug;
 use crate::{
     coroutine::SmtpIo,
     rfc5321::{SmtpDomain, SmtpReplyCode},
-    send::{SmtpCommandSendError, smtp_command_send_owned},
+    send::{SmtpCommandError, smtp_command_reply, smtp_command_send_owned},
 };
 use io_free::{io::Io, net::Handle};
 
@@ -81,67 +79,22 @@ impl<'a> From<SmtpHeloCommand<'a>> for Vec<u8> {
     }
 }
 
-/// Failure causes during the SMTP HELO exchange.
-#[derive(Clone, Debug)]
-pub enum SmtpHeloError {
-    /// The server rejected the HELO command.
-    Rejected {
-        /// The reply code.
-        code: u16,
-        /// The reply text.
-        message: String,
-    },
-    /// The underlying command exchange failed.
-    Send(SmtpCommandSendError),
-}
-
-impl fmt::Display for SmtpHeloError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Rejected { code, message } => {
-                write!(f, "SMTP HELO failed: rejected {code} {message}")
-            }
-            Self::Send(_) => f.write_str("SMTP HELO failed"),
-        }
-    }
-}
-
-impl Error for SmtpHeloError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Send(err) => Some(err),
-            _ => None,
-        }
-    }
-}
-
-impl From<SmtpCommandSendError> for SmtpHeloError {
-    fn from(err: SmtpCommandSendError) -> Self {
-        Self::Send(err)
-    }
-}
-
 /// Sends `HELO <domain>`.
 pub async fn smtp_helo<V: SmtpIo>(
     io: Io<V>,
     handle: Handle,
     domain: &SmtpDomain<'_>,
-) -> Result<(), SmtpHeloError> {
+) -> Result<(), SmtpCommandError> {
     let command: Vec<u8> = SmtpHeloCommand {
         domain: domain.clone(),
     }
     .into();
 
-    let response = smtp_command_send_owned(io, handle, command).await?;
+    let reply = smtp_command_send_owned(io, handle, command).await;
+    smtp_command_reply("HELO", reply, &[SmtpReplyCode::OK])?;
 
-    if response.code == SmtpReplyCode::OK {
-        debug!("helo accepted");
-        return Ok(());
-    }
-
-    let code = response.code.code();
-    let message = response.message();
-    Err(SmtpHeloError::Rejected { code, message })
+    debug!("helo accepted");
+    Ok(())
 }
 
 #[cfg(test)]
@@ -152,7 +105,7 @@ mod tests {
             script::{HANDLE, Step::*, script},
         },
         rfc5321::{SmtpDomain, helo::*},
-        send::SmtpCommandSendError,
+        send::{SmtpCommandFailure, SmtpCommandSendError},
     };
     use io_free::io::Io;
 
@@ -177,10 +130,10 @@ mod tests {
         let steps = [Write(b"HELO example.com\r\n"), Read(b"550 bad domain\r\n")];
 
         let err = script(smtp_helo(Io::<Smtp>::new(), HANDLE, &domain), &steps).unwrap_err();
-        let SmtpHeloError::Rejected { code, message } = err else {
-            panic!("expected SmtpHeloError::Rejected, got {err:?}");
+        let SmtpCommandFailure::Rejected { code, message } = &err.failure else {
+            panic!("expected Rejected, got {err:?}");
         };
-        assert_eq!(code, 550);
+        assert_eq!(*code, 550);
         assert_eq!(message, "bad domain");
     }
 
@@ -191,8 +144,8 @@ mod tests {
 
         let err = script(smtp_helo(Io::<Smtp>::new(), HANDLE, &domain), &steps).unwrap_err();
         assert!(matches!(
-            err,
-            SmtpHeloError::Send(SmtpCommandSendError::Eof)
+            err.failure,
+            SmtpCommandFailure::Send(SmtpCommandSendError::Eof)
         ));
     }
 }

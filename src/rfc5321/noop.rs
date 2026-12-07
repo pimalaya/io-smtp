@@ -50,8 +50,6 @@
 //! output.unwrap();
 //! ```
 
-use core::{error::Error, fmt};
-
 use alloc::{string::String, vec::Vec};
 
 use log::debug;
@@ -59,7 +57,7 @@ use log::debug;
 use crate::{
     coroutine::SmtpIo,
     rfc5321::{SmtpReplyCode, SmtpString},
-    send::{SmtpCommandSendError, smtp_command_send},
+    send::{SmtpCommandError, smtp_command_reply, smtp_command_send},
 };
 use io_free::{io::Io, net::Handle};
 
@@ -83,58 +81,13 @@ impl<'a> From<SmtpNoopCommand<'a>> for Vec<u8> {
     }
 }
 
-/// Failure causes during the SMTP NOOP exchange.
-#[derive(Clone, Debug)]
-pub enum SmtpNoopError {
-    /// The server rejected the NOOP command.
-    Rejected {
-        /// The reply code.
-        code: u16,
-        /// The reply text.
-        message: String,
-    },
-    /// The underlying command exchange failed.
-    Send(SmtpCommandSendError),
-}
-
-impl fmt::Display for SmtpNoopError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Rejected { code, message } => {
-                write!(f, "SMTP NOOP failed: rejected {code} {message}")
-            }
-            Self::Send(_) => f.write_str("SMTP NOOP failed"),
-        }
-    }
-}
-
-impl Error for SmtpNoopError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Send(err) => Some(err),
-            _ => None,
-        }
-    }
-}
-
-impl From<SmtpCommandSendError> for SmtpNoopError {
-    fn from(err: SmtpCommandSendError) -> Self {
-        Self::Send(err)
-    }
-}
-
 /// Sends `NOOP`.
-pub async fn smtp_noop<V: SmtpIo>(io: Io<V>, handle: Handle) -> Result<(), SmtpNoopError> {
-    let response = smtp_command_send(io, handle, &[b"NOOP\r\n"]).await?;
+pub async fn smtp_noop<V: SmtpIo>(io: Io<V>, handle: Handle) -> Result<(), SmtpCommandError> {
+    let reply = smtp_command_send(io, handle, &[b"NOOP\r\n"]).await;
+    smtp_command_reply("NOOP", reply, &[SmtpReplyCode::OK])?;
 
-    if response.code == SmtpReplyCode::OK {
-        debug!("noop accepted");
-        return Ok(());
-    }
-
-    let code = response.code.code();
-    let message = response.message();
-    Err(SmtpNoopError::Rejected { code, message })
+    debug!("noop accepted");
+    Ok(())
 }
 
 #[cfg(test)]
@@ -145,7 +98,7 @@ mod tests {
             script::{HANDLE, Step::*, script},
         },
         rfc5321::noop::*,
-        send::SmtpCommandSendError,
+        send::{SmtpCommandFailure, SmtpCommandSendError},
     };
     use io_free::io::Io;
 
@@ -160,10 +113,10 @@ mod tests {
         let steps = [Write(b"NOOP\r\n"), Read(b"500 syntax error\r\n")];
         let err = script(smtp_noop(Io::<Smtp>::new(), HANDLE), &steps).unwrap_err();
 
-        let SmtpNoopError::Rejected { code, message } = err else {
-            panic!("expected SmtpNoopError::Rejected, got {err:?}");
+        let SmtpCommandFailure::Rejected { code, message } = &err.failure else {
+            panic!("expected Rejected, got {err:?}");
         };
-        assert_eq!(code, 500);
+        assert_eq!(*code, 500);
         assert_eq!(message, "syntax error");
     }
 
@@ -172,8 +125,8 @@ mod tests {
         let steps = [Write(b"NOOP\r\n"), Read(b"")];
         let err = script(smtp_noop(Io::<Smtp>::new(), HANDLE), &steps).unwrap_err();
         assert!(matches!(
-            err,
-            SmtpNoopError::Send(SmtpCommandSendError::Eof)
+            err.failure,
+            SmtpCommandFailure::Send(SmtpCommandSendError::Eof)
         ));
     }
 }

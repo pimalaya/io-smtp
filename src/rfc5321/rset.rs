@@ -50,71 +50,22 @@
 //! output.unwrap();
 //! ```
 
-use core::{error::Error, fmt};
-
-use alloc::string::String;
-
 use log::debug;
 
 use crate::{
     coroutine::SmtpIo,
     rfc5321::SmtpReplyCode,
-    send::{SmtpCommandSendError, smtp_command_send},
+    send::{SmtpCommandError, smtp_command_reply, smtp_command_send},
 };
 use io_free::{io::Io, net::Handle};
 
-/// Failure causes during the SMTP RSET exchange.
-#[derive(Clone, Debug)]
-pub enum SmtpRsetError {
-    /// The server rejected the RSET command.
-    Rejected {
-        /// The reply code.
-        code: u16,
-        /// The reply text.
-        message: String,
-    },
-    /// The underlying command exchange failed.
-    Send(SmtpCommandSendError),
-}
-
-impl fmt::Display for SmtpRsetError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Rejected { code, message } => {
-                write!(f, "SMTP RSET failed: rejected {code} {message}")
-            }
-            Self::Send(_) => f.write_str("SMTP RSET failed"),
-        }
-    }
-}
-
-impl Error for SmtpRsetError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Send(err) => Some(err),
-            _ => None,
-        }
-    }
-}
-
-impl From<SmtpCommandSendError> for SmtpRsetError {
-    fn from(err: SmtpCommandSendError) -> Self {
-        Self::Send(err)
-    }
-}
-
 /// Sends `RSET`, aborting the current mail transaction.
-pub async fn smtp_rset<V: SmtpIo>(io: Io<V>, handle: Handle) -> Result<(), SmtpRsetError> {
-    let response = smtp_command_send(io, handle, &[b"RSET\r\n"]).await?;
+pub async fn smtp_rset<V: SmtpIo>(io: Io<V>, handle: Handle) -> Result<(), SmtpCommandError> {
+    let reply = smtp_command_send(io, handle, &[b"RSET\r\n"]).await;
+    smtp_command_reply("RSET", reply, &[SmtpReplyCode::OK])?;
 
-    if response.code == SmtpReplyCode::OK {
-        debug!("rset accepted");
-        return Ok(());
-    }
-
-    let code = response.code.code();
-    let message = response.message();
-    Err(SmtpRsetError::Rejected { code, message })
+    debug!("rset accepted");
+    Ok(())
 }
 
 #[cfg(test)]
@@ -125,7 +76,7 @@ mod tests {
             script::{HANDLE, Step::*, script},
         },
         rfc5321::rset::*,
-        send::SmtpCommandSendError,
+        send::{SmtpCommandFailure, SmtpCommandSendError},
     };
     use io_free::io::Io;
 
@@ -140,10 +91,10 @@ mod tests {
         let steps = [Write(b"RSET\r\n"), Read(b"500 syntax error\r\n")];
         let err = script(smtp_rset(Io::<Smtp>::new(), HANDLE), &steps).unwrap_err();
 
-        let SmtpRsetError::Rejected { code, message } = err else {
-            panic!("expected SmtpRsetError::Rejected, got {err:?}");
+        let SmtpCommandFailure::Rejected { code, message } = &err.failure else {
+            panic!("expected Rejected, got {err:?}");
         };
-        assert_eq!(code, 500);
+        assert_eq!(*code, 500);
         assert_eq!(message, "syntax error");
     }
 
@@ -152,8 +103,8 @@ mod tests {
         let steps = [Write(b"RSET\r\n"), Read(b"")];
         let err = script(smtp_rset(Io::<Smtp>::new(), HANDLE), &steps).unwrap_err();
         assert!(matches!(
-            err,
-            SmtpRsetError::Send(SmtpCommandSendError::Eof)
+            err.failure,
+            SmtpCommandFailure::Send(SmtpCommandSendError::Eof)
         ));
     }
 }

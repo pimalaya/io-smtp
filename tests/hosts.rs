@@ -28,8 +28,8 @@ use io_smtp::{
     coroutine::{Smtp, SmtpOutput, SmtpYield},
     message::SmtpMessageSendOptions,
     rfc3207::starttls::SmtpStartTlsError,
-    rfc5321::{SmtpEhloDomain, SmtpForwardPath, SmtpMailbox, SmtpReversePath, noop::SmtpNoopError},
-    send::SmtpCommandSendError,
+    rfc5321::{SmtpEhloDomain, SmtpForwardPath, SmtpMailbox, SmtpReversePath},
+    send::{SmtpCommandError, SmtpCommandFailure, SmtpCommandSendError},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -499,7 +499,11 @@ fn a_failed_read_comes_back_in_the_command_error() {
     let mut client = Scripted::new([]);
     let err = client.noop().unwrap_err();
 
-    let SmtpClientError::Noop(SmtpNoopError::Send(SmtpCommandSendError::Net(net))) = &err else {
+    let SmtpClientError::Command(SmtpCommandError {
+        command: "NOOP",
+        failure: SmtpCommandFailure::Send(SmtpCommandSendError::Net(net)),
+    }) = &err
+    else {
         panic!("expected a network error, got {err:?}");
     };
 
@@ -712,14 +716,20 @@ fn the_connection_is_lost_mid_reply_only() {
         session::SmtpSessionOpenError,
     };
 
-    let refused = || SmtpNoopError::Rejected {
+    let noop = |failure| {
+        SmtpClientError::from(SmtpCommandError {
+            command: "NOOP",
+            failure,
+        })
+    };
+    let refused = || SmtpCommandFailure::Rejected {
         code: 550,
         message: String::from("no"),
     };
 
     let lost = [
-        SmtpClientError::Noop(SmtpNoopError::Send(SmtpCommandSendError::Eof)),
-        SmtpClientError::Noop(SmtpNoopError::Send(SmtpCommandSendError::Net(
+        noop(SmtpCommandFailure::Send(SmtpCommandSendError::Eof)),
+        noop(SmtpCommandFailure::Send(SmtpCommandSendError::Net(
             NetError::TimedOut,
         ))),
         SmtpClientError::Data(SmtpDataError::Unconfirmed(SmtpCommandSendError::Eof)),
@@ -743,7 +753,7 @@ fn the_connection_is_lost_mid_reply_only() {
     }
 
     let kept = [
-        SmtpClientError::Noop(refused()),
+        noop(refused()),
         SmtpClientError::Data(SmtpDataError::BodyRejected {
             code: 554,
             message: String::from("no"),
@@ -933,7 +943,8 @@ mod connect {
     use io_sasl::mechanism::Sasl;
     use io_smtp::{
         client::{IO, SmtpClient, SmtpClientError, SmtpClientStd, SmtpClientStdConnectOptions},
-        rfc5321::{greeting::SmtpGreetingGetError, noop::SmtpNoopError},
+        rfc5321::greeting::SmtpGreetingGetError,
+        send::{SmtpCommandError, SmtpCommandFailure},
         session::{SmtpSessionOpenError, SmtpSessionOpenOptions},
     };
     use pimalaya_stream::{
@@ -1446,7 +1457,10 @@ mod connect {
         assert!(
             matches!(
                 err,
-                SmtpClientError::Noop(SmtpNoopError::Rejected { code: 421, .. })
+                SmtpClientError::Command(SmtpCommandError {
+                    command: "NOOP",
+                    failure: SmtpCommandFailure::Rejected { code: 421, .. },
+                })
             ),
             "{err:?}"
         );

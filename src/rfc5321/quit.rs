@@ -50,71 +50,22 @@
 //! output.unwrap();
 //! ```
 
-use core::{error::Error, fmt};
-
-use alloc::string::String;
-
 use log::debug;
 
 use crate::{
     coroutine::SmtpIo,
     rfc5321::SmtpReplyCode,
-    send::{SmtpCommandSendError, smtp_command_send},
+    send::{SmtpCommandError, smtp_command_reply, smtp_command_send},
 };
 use io_free::{io::Io, net::Handle};
 
-/// Failure causes during the SMTP QUIT exchange.
-#[derive(Clone, Debug)]
-pub enum SmtpQuitError {
-    /// The server rejected the QUIT command.
-    Rejected {
-        /// The reply code.
-        code: u16,
-        /// The reply text.
-        message: String,
-    },
-    /// The underlying command exchange failed.
-    Send(SmtpCommandSendError),
-}
-
-impl fmt::Display for SmtpQuitError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Rejected { code, message } => {
-                write!(f, "SMTP QUIT failed: rejected {code} {message}")
-            }
-            Self::Send(_) => f.write_str("SMTP QUIT failed"),
-        }
-    }
-}
-
-impl Error for SmtpQuitError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Send(err) => Some(err),
-            _ => None,
-        }
-    }
-}
-
-impl From<SmtpCommandSendError> for SmtpQuitError {
-    fn from(err: SmtpCommandSendError) -> Self {
-        Self::Send(err)
-    }
-}
-
 /// Sends `QUIT`.
-pub async fn smtp_quit<V: SmtpIo>(io: Io<V>, handle: Handle) -> Result<(), SmtpQuitError> {
-    let response = smtp_command_send(io, handle, &[b"QUIT\r\n"]).await?;
+pub async fn smtp_quit<V: SmtpIo>(io: Io<V>, handle: Handle) -> Result<(), SmtpCommandError> {
+    let reply = smtp_command_send(io, handle, &[b"QUIT\r\n"]).await;
+    smtp_command_reply("QUIT", reply, &[SmtpReplyCode::SERVICE_CLOSING])?;
 
-    if response.code == SmtpReplyCode::SERVICE_CLOSING {
-        debug!("quit accepted");
-        return Ok(());
-    }
-
-    let code = response.code.code();
-    let message = response.message();
-    Err(SmtpQuitError::Rejected { code, message })
+    debug!("quit accepted");
+    Ok(())
 }
 
 #[cfg(test)]
@@ -125,7 +76,7 @@ mod tests {
             script::{HANDLE, Step::*, script},
         },
         rfc5321::quit::*,
-        send::SmtpCommandSendError,
+        send::{SmtpCommandFailure, SmtpCommandSendError},
     };
     use io_free::io::Io;
 
@@ -140,10 +91,10 @@ mod tests {
         let steps = [Write(b"QUIT\r\n"), Read(b"500 syntax error\r\n")];
         let err = script(smtp_quit(Io::<Smtp>::new(), HANDLE), &steps).unwrap_err();
 
-        let SmtpQuitError::Rejected { code, message } = err else {
-            panic!("expected SmtpQuitError::Rejected, got {err:?}");
+        let SmtpCommandFailure::Rejected { code, message } = &err.failure else {
+            panic!("expected Rejected, got {err:?}");
         };
-        assert_eq!(code, 500);
+        assert_eq!(*code, 500);
         assert_eq!(message, "syntax error");
     }
 
@@ -152,8 +103,8 @@ mod tests {
         let steps = [Write(b"QUIT\r\n"), Read(b"")];
         let err = script(smtp_quit(Io::<Smtp>::new(), HANDLE), &steps).unwrap_err();
         assert!(matches!(
-            err,
-            SmtpQuitError::Send(SmtpCommandSendError::Eof)
+            err.failure,
+            SmtpCommandFailure::Send(SmtpCommandSendError::Eof)
         ));
     }
 }

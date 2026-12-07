@@ -52,8 +52,6 @@
 //! output.unwrap();
 //! ```
 
-use core::{error::Error, fmt};
-
 use alloc::{
     string::{String, ToString},
     vec::Vec,
@@ -64,7 +62,7 @@ use log::debug;
 use crate::{
     coroutine::SmtpIo,
     rfc5321::{SmtpForwardPath, SmtpParameter, SmtpReplyCode},
-    send::{SmtpCommandSendError, smtp_command_send_owned},
+    send::{SmtpCommandError, smtp_command_reply, smtp_command_send_owned},
 };
 use io_free::{io::Io, net::Handle};
 
@@ -89,46 +87,6 @@ impl<'a> From<SmtpRcptCommand<'a>> for Vec<u8> {
     }
 }
 
-/// Failure causes during the SMTP RCPT TO exchange.
-#[derive(Clone, Debug)]
-pub enum SmtpRcptError {
-    /// The server rejected the RCPT TO command.
-    Rejected {
-        /// The reply code.
-        code: u16,
-        /// The reply text.
-        message: String,
-    },
-    /// The underlying command exchange failed.
-    Send(SmtpCommandSendError),
-}
-
-impl fmt::Display for SmtpRcptError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Rejected { code, message } => {
-                write!(f, "SMTP RCPT TO failed: rejected {code} {message}")
-            }
-            Self::Send(_) => f.write_str("SMTP RCPT TO failed"),
-        }
-    }
-}
-
-impl Error for SmtpRcptError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Send(err) => Some(err),
-            _ => None,
-        }
-    }
-}
-
-impl From<SmtpCommandSendError> for SmtpRcptError {
-    fn from(err: SmtpCommandSendError) -> Self {
-        Self::Send(err)
-    }
-}
-
 /// Sends `RCPT TO:<forward-path>`, with its ESMTP parameters when
 /// `parameters` is not empty (e.g. DSN `NOTIFY=`, `ORCPT=`).
 pub async fn smtp_rcpt<V: SmtpIo>(
@@ -136,25 +94,23 @@ pub async fn smtp_rcpt<V: SmtpIo>(
     handle: Handle,
     forward_path: &SmtpForwardPath<'_>,
     parameters: &[SmtpParameter<'_>],
-) -> Result<(), SmtpRcptError> {
+) -> Result<(), SmtpCommandError> {
     let command: Vec<u8> = SmtpRcptCommand {
         forward_path: forward_path.clone(),
         parameters: parameters.to_vec(),
     }
     .into();
 
-    let response = smtp_command_send_owned(io, handle, command).await?;
+    let accepted = [
+        SmtpReplyCode::OK,
+        SmtpReplyCode::USER_NOT_LOCAL_WILL_FORWARD,
+    ];
 
-    if response.code == SmtpReplyCode::OK
-        || response.code == SmtpReplyCode::USER_NOT_LOCAL_WILL_FORWARD
-    {
-        debug!("rcpt to accepted");
-        return Ok(());
-    }
+    let reply = smtp_command_send_owned(io, handle, command).await;
+    smtp_command_reply("RCPT TO", reply, &accepted)?;
 
-    let code = response.code.code();
-    let message = response.message();
-    Err(SmtpRcptError::Rejected { code, message })
+    debug!("rcpt to accepted");
+    Ok(())
 }
 
 #[cfg(test)]
@@ -165,7 +121,7 @@ mod tests {
             script::{HANDLE, Step::*, script},
         },
         rfc5321::{SmtpForwardPath, SmtpMailbox, rcpt::*},
-        send::SmtpCommandSendError,
+        send::{SmtpCommandFailure, SmtpCommandSendError},
     };
     use io_free::io::Io;
 
@@ -204,10 +160,10 @@ mod tests {
         ];
 
         let err = script(smtp_rcpt(Io::<Smtp>::new(), HANDLE, &path, &[]), &steps).unwrap_err();
-        let SmtpRcptError::Rejected { code, message } = err else {
-            panic!("expected SmtpRcptError::Rejected, got {err:?}");
+        let SmtpCommandFailure::Rejected { code, message } = &err.failure else {
+            panic!("expected Rejected, got {err:?}");
         };
-        assert_eq!(code, 550);
+        assert_eq!(*code, 550);
         assert_eq!(message, "no such user");
     }
 
@@ -218,8 +174,8 @@ mod tests {
 
         let err = script(smtp_rcpt(Io::<Smtp>::new(), HANDLE, &path, &[]), &steps).unwrap_err();
         assert!(matches!(
-            err,
-            SmtpRcptError::Send(SmtpCommandSendError::Eof)
+            err.failure,
+            SmtpCommandFailure::Send(SmtpCommandSendError::Eof)
         ));
     }
 }

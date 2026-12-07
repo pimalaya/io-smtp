@@ -34,12 +34,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Raised the minimum supported Rust version to 1.92, the single MSRV of the Pimalaya io-* family: the std client's async methods failed to compile on 1.89 to 1.91 (E0308, "one type is more general than the other").
-- **BREAKING**: Ported the client onto [io-free](https://github.com/pimalaya/io-free). Every coroutine is now an `async fn(io, handle, ...)` asking network requests of a vocabulary a host answers, in place of `SmtpCoroutine::resume` with the `WantsRead` and `WantsWrite` yields. `SmtpFooBar::new(..)` becomes `smtp_foo_bar(io, handle, ..)` (`SmtpNoop` is `smtp_noop`, `SmtpMessageSend` is `smtp_message_send`, `SmtpSessionOpen` is `session::smtp_session_open`, `SmtpCommandSend` is `send::smtp_command_send`, and so on); errors, options and outputs keep their names. `coroutine::Smtp` is the vocabulary of the commands, its `SmtpYield` and `SmtpOutput` the sums of its requests and answers; `SmtpIo` and `SmtpSessionIo` are the bounds a host's own vocabulary meets. The `SmtpCoroutine` trait, the old `SmtpYield` enum, the `smtp_try!` macro, `SmtpCommandSendOk` and `SmtpSessionOpenYield` are gone; `SmtpCoroutineState` stays for the server session.
+- **BREAKING**: Ported the client onto [io-free](https://github.com/pimalaya/io-free). Every coroutine is now an `async fn(io, handle, ...)` asking network requests of a vocabulary a host answers, in place of `SmtpCoroutine::resume` with the `WantsRead` and `WantsWrite` yields. `SmtpFooBar::new(..)` becomes `smtp_foo_bar(io, handle, ..)` (`SmtpNoop` is `smtp_noop`, `SmtpMessageSend` is `smtp_message_send`, `SmtpSessionOpen` is `session::smtp_session_open`, `SmtpCommandSend` is `send::smtp_command_send`, and so on); options and outputs keep their names, and so do the errors but those of the six commands with no failure of their own (`SmtpCommandError`, below). `coroutine::Smtp` is the vocabulary of the commands, its `SmtpYield` and `SmtpOutput` the sums of its requests and answers; `SmtpIo` and `SmtpSessionIo` are the bounds a host's own vocabulary meets. The `SmtpCoroutine` trait, the old `SmtpYield` enum, the `smtp_try!` macro, `SmtpCommandSendOk` and `SmtpSessionOpenYield` are gone; `SmtpCoroutineState` stays for the server session.
 - **BREAKING**: Changed every error to print its own level only: an error wrapping another no longer repeats its message, such as `SMTP NOOP failed` instead of `SMTP NOOP failed: SMTP command failed: network request failed`, the wrapped error being its source.
 
   A printed chain (anyhow's `Caused by:` list, a JSON `sources` array) named each cause up to three times; an application printing the outermost message alone walks `Error::source` to print the whole chain. A former transparent variant (`SmtpClientError`, `SmtpSessionOpenError`, the `Ehlo` variants of the SASL errors) shows and sources as its inner error. `SmtpMessageSendError::RcptTo` prints `Recipient <path>` and returns its step's error as its source, which it did not return before. Every error message starts with a capital (`Invalid AUTH capability string`, the core's `Network request failed`).
 
 - **BREAKING**: Wrote every error by hand, `SmtpClientError` included: the crate no longer depends on thiserror, and `From<NetError> for SmtpGreetingGetError` is gone.
+
+- **BREAKING**: Replaced the error enums of the six commands with no failure of their own with `send::SmtpCommandError`.
+
+  `SmtpHeloError`, `SmtpMailError`, `SmtpRcptError`, `SmtpNoopError`, `SmtpRsetError` and `SmtpQuitError` are gone. Their coroutines fail with `SmtpCommandError { command, failure }`, `command` naming the command in the message and `failure` being `SmtpCommandFailure::Rejected { code, message }` or `Send(err)`. The messages and their sources are the same.
+
+- **BREAKING**: Replaced the six variants `SmtpClientError` held for those commands with `SmtpClientError::Command(SmtpCommandError)`.
+
+  `Helo`, `Mail`, `Rcpt`, `Noop`, `Rset` and `Quit` are gone: `SmtpClientError::Noop(SmtpNoopError::Rejected { code, message })` is matched as `SmtpClientError::Command(err)`, its reply read from `err.failure`.
+
+- **BREAKING**: Changed `SmtpMessageSendError::MailFrom` and `SmtpMessageSendError::RcptTo` to hold a `SmtpCommandError`.
+
+  `From<SmtpMailError> for SmtpMessageSendError` is gone with the enum, and nothing replaces it: two variants hold the same error.
+
+- **BREAKING**: Boxed the forward path of `SmtpMessageSendError::RcptTo`.
+
+  It is `RcptTo { forward_path: Box<SmtpForwardPath<'static>>, error }`: the variant reached 128 bytes with the name of the command in its error.
 
 - **BREAKING**: Changed the STARTTLS upgrade to name the transport host as the certificate's, and the hosts to offer the ALPN protocols the session asks.
 

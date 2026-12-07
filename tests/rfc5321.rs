@@ -11,6 +11,7 @@ use io_free::{buffer::*, io::*, net::*, pump::*};
 use io_smtp::{
     coroutine::*,
     rfc5321::{SmtpEhloDomain, ehlo::*, greeting::*, noop::*, quit::*, rset::*},
+    send::SmtpCommandError,
 };
 
 /// The stream every coroutine of these tests runs on.
@@ -95,20 +96,23 @@ fn ehlo_with_capabilities() {
 #[test]
 fn noop_ok() {
     let response = b"250 OK\r\n";
-    let result: Result<(), SmtpNoopError> = run(smtp_noop(Io::<Smtp>::new(), HANDLE), &[response]);
+    let result: Result<(), SmtpCommandError> =
+        run(smtp_noop(Io::<Smtp>::new(), HANDLE), &[response]);
     assert!(matches!(result, Ok(())));
 }
 
 #[test]
 fn quit_ok() {
     let response = b"221 Bye\r\n";
-    let result: Result<(), SmtpQuitError> = run(smtp_quit(Io::<Smtp>::new(), HANDLE), &[response]);
+    let result: Result<(), SmtpCommandError> =
+        run(smtp_quit(Io::<Smtp>::new(), HANDLE), &[response]);
     assert!(matches!(result, Ok(())));
 }
 
 #[test]
 fn rset_ok() {
     let response = b"250 OK\r\n";
-    let result: Result<(), SmtpRsetError> = run(smtp_rset(Io::<Smtp>::new(), HANDLE), &[response]);
+    let result: Result<(), SmtpCommandError> =
+        run(smtp_rset(Io::<Smtp>::new(), HANDLE), &[response]);
     assert!(matches!(result, Ok(())));
 }

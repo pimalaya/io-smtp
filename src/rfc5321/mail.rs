@@ -51,8 +51,6 @@
 //! output.unwrap();
 //! ```
 
-use core::{error::Error, fmt};
-
 use alloc::{
     string::{String, ToString},
     vec::Vec,
@@ -63,7 +61,7 @@ use log::debug;
 use crate::{
     coroutine::SmtpIo,
     rfc5321::{SmtpParameter, SmtpReplyCode, SmtpReversePath},
-    send::{SmtpCommandSendError, smtp_command_send_owned},
+    send::{SmtpCommandError, smtp_command_reply, smtp_command_send_owned},
 };
 use io_free::{io::Io, net::Handle};
 
@@ -88,46 +86,6 @@ impl<'a> From<SmtpMailCommand<'a>> for Vec<u8> {
     }
 }
 
-/// Failure causes during the SMTP MAIL FROM exchange.
-#[derive(Clone, Debug)]
-pub enum SmtpMailError {
-    /// The server rejected the MAIL FROM command.
-    Rejected {
-        /// The reply code.
-        code: u16,
-        /// The reply text.
-        message: String,
-    },
-    /// The underlying command exchange failed.
-    Send(SmtpCommandSendError),
-}
-
-impl fmt::Display for SmtpMailError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Rejected { code, message } => {
-                write!(f, "SMTP MAIL FROM failed: rejected {code} {message}")
-            }
-            Self::Send(_) => f.write_str("SMTP MAIL FROM failed"),
-        }
-    }
-}
-
-impl Error for SmtpMailError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Send(err) => Some(err),
-            _ => None,
-        }
-    }
-}
-
-impl From<SmtpCommandSendError> for SmtpMailError {
-    fn from(err: SmtpCommandSendError) -> Self {
-        Self::Send(err)
-    }
-}
-
 /// Sends `MAIL FROM:<reverse-path>`, with its ESMTP parameters when
 /// `parameters` is not empty (e.g. `SIZE=`, `BODY=`, DSN).
 pub async fn smtp_mail<V: SmtpIo>(
@@ -135,23 +93,18 @@ pub async fn smtp_mail<V: SmtpIo>(
     handle: Handle,
     reverse_path: &SmtpReversePath<'_>,
     parameters: &[SmtpParameter<'_>],
-) -> Result<(), SmtpMailError> {
+) -> Result<(), SmtpCommandError> {
     let command: Vec<u8> = SmtpMailCommand {
         reverse_path: reverse_path.clone(),
         parameters: parameters.to_vec(),
     }
     .into();
 
-    let response = smtp_command_send_owned(io, handle, command).await?;
+    let reply = smtp_command_send_owned(io, handle, command).await;
+    smtp_command_reply("MAIL FROM", reply, &[SmtpReplyCode::OK])?;
 
-    if response.code == SmtpReplyCode::OK {
-        debug!("mail from accepted");
-        return Ok(());
-    }
-
-    let code = response.code.code();
-    let message = response.message();
-    Err(SmtpMailError::Rejected { code, message })
+    debug!("mail from accepted");
+    Ok(())
 }
 
 #[cfg(test)]
@@ -162,7 +115,7 @@ mod tests {
             script::{HANDLE, Step::*, script},
         },
         rfc5321::{SmtpReversePath, mail::*},
-        send::SmtpCommandSendError,
+        send::{SmtpCommandFailure, SmtpCommandSendError},
     };
     use io_free::io::Io;
 
@@ -187,10 +140,10 @@ mod tests {
         ];
 
         let err = script(smtp_mail(Io::<Smtp>::new(), HANDLE, &path, &[]), &steps).unwrap_err();
-        let SmtpMailError::Rejected { code, message } = err else {
-            panic!("expected SmtpMailError::Rejected, got {err:?}");
+        let SmtpCommandFailure::Rejected { code, message } = &err.failure else {
+            panic!("expected Rejected, got {err:?}");
         };
-        assert_eq!(code, 550);
+        assert_eq!(*code, 550);
         assert_eq!(message, "mailbox unavailable");
     }
 
@@ -201,8 +154,8 @@ mod tests {
 
         let err = script(smtp_mail(Io::<Smtp>::new(), HANDLE, &path, &[]), &steps).unwrap_err();
         assert!(matches!(
-            err,
-            SmtpMailError::Send(SmtpCommandSendError::Eof)
+            err.failure,
+            SmtpCommandFailure::Send(SmtpCommandSendError::Eof)
         ));
     }
 }

@@ -46,9 +46,9 @@ use io_smtp::rfc7677::auth_scram_sha_256::SmtpAuthScramSha256Error;
 use io_smtp::{
     message::SmtpMessageSendError,
     pim::{SmtpPimBackend, SmtpPimConfig, SmtpPimSasl},
-    rfc5321::{SmtpEhloDomain, mail::SmtpMailError},
+    rfc5321::SmtpEhloDomain,
     sasl::auth_plain::SmtpAuthPlainError,
-    send::SmtpCommandSendError,
+    send::{SmtpCommandError, SmtpCommandFailure, SmtpCommandSendError},
     session::{SmtpSessionOpenError, SmtpSessionOpenOptions, SmtpSessionTransport},
 };
 use pimalaya_stream::{net::NetHost, proxy::Proxy, tls::Tls};
@@ -437,9 +437,9 @@ fn a_session_the_server_is_closing_is_not_kept() {
     assert!(
         matches!(
             cause,
-            Some(SmtpMessageSendError::MailFrom(SmtpMailError::Rejected {
-                code: 421,
-                ..
+            Some(SmtpMessageSendError::MailFrom(SmtpCommandError {
+                command: "MAIL FROM",
+                failure: SmtpCommandFailure::Rejected { code: 421, .. },
             }))
         ),
         "{err:?}"

@@ -101,7 +101,10 @@
 //! Smtp domain prefix (SMTP is not versioned). Errors are written by
 //! hand and read "SMTP operation failed: detail"; one wrapping another
 //! error prints its own level only and returns that error as its source.
-//! The client error forwards the error of each command, transparent.
+//! A command with no failure of its own fails with
+//! [`send::SmtpCommandError`], which names it; the others declare their
+//! own error. The client error forwards the error of each command,
+//! transparent.
 //! RFC wire tokens (mechanism names, capability keywords) keep their
 //! exact spelling.
 

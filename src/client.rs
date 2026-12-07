@@ -70,6 +70,7 @@ use crate::{
     },
     rfc7628::auth_oauthbearer::*,
     sasl::{auth_anonymous::*, auth_login::*, auth_plain::*, auth_xoauth2::*},
+    send::{SmtpCommandError, SmtpCommandFailure},
     session::*,
 };
 
@@ -80,32 +81,23 @@ pub use connect::SmtpClientStdConnectOptions;
 /// Errors returned by the client surfaces.
 #[derive(Debug)]
 pub enum SmtpClientError {
+    /// A command failed, one of those with no failure of their own: HELO,
+    /// MAIL FROM, RCPT TO, NOOP, RSET or QUIT.
+    Command(SmtpCommandError),
     /// The greeting coroutine failed.
     Greeting(SmtpGreetingGetError),
     /// The EHLO coroutine failed.
     Ehlo(SmtpEhloError),
-    /// The HELO coroutine failed.
-    Helo(SmtpHeloError),
     /// The STARTTLS coroutine failed.
     StartTls(SmtpStartTlsError),
     /// The AUTH coroutine failed.
     Authenticate(SmtpAuthenticateError),
     /// The session-opening coroutine failed.
     SessionOpen(SmtpSessionOpenError),
-    /// The MAIL FROM coroutine failed.
-    Mail(SmtpMailError),
-    /// The RCPT TO coroutine failed.
-    Rcpt(SmtpRcptError),
     /// The DATA coroutine failed.
     Data(SmtpDataError),
-    /// The NOOP coroutine failed.
-    Noop(SmtpNoopError),
     /// The raw passthrough coroutine failed.
     Raw(SmtpRawError),
-    /// The RSET coroutine failed.
-    Rset(SmtpRsetError),
-    /// The QUIT coroutine failed.
-    Quit(SmtpQuitError),
     /// The composite message send coroutine failed.
     MessageSend(SmtpMessageSendError),
     /// The ALPN protocols were set both in the TLS options and in the
@@ -139,19 +131,14 @@ pub enum SmtpClientError {
 impl fmt::Display for SmtpClientError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Command(err) => fmt::Display::fmt(err, f),
             Self::Greeting(err) => fmt::Display::fmt(err, f),
             Self::Ehlo(err) => fmt::Display::fmt(err, f),
-            Self::Helo(err) => fmt::Display::fmt(err, f),
             Self::StartTls(err) => fmt::Display::fmt(err, f),
             Self::Authenticate(err) => fmt::Display::fmt(err, f),
             Self::SessionOpen(err) => fmt::Display::fmt(err, f),
-            Self::Mail(err) => fmt::Display::fmt(err, f),
-            Self::Rcpt(err) => fmt::Display::fmt(err, f),
             Self::Data(err) => fmt::Display::fmt(err, f),
-            Self::Noop(err) => fmt::Display::fmt(err, f),
             Self::Raw(err) => fmt::Display::fmt(err, f),
-            Self::Rset(err) => fmt::Display::fmt(err, f),
-            Self::Quit(err) => fmt::Display::fmt(err, f),
             Self::MessageSend(err) => fmt::Display::fmt(err, f),
             Self::AlpnConflict { tls, session } => write!(
                 f,
@@ -173,23 +160,24 @@ impl fmt::Display for SmtpClientError {
 impl Error for SmtpClientError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
+            Self::Command(err) => err.source(),
             Self::Greeting(err) => err.source(),
             Self::Ehlo(err) => err.source(),
-            Self::Helo(err) => err.source(),
             Self::StartTls(err) => err.source(),
             Self::Authenticate(err) => err.source(),
             Self::SessionOpen(err) => err.source(),
-            Self::Mail(err) => err.source(),
-            Self::Rcpt(err) => err.source(),
             Self::Data(err) => err.source(),
-            Self::Noop(err) => err.source(),
             Self::Raw(err) => err.source(),
-            Self::Rset(err) => err.source(),
-            Self::Quit(err) => err.source(),
             Self::MessageSend(err) => err.source(),
             Self::Transport(err) => err.source(),
             _ => None,
         }
+    }
+}
+
+impl From<SmtpCommandError> for SmtpClientError {
+    fn from(err: SmtpCommandError) -> Self {
+        Self::Command(err)
     }
 }
 
@@ -202,12 +190,6 @@ impl From<SmtpGreetingGetError> for SmtpClientError {
 impl From<SmtpEhloError> for SmtpClientError {
     fn from(err: SmtpEhloError) -> Self {
         Self::Ehlo(err)
-    }
-}
-
-impl From<SmtpHeloError> for SmtpClientError {
-    fn from(err: SmtpHeloError) -> Self {
-        Self::Helo(err)
     }
 }
 
@@ -229,45 +211,15 @@ impl From<SmtpSessionOpenError> for SmtpClientError {
     }
 }
 
-impl From<SmtpMailError> for SmtpClientError {
-    fn from(err: SmtpMailError) -> Self {
-        Self::Mail(err)
-    }
-}
-
-impl From<SmtpRcptError> for SmtpClientError {
-    fn from(err: SmtpRcptError) -> Self {
-        Self::Rcpt(err)
-    }
-}
-
 impl From<SmtpDataError> for SmtpClientError {
     fn from(err: SmtpDataError) -> Self {
         Self::Data(err)
     }
 }
 
-impl From<SmtpNoopError> for SmtpClientError {
-    fn from(err: SmtpNoopError) -> Self {
-        Self::Noop(err)
-    }
-}
-
 impl From<SmtpRawError> for SmtpClientError {
     fn from(err: SmtpRawError) -> Self {
         Self::Raw(err)
-    }
-}
-
-impl From<SmtpRsetError> for SmtpClientError {
-    fn from(err: SmtpRsetError) -> Self {
-        Self::Rset(err)
-    }
-}
-
-impl From<SmtpQuitError> for SmtpClientError {
-    fn from(err: SmtpQuitError) -> Self {
-        Self::Quit(err)
     }
 }
 
@@ -304,27 +256,27 @@ impl SmtpClientError {
     /// [`SMTP_MAX_REPLY_LEN`]: crate::send::SMTP_MAX_REPLY_LEN
     pub fn is_connection_lost(&self) -> bool {
         match self {
+            Self::Command(err) => command_lost(err),
             Self::Greeting(err) => greeting_lost(err),
             Self::Ehlo(err) => ehlo_lost(err),
-            Self::Helo(SmtpHeloError::Rejected { code, .. }) => *code == CLOSING,
-            Self::Helo(SmtpHeloError::Send(_)) => true,
             Self::StartTls(err) => start_tls_lost(err),
             Self::Authenticate(err) => authenticate_lost(err),
             Self::SessionOpen(err) => session_open_lost(err),
-            Self::Mail(err) => mail_lost(err),
-            Self::Rcpt(err) => rcpt_lost(err),
             Self::Data(err) => data_lost(err),
-            Self::Noop(SmtpNoopError::Rejected { code, .. }) => *code == CLOSING,
-            Self::Noop(SmtpNoopError::Send(_)) => true,
             Self::Raw(SmtpRawError::Send(_)) => true,
-            Self::Rset(SmtpRsetError::Rejected { code, .. }) => *code == CLOSING,
-            Self::Rset(SmtpRsetError::Send(_)) => true,
-            Self::Quit(SmtpQuitError::Rejected { code, .. }) => *code == CLOSING,
-            Self::Quit(SmtpQuitError::Send(_)) => true,
             Self::MessageSend(err) => message_send_lost(err),
             Self::AlpnConflict { .. } | Self::ProfileUnsupported(_) => false,
             Self::Transport(_) | Self::ConnectionLost => true,
         }
+    }
+}
+
+/// Whether a command failure lost the connection: the 421 of a server
+/// closing it, and anything but a refusal read whole.
+fn command_lost(err: &SmtpCommandError) -> bool {
+    match &err.failure {
+        SmtpCommandFailure::Rejected { code, .. } => *code == CLOSING,
+        SmtpCommandFailure::Send(_) => true,
     }
 }
 
@@ -333,7 +285,10 @@ impl SmtpClientError {
 fn greeting_lost(err: &SmtpGreetingGetError) -> bool {
     match err {
         SmtpGreetingGetError::Rejected { code, .. } => *code == CLOSING,
-        _ => true,
+        SmtpGreetingGetError::Eof
+        | SmtpGreetingGetError::TooLarge(_)
+        | SmtpGreetingGetError::ParseResponse(_)
+        | SmtpGreetingGetError::Net(_) => true,
     }
 }
 
@@ -342,7 +297,10 @@ fn greeting_lost(err: &SmtpGreetingGetError) -> bool {
 fn ehlo_lost(err: &SmtpEhloError) -> bool {
     match err {
         SmtpEhloError::Rejected { code, .. } => *code == CLOSING,
-        _ => true,
+        SmtpEhloError::Eof
+        | SmtpEhloError::TooLarge(_)
+        | SmtpEhloError::ParseResponse(_)
+        | SmtpEhloError::Net(_) => true,
     }
 }
 
@@ -352,24 +310,6 @@ fn start_tls_lost(err: &SmtpStartTlsError) -> bool {
     match err {
         SmtpStartTlsError::Rejected { code, .. } => *code == CLOSING,
         SmtpStartTlsError::Injection | SmtpStartTlsError::Send(_) => true,
-    }
-}
-
-/// Whether a MAIL FROM failure lost the connection: the 421 of a server
-/// closing it, and anything but a refusal read whole.
-fn mail_lost(err: &SmtpMailError) -> bool {
-    match err {
-        SmtpMailError::Rejected { code, .. } => *code == CLOSING,
-        SmtpMailError::Send(_) => true,
-    }
-}
-
-/// Whether a RCPT TO failure lost the connection: the 421 of a server
-/// closing it, and anything but a refusal read whole.
-fn rcpt_lost(err: &SmtpRcptError) -> bool {
-    match err {
-        SmtpRcptError::Rejected { code, .. } => *code == CLOSING,
-        SmtpRcptError::Send(_) => true,
     }
 }
 
@@ -388,8 +328,8 @@ fn data_lost(err: &SmtpDataError) -> bool {
 /// Whether a message send lost the connection, step by step.
 fn message_send_lost(err: &SmtpMessageSendError) -> bool {
     match err {
-        SmtpMessageSendError::MailFrom(err) => mail_lost(err),
-        SmtpMessageSendError::RcptTo { error, .. } => rcpt_lost(error),
+        SmtpMessageSendError::MailFrom(err) => command_lost(err),
+        SmtpMessageSendError::RcptTo { error, .. } => command_lost(error),
         SmtpMessageSendError::NoRecipient(_) => false,
         SmtpMessageSendError::Data(err) => data_lost(err),
         SmtpMessageSendError::ResetFailed { .. } => true,
@@ -457,7 +397,7 @@ macro_rules! smtp_auth_lost {
                         $(Self::$refusal { code, .. })|+ => *code == CLOSING,
                         $(Self::$success => false,)?
                         Self::Ehlo(err) => ehlo_lost(err),
-                        _ => true,
+                        Self::Challenge(_) | Self::Mechanism(_) | Self::Send(_) => true,
                     }
                 }
             }
@@ -893,16 +833,22 @@ impl fmt::Debug for SmtpClientStd {
 
 #[cfg(test)]
 mod tests {
-    use core::future::Future;
+    use core::{error::Error, future::Future};
 
-    use alloc::{string::String, vec};
+    use alloc::{
+        format,
+        string::{String, ToString},
+        vec,
+        vec::Vec,
+    };
 
+    use io_free::net::NetError;
     use io_sasl::{mechanism::Sasl, rfc4616::plain::SaslPlainCreds};
 
     use crate::{
         client::*,
-        coroutine::script::{Scripted, Step::*},
-        rfc5321::{SmtpEhloDomain, SmtpForwardPath, SmtpMailbox, SmtpReversePath},
+        coroutine::script::{Scripted, Step, Step::*},
+        rfc5321::{SmtpDomain, SmtpEhloDomain, SmtpForwardPath, SmtpMailbox, SmtpReversePath},
     };
 
     impl SmtpClient for Scripted<'_> {
@@ -964,5 +910,123 @@ mod tests {
         client.finish();
 
         assert!(err.is_connection_lost(), "{err:?}");
+    }
+
+    /// Every command with no failure of its own, alone then as a step of
+    /// a message send, each refused with a 550, closed with a 421, then
+    /// failing on its read: the failure names its command, says each
+    /// level of its chain once, and loses the connection on the 421 and on
+    /// the failed read only.
+    #[test]
+    fn a_failed_command_names_itself_and_says_each_level_once() {
+        const COMMANDS: [&str; 7] = [
+            "HELO",
+            "MAIL FROM",
+            "RCPT TO",
+            "NOOP",
+            "RSET",
+            "QUIT",
+            "MAIL FROM",
+        ];
+
+        let from = || SmtpReversePath::SmtpMailbox(SmtpMailbox::try_from("a@x").unwrap());
+        let to = || SmtpForwardPath(SmtpMailbox::try_from("c@x").unwrap());
+
+        let chain = |err: &SmtpClientError| {
+            let mut chain = Vec::new();
+            let mut level: Option<&dyn Error> = Some(err);
+
+            while let Some(err) = level {
+                chain.push(err.to_string());
+                level = err.source();
+            }
+
+            chain
+        };
+
+        let fail = |answer: Step<'static>| {
+            let steps = [
+                Write(b"HELO example.com\r\n"),
+                answer.clone(),
+                Write(b"MAIL FROM:<a@x>\r\n"),
+                answer.clone(),
+                Write(b"RCPT TO:<c@x>\r\n"),
+                answer.clone(),
+                Write(b"NOOP\r\n"),
+                answer.clone(),
+                Write(b"RSET\r\n"),
+                answer.clone(),
+                Write(b"QUIT\r\n"),
+                answer.clone(),
+                Write(b"MAIL FROM:<a@x>\r\n"),
+                answer,
+            ];
+            let mut client = Scripted::new(&steps);
+            let domain = SmtpDomain::try_from("example.com").unwrap();
+            let send = Default::default();
+
+            let errs = [
+                client.helo(domain).unwrap_err(),
+                client.mail(from(), Vec::new()).unwrap_err(),
+                client.rcpt(to(), Vec::new()).unwrap_err(),
+                client.noop().unwrap_err(),
+                client.rset().unwrap_err(),
+                client.quit().unwrap_err(),
+                client
+                    .message_send(from(), vec![to()], b"\r\nbody\r\n", send)
+                    .unwrap_err(),
+            ];
+            client.finish();
+
+            errs
+        };
+
+        let cases: [(Step<'static>, &[&str], bool); 3] = [
+            (Read(b"550 no\r\n"), &[": rejected 550 no"], false),
+            (Read(b"421 closing\r\n"), &[": rejected 421 closing"], true),
+            (
+                Fail(NetError::TimedOut),
+                &["", "SMTP command failed", "Network request timed out"],
+                true,
+            ),
+        ];
+
+        for (answer, levels, lost) in cases {
+            let levels_of = |command: &str| {
+                let mut expected = vec![format!("SMTP {command} failed{}", levels[0])];
+                expected.extend(levels[1..].iter().map(ToString::to_string));
+                expected
+            };
+
+            for (err, command) in fail(answer.clone()).iter().zip(COMMANDS) {
+                assert_eq!(chain(err), levels_of(command));
+                assert_eq!(err.is_connection_lost(), lost, "{err:?}");
+            }
+
+            let mut steps = vec![
+                Write(b"MAIL FROM:<a@x>\r\n"),
+                Read(b"250 OK\r\n"),
+                Write(b"RCPT TO:<c@x>\r\n"),
+                answer,
+            ];
+
+            if !lost {
+                steps.push(Write(b"RSET\r\n"));
+                steps.push(Read(b"250 OK\r\n"));
+            }
+
+            let mut client = Scripted::new(&steps);
+            let send = Default::default();
+            let err = client
+                .message_send(from(), vec![to()], b"\r\nbody\r\n", send)
+                .unwrap_err();
+            client.finish();
+
+            let mut expected = vec![String::from("Recipient <c@x>")];
+            expected.extend(levels_of("RCPT TO"));
+
+            assert_eq!(chain(&err), expected);
+            assert_eq!(err.is_connection_lost(), lost, "{err:?}");
+        }
     }
 }

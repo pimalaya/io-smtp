@@ -79,12 +79,12 @@ use crate::{
     rfc5321::{
         SmtpForwardPath, SmtpParameter, SmtpReversePath,
         data::{SmtpDataError, smtp_data},
-        mail::{SmtpMailError, smtp_mail},
-        rcpt::{SmtpRcptError, smtp_rcpt},
-        rset::{SmtpRsetError, smtp_rset},
+        mail::smtp_mail,
+        rcpt::smtp_rcpt,
+        rset::smtp_rset,
     },
     scan::position,
-    send::SmtpCommandSendError,
+    send::{SmtpCommandError, SmtpCommandFailure, SmtpCommandSendError},
 };
 use io_free::{io::Io, net::Handle};
 
@@ -106,13 +106,14 @@ pub(crate) const CLOSING: u16 = 421;
 #[derive(Debug)]
 pub enum SmtpMessageSendError {
     /// The MAIL FROM step failed.
-    MailFrom(SmtpMailError),
+    MailFrom(SmtpCommandError),
     /// A RCPT TO step failed.
     RcptTo {
-        /// The forward path of the recipient.
-        forward_path: SmtpForwardPath<'static>,
+        /// The forward path of the recipient, boxed to keep the error
+        /// small.
+        forward_path: Box<SmtpForwardPath<'static>>,
         /// What the step failed with.
-        error: SmtpRcptError,
+        error: SmtpCommandError,
     },
     /// The server refused every recipient, leaving none to send to.
     NoRecipient(Vec<SmtpMessageSendRefusal>),
@@ -151,12 +152,6 @@ impl Error for SmtpMessageSendError {
             Self::Data(err) => err.source(),
             Self::ResetFailed { cause, .. } => Some(cause),
         }
-    }
-}
-
-impl From<SmtpMailError> for SmtpMessageSendError {
-    fn from(err: SmtpMailError) -> Self {
-        Self::MailFrom(err)
     }
 }
 
@@ -221,7 +216,8 @@ pub async fn smtp_message_send<V: SmtpIo>(
         false => strip_bcc(message),
     };
 
-    smtp_mail(io, handle, reverse_path, &options.mail_parameters).await?;
+    let mail = smtp_mail(io, handle, reverse_path, &options.mail_parameters).await;
+    mail.map_err(SmtpMessageSendError::MailFrom)?;
 
     let mut accepted = false;
     let mut refused = Vec::new();
@@ -237,13 +233,13 @@ pub async fn smtp_message_send<V: SmtpIo>(
 
         let forward_path = forward_path.clone().into_static();
 
-        let reset = match error {
-            SmtpRcptError::Rejected { code, .. } => code != CLOSING,
-            SmtpRcptError::Send(_) => false,
+        let reset = match &error.failure {
+            SmtpCommandFailure::Rejected { code, .. } => *code != CLOSING,
+            SmtpCommandFailure::Send(_) => false,
         };
 
-        match error {
-            SmtpRcptError::Rejected { code, message }
+        match error.failure {
+            SmtpCommandFailure::Rejected { code, message }
                 if reset && options.skip_refused_recipients =>
             {
                 debug!("rcpt to refused, skipped");
@@ -254,9 +250,9 @@ pub async fn smtp_message_send<V: SmtpIo>(
                     message,
                 });
             }
-            error => {
+            _ => {
                 let error = SmtpMessageSendError::RcptTo {
-                    forward_path,
+                    forward_path: Box::new(forward_path),
                     error,
                 };
 
@@ -301,12 +297,14 @@ async fn abort<V: SmtpIo>(
 
     debug!("rset after: {error}");
 
-    match smtp_rset(io, handle).await {
-        Err(SmtpRsetError::Send(cause)) => SmtpMessageSendError::ResetFailed {
+    let rset = smtp_rset(io, handle).await;
+
+    match rset.map_err(|err| err.failure) {
+        Err(SmtpCommandFailure::Send(cause)) => SmtpMessageSendError::ResetFailed {
             failure: Box::new(error),
             cause,
         },
-        Ok(()) | Err(SmtpRsetError::Rejected { .. }) => error,
+        Ok(()) | Err(SmtpCommandFailure::Rejected { .. }) => error,
     }
 }
 
@@ -563,12 +561,13 @@ mod tests {
             panic!("expected SmtpMessageSendError::RcptTo, got {result:?}");
         };
 
-        let SmtpRcptError::Rejected { code, message } = error else {
-            panic!("expected SmtpRcptError::Rejected, got {error:?}");
+        let SmtpCommandFailure::Rejected { code, message } = &error.failure else {
+            panic!("expected Rejected, got {error:?}");
         };
 
-        assert_eq!(forward_path, path("d@x"));
-        assert_eq!(code, 550);
+        assert_eq!(*forward_path, path("d@x"));
+        assert_eq!(error.command, "RCPT TO");
+        assert_eq!(*code, 550);
         assert_eq!(message, "5.1.1 User unknown");
 
         let commands: [&[u8]; 4] = [

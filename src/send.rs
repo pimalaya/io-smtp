@@ -1,6 +1,10 @@
 //! Base coroutine that every higher-level SMTP coroutine delegates
 //! to: writes a command, reads the reply in the host's buffer up to its
 //! last line, and feeds it through [`SmtpResponse::parse`].
+//!
+//! A command with no failure of its own (HELO, MAIL FROM, RCPT TO, NOOP,
+//! RSET, QUIT) fails with [`SmtpCommandError`], which names it and holds
+//! either the reply that refused it, or the exchange that failed.
 
 use core::{error::Error, fmt};
 
@@ -11,7 +15,7 @@ use log::{debug, trace};
 
 use crate::{
     coroutine::SmtpIo,
-    rfc5321::SmtpResponse,
+    rfc5321::{SmtpReplyCode, SmtpResponse},
     utils::{escape_byte_string, parsers::format_rich_errors},
 };
 use io_free::{
@@ -77,6 +81,55 @@ impl SmtpCommandSendError {
     }
 }
 
+/// The failure of a command: which one, and how it failed.
+///
+/// It is the error of every command with no failure of its own, and what
+/// a message send holds for its MAIL FROM and RCPT TO steps.
+#[derive(Clone, Debug)]
+pub struct SmtpCommandError {
+    /// The command as its failure names it, such as `MAIL FROM`: a label
+    /// for the message, not a key to match on.
+    pub command: &'static str,
+    /// How the command failed.
+    pub failure: SmtpCommandFailure,
+}
+
+impl fmt::Display for SmtpCommandError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let command = self.command;
+
+        match &self.failure {
+            SmtpCommandFailure::Rejected { code, message } => {
+                write!(f, "SMTP {command} failed: rejected {code} {message}")
+            }
+            SmtpCommandFailure::Send(_) => write!(f, "SMTP {command} failed"),
+        }
+    }
+}
+
+impl Error for SmtpCommandError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match &self.failure {
+            SmtpCommandFailure::Rejected { .. } => None,
+            SmtpCommandFailure::Send(err) => Some(err),
+        }
+    }
+}
+
+/// How a command fails.
+#[derive(Clone, Debug)]
+pub enum SmtpCommandFailure {
+    /// The server rejected the command.
+    Rejected {
+        /// The reply code.
+        code: u16,
+        /// The reply text.
+        message: String,
+    },
+    /// The underlying command exchange failed.
+    Send(SmtpCommandSendError),
+}
+
 /// Writes one SMTP command, given as pieces, and parses its reply.
 pub async fn smtp_command_send<V: SmtpIo>(
     io: Io<V>,
@@ -96,6 +149,26 @@ pub(crate) async fn smtp_command_send_owned<V: SmtpIo>(
 ) -> Result<SmtpResponse<'static>, SmtpCommandSendError> {
     io.write_owned(handle, command).await?;
     reply_read(io, handle).await
+}
+
+/// The reply of `command` when its code is one of `accepted`, the failure
+/// of the command otherwise: its exchange that failed, or its rejection.
+pub(crate) fn smtp_command_reply(
+    command: &'static str,
+    reply: Result<SmtpResponse<'static>, SmtpCommandSendError>,
+    accepted: &[SmtpReplyCode],
+) -> Result<SmtpResponse<'static>, SmtpCommandError> {
+    let failed = |failure| SmtpCommandError { command, failure };
+
+    let reply = reply.map_err(|err| failed(SmtpCommandFailure::Send(err)))?;
+
+    if accepted.contains(&reply.code) {
+        return Ok(reply);
+    }
+
+    let code = reply.code.code();
+    let message = reply.message();
+    Err(failed(SmtpCommandFailure::Rejected { code, message }))
 }
 
 /// Reads and parses the reply of the command just sent.
