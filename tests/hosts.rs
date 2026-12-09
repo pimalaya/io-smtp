@@ -19,7 +19,10 @@ use std::{
 
 use io_free::{
     buffer::ReadBuffer,
-    net::{Handle, NetClose, NetConnect, NetError, NetOutput, NetRead, NetTlsUpgrade, NetYield},
+    net::{
+        Handle, NetClose, NetError, NetOutput, NetRead, NetYield, connect::NetConnect,
+        tls::NetTlsUpgrade,
+    },
     pump::{Pump, PumpState},
 };
 use io_smtp::{
@@ -261,8 +264,8 @@ impl SmtpClientAsync for SmtpClientTokio {
                         request: ask,
                         mut answer,
                     } => match ask {
-                        SmtpYield::Net(NetYield::Read((handle, _))) => {
-                            let spare = match answer.spare(handle) {
+                        SmtpYield::Net(NetYield::Read(params)) => {
+                            let spare = match answer.spare(params.handle) {
                                 Ok(spare) => spare,
                                 Err(err) => {
                                     answer.fail::<NetRead>(err.into());
@@ -271,12 +274,12 @@ impl SmtpClientAsync for SmtpClientTokio {
                             };
 
                             match self.stream.read(spare).await {
-                                Ok(n) => answer.filled(handle, n),
+                                Ok(n) => answer.filled(params.handle, n),
                                 Err(err) => answer.fail::<NetRead>(NetError::failed(err)),
                             }
                         }
-                        SmtpYield::Net(NetYield::Write((_, bytes))) => {
-                            let written = self.stream.write_all(&bytes).await;
+                        SmtpYield::Net(NetYield::Write(params)) => {
+                            let written = self.stream.write_all(&params.bytes).await;
                             answer.reply(SmtpOutput::Net(NetOutput::Write(
                                 written.map_err(NetError::failed),
                             )));
@@ -418,15 +421,15 @@ impl Tracked {
                     request: ask,
                     mut answer,
                 } => match ask {
-                    SmtpYield::Net(NetYield::Read((handle, _))) => {
-                        self.asked.push(handle);
+                    SmtpYield::Net(NetYield::Read(params)) => {
+                        self.asked.push(params.handle);
                         let reply = b"250 ok\r\n";
-                        let spare = answer.spare(handle).unwrap();
+                        let spare = answer.spare(params.handle).unwrap();
                         spare[..reply.len()].copy_from_slice(reply);
-                        answer.filled(handle, reply.len());
+                        answer.filled(params.handle, reply.len());
                     }
-                    SmtpYield::Net(NetYield::Write((handle, _))) => {
-                        self.asked.push(handle);
+                    SmtpYield::Net(NetYield::Write(params)) => {
+                        self.asked.push(params.handle);
                         answer.reply(SmtpOutput::Net(NetOutput::Write(Ok(()))));
                     }
                     SmtpYield::Net(NetYield::Connect(_)) => {
@@ -609,7 +612,7 @@ fn conflicting_alpn_lists_fail_before_connecting() {
 /// none passes for a byte read over TLS.
 #[test]
 fn starttls_plaintext_blocks_the_upgrade_after_it() {
-    use io_free::net::TlsUpgradeUnread;
+    use io_free::net::tls::TlsUpgradeUnread;
     use io_smtp::{
         client::IO, rfc3207::starttls::smtp_start_tls, session::error::SmtpSessionOpenError,
     };
@@ -1037,7 +1040,7 @@ mod connect {
     /// Session options naming another fail the connect before any socket.
     #[test]
     fn a_profile_other_than_the_default_fails_the_connect_unopened() {
-        use io_free::net::NetProfile;
+        use io_free::net::connect::NetProfile;
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();

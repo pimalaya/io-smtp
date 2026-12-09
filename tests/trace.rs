@@ -73,11 +73,11 @@ fn traced<F: Future>(coroutine: F, reply: &[u8], piece: usize) -> String {
                 SmtpYield::Net(NetYield::Write(_)) => {
                     answer.reply(SmtpOutput::Net(NetOutput::Write(Ok(()))))
                 }
-                SmtpYield::Net(NetYield::Read((handle, _))) => {
+                SmtpYield::Net(NetYield::Read(params)) => {
                     let n = piece.min(rest.len());
-                    answer.spare(handle).unwrap()[..n].copy_from_slice(&rest[..n]);
+                    answer.spare(params.handle).unwrap()[..n].copy_from_slice(&rest[..n]);
                     rest = &rest[n..];
-                    answer.filled(handle, n);
+                    answer.filled(params.handle, n);
                 }
                 _ => unreachable!("reads and writes only"),
             },

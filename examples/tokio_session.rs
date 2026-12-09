@@ -15,7 +15,11 @@
 
 use std::{borrow::Cow, env, error::Error, io, pin::pin, sync::Arc};
 
-use io_free::{buffer::*, net::*, pump::*};
+use io_free::{
+    buffer::*,
+    net::{connect::*, tls::*, *},
+    pump::*,
+};
 use io_sasl::{mechanism::Sasl, rfc4616::plain::SaslPlainCreds};
 use io_smtp::{
     client::{HANDLE, IO, SmtpClientAsync, error::SmtpClientError},
@@ -141,23 +145,24 @@ impl SmtpClientTokio {
                         stream = Some(TokioStream::Unix(sock));
                         answer.reply(SmtpOutput::Net(NetOutput::Connect(Ok(HANDLE))));
                     }
-                    SmtpYield::Net(NetYield::TlsUpgrade((_, host, alpn))) => {
+                    SmtpYield::Net(NetYield::TlsUpgrade(params)) => {
                         let mut config = config.clone();
-                        config.alpn_protocols = alpn.into_iter().map(String::into_bytes).collect();
+                        config.alpn_protocols =
+                            params.alpn.into_iter().map(String::into_bytes).collect();
                         let connector = TlsConnector::from(Arc::new(config));
                         let plain = stream.take().ok_or_else(missing)?;
-                        stream = Some(plain.upgrade_tls(&connector, host).await?);
+                        stream = Some(plain.upgrade_tls(&connector, params.host).await?);
                         answer.reply(SmtpOutput::Net(NetOutput::TlsUpgrade(Ok(()))));
                     }
-                    SmtpYield::Net(NetYield::Read((handle, _))) => {
+                    SmtpYield::Net(NetYield::Read(params)) => {
                         let stream = stream.as_mut().ok_or_else(missing)?;
-                        let n = stream.read(answer.spare(handle)?).await?;
-                        answer.filled(handle, n);
+                        let n = stream.read(answer.spare(params.handle)?).await?;
+                        answer.filled(params.handle, n);
                     }
-                    SmtpYield::Net(NetYield::Write((_, bytes))) => {
+                    SmtpYield::Net(NetYield::Write(params)) => {
                         let stream = stream.as_mut().ok_or_else(missing)?;
 
-                        stream.write_all(&bytes).await?;
+                        stream.write_all(&params.bytes).await?;
 
                         answer.reply(SmtpOutput::Net(NetOutput::Write(Ok(()))));
                     }
@@ -169,6 +174,8 @@ impl SmtpClientTokio {
                 PumpState::Complete(output) => break output,
             }
         };
+
+        drop(pump);
 
         let (_, data) = output?;
         let stream = stream.ok_or_else(missing)?;
@@ -201,8 +208,8 @@ impl SmtpClientAsync for SmtpClientTokio {
                         request: ask,
                         mut answer,
                     } => match ask {
-                        SmtpYield::Net(NetYield::Read((handle, _))) => {
-                            let spare = match answer.spare(handle) {
+                        SmtpYield::Net(NetYield::Read(params)) => {
+                            let spare = match answer.spare(params.handle) {
                                 Ok(spare) => spare,
                                 Err(err) => {
                                     answer.fail::<NetRead>(err.into());
@@ -211,12 +218,12 @@ impl SmtpClientAsync for SmtpClientTokio {
                             };
 
                             match self.stream.read(spare).await {
-                                Ok(n) => answer.filled(handle, n),
+                                Ok(n) => answer.filled(params.handle, n),
                                 Err(err) => answer.fail::<NetRead>(NetError::failed(err)),
                             }
                         }
-                        SmtpYield::Net(NetYield::Write((_, bytes))) => {
-                            let written = self.stream.write_all(&bytes).await;
+                        SmtpYield::Net(NetYield::Write(params)) => {
+                            let written = self.stream.write_all(&params.bytes).await;
                             answer.reply(SmtpOutput::Net(NetOutput::Write(
                                 written.map_err(NetError::failed),
                             )));

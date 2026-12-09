@@ -30,10 +30,10 @@
 //!     match pump.resume() {
 //!         PumpState::Yielded { request: ask, mut answer } => {
 //!             match ask {
-//!                 SmtpYield::Net(NetYield::Read((handle, _))) => {
-//!                     let spare = answer.spare(handle).unwrap();
+//!                 SmtpYield::Net(NetYield::Read(params)) => {
+//!                     let spare = answer.spare(params.handle).unwrap();
 //!                     let n = stream.read(spare).unwrap();
-//!                     answer.filled(handle, n);
+//!                     answer.filled(params.handle, n);
 //!                 }
 //!                 _ => unreachable!("the greeting only reads"),
 //!             }

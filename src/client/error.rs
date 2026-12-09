@@ -7,7 +7,7 @@ use core::{error::Error, fmt};
 
 use alloc::{boxed::Box, string::String, vec::Vec};
 
-use io_free::net::NetProfile;
+use io_free::net::connect::NetProfile;
 
 #[cfg(feature = "scram")]
 use crate::rfc7677::auth_scram_sha_256::*;

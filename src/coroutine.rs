@@ -66,7 +66,7 @@
 //! the layer adds a pump and copies each read into its buffer.
 
 use io_free::{
-    net::{NetConnect, NetRead, NetTlsUpgrade, NetWrite},
+    net::{NetRead, NetWrite, connect::NetConnect, tls::NetTlsUpgrade},
     vocab,
     vocab::Yields,
 };

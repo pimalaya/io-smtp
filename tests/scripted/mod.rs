@@ -16,8 +16,9 @@ use std::{collections::VecDeque, io};
 use io_free::{
     buffer::{HostBuffers, ReadBuffer},
     net::{
-        Handle, NetClose, NetConnect, NetConnectTo, NetEndpoint, NetError, NetOutput, NetProfile,
-        NetRead, NetTlsUpgrade, NetWrite, NetYield,
+        Handle, NetClose, NetError, NetOutput, NetRead, NetWrite, NetYield,
+        connect::{NetConnect, NetConnectTo, NetEndpoint, NetProfile},
+        tls::NetTlsUpgrade,
     },
     pump::{Pump, PumpState},
 };
@@ -110,12 +111,12 @@ impl<'a> Scripted<'a> {
                 (NetYield::TlsUpgrade(_), Some(Step::Fail(err))) => {
                     answer.fail::<NetTlsUpgrade>(err)
                 }
-                (NetYield::Write((_, written)), Some(Step::Write(expected))) => {
-                    assert_eq!(escape(&written), escape(expected), "unexpected write");
+                (NetYield::Write(params), Some(Step::Write(expected))) => {
+                    assert_eq!(escape(&params.bytes), escape(expected), "unexpected write");
                     answer.reply(SmtpOutput::Net(NetOutput::Write(Ok(()))));
                 }
-                (NetYield::Read((handle, _)), Some(Step::Read(bytes))) => {
-                    let spare = answer.spare(handle).expect("read buffer full");
+                (NetYield::Read(params), Some(Step::Read(bytes))) => {
+                    let spare = answer.spare(params.handle).expect("read buffer full");
                     let n = bytes.len().min(spare.len());
                     spare[..n].copy_from_slice(&bytes[..n]);
 
@@ -123,15 +124,15 @@ impl<'a> Scripted<'a> {
                         *carry = Some(&bytes[n..]);
                     }
 
-                    answer.filled(handle, n);
+                    answer.filled(params.handle, n);
                 }
-                (NetYield::Read((handle, _)), Some(Step::ReadForever(bytes))) => {
+                (NetYield::Read(params), Some(Step::ReadForever(bytes))) => {
                     *forever = Some(bytes);
 
-                    let spare = answer.spare(handle).expect("read buffer full");
+                    let spare = answer.spare(params.handle).expect("read buffer full");
                     let n = bytes.len().min(spare.len());
                     spare[..n].copy_from_slice(&bytes[..n]);
-                    answer.filled(handle, n);
+                    answer.filled(params.handle, n);
                 }
                 (
                     NetYield::Connect(NetConnectTo { endpoint, profile }),
@@ -149,9 +150,9 @@ impl<'a> Scripted<'a> {
                     assert_eq!(endpoint, expected, "unexpected endpoint");
                     answer.reply(SmtpOutput::Net(NetOutput::Connect(Ok(HANDLE))));
                 }
-                (NetYield::TlsUpgrade((_, host, alpn)), Some(Step::TlsUpgrade(name, offered))) => {
-                    assert_eq!(host, name, "unexpected certificate host");
-                    assert_eq!(alpn, offered, "unexpected ALPN protocols");
+                (NetYield::TlsUpgrade(params), Some(Step::TlsUpgrade(name, offered))) => {
+                    assert_eq!(params.host, name, "unexpected certificate host");
+                    assert_eq!(params.alpn, offered, "unexpected ALPN protocols");
                     answer.reply(SmtpOutput::Net(NetOutput::TlsUpgrade(Ok(()))));
                 }
                 (ask, step) => panic!("expected {step:?}, got {}", describe(ask)),
@@ -215,11 +216,11 @@ impl SmtpClient for Replies {
                     request: SmtpYield::Net(ask),
                     mut answer,
                 } => match ask {
-                    NetYield::Read((handle, _)) => match self.replies.pop_front() {
+                    NetYield::Read(params) => match self.replies.pop_front() {
                         Some(reply) => {
-                            let spare = answer.spare(handle).unwrap();
+                            let spare = answer.spare(params.handle).unwrap();
                             spare[..reply.len()].copy_from_slice(&reply);
-                            answer.filled(handle, reply.len());
+                            answer.filled(params.handle, reply.len());
                         }
                         None => {
                             let reset =
@@ -256,10 +257,12 @@ pub fn run<F: Future>(coroutine: F, steps: &[Step<'_>]) -> Run<F::Output> {
 
 fn describe(ask: NetYield) -> String {
     match ask {
-        NetYield::Write((_, bytes)) => format!("Write({:?})", escape(&bytes)),
+        NetYield::Write(params) => format!("Write({:?})", escape(&params.bytes)),
         NetYield::Read(_) => String::from("Read"),
         NetYield::Connect(connect) => format!("Connect({connect:?})"),
-        NetYield::TlsUpgrade((_, host, alpn)) => format!("TlsUpgrade({host:?}, {alpn:?})"),
+        NetYield::TlsUpgrade(params) => {
+            format!("TlsUpgrade({:?}, {:?})", params.host, params.alpn)
+        }
         NetYield::Close(handle) => format!("Close({handle:?})"),
     }
 }

@@ -26,7 +26,7 @@
 //! use io_free::{
 //!     buffer::ReadBuffer,
 //!     io::Io,
-//!     net::{Handle, NetConnectTo, NetEndpoint, NetOutput, NetYield},
+//!     net::{Handle, NetOutput, NetYield, connect::NetEndpoint},
 //!     pump::{Pump, PumpState},
 //! };
 //!
@@ -54,8 +54,7 @@
 //!         PumpState::Yielded { request: ask, mut answer } => {
 //!             match ask {
 //!                 SmtpYield::Net(NetYield::Connect(connect)) => {
-//!                     let NetConnectTo { endpoint, .. } = connect;
-//!                     let NetEndpoint::Tcp { host, port } = endpoint else {
+//!                     let NetEndpoint::Tcp { host, port } = connect.endpoint else {
 //!                         unreachable!("plain TCP");
 //!                     };
 //!
@@ -64,14 +63,14 @@
 //!                     let connected = NetOutput::Connect(Ok(Handle(0)));
 //!                     answer.reply(SmtpOutput::Net(connected));
 //!                 }
-//!                 SmtpYield::Net(NetYield::Write((_, bytes))) => {
-//!                     stream.as_mut().unwrap().write_all(&bytes).unwrap();
+//!                 SmtpYield::Net(NetYield::Write(params)) => {
+//!                     stream.as_mut().unwrap().write_all(&params.bytes).unwrap();
 //!                     answer.reply(SmtpOutput::Net(NetOutput::Write(Ok(()))));
 //!                 }
-//!                 SmtpYield::Net(NetYield::Read((handle, _))) => {
-//!                     let spare = answer.spare(handle).unwrap();
+//!                 SmtpYield::Net(NetYield::Read(params)) => {
+//!                     let spare = answer.spare(params.handle).unwrap();
 //!                     let n = stream.as_mut().unwrap().read(spare).unwrap();
-//!                     answer.filled(handle, n);
+//!                     answer.filled(params.handle, n);
 //!                 }
 //!                 _ => unreachable!("plain TCP without STARTTLS"),
 //!             }
@@ -91,7 +90,10 @@ use alloc::{borrow::Cow, string::String, vec::Vec};
 
 use io_free::{
     io::Io,
-    net::{Handle, NetEndpoint, NetProfile},
+    net::{
+        Handle,
+        connect::{NetEndpoint, NetProfile},
+    },
 };
 use io_sasl::mechanism::Sasl;
 #[cfg(feature = "scram")]

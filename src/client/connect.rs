@@ -6,7 +6,7 @@
 
 use core::{future::Future, time::Duration};
 
-use io_free::net::{Handle, NetProfile};
+use io_free::net::{Handle, connect::NetProfile};
 use io_sasl::mechanism::Sasl;
 #[cfg(feature = "scram")]
 use io_sasl::rfc5802::SaslScramCreds;

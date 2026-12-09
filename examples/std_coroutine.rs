@@ -45,12 +45,12 @@ fn main() -> Result<(), Box<dyn Error>> {
                 request: ask,
                 mut answer,
             } => match ask {
-                SmtpYield::Net(NetYield::Read((handle, _))) => {
-                    let n = stream.read(answer.spare(handle)?)?;
-                    answer.filled(handle, n);
+                SmtpYield::Net(NetYield::Read(params)) => {
+                    let n = stream.read(answer.spare(params.handle)?)?;
+                    answer.filled(params.handle, n);
                 }
-                SmtpYield::Net(NetYield::Write((_, bytes))) => {
-                    stream.write_all(&bytes)?;
+                SmtpYield::Net(NetYield::Write(params)) => {
+                    stream.write_all(&params.bytes)?;
                     stream.flush()?;
 
                     answer.reply(SmtpOutput::Net(NetOutput::Write(Ok(()))));

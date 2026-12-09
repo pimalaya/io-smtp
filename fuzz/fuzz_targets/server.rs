@@ -97,8 +97,8 @@ fuzz_target!(|input: Input| {
             };
 
             match request {
-                SmtpServerYield::Read((handle, _)) => {
-                    let unread = answer.buffers().view(handle).data().len();
+                SmtpServerYield::Read(params) => {
+                    let unread = answer.buffers().view(params.handle).data().len();
                     assert!(
                         unread < SMTP_SERVER_MAX_AUTH_LINE_LEN,
                         "{unread} bytes held"
@@ -109,7 +109,7 @@ fuzz_target!(|input: Input| {
                         .or_else(|| reads.next())
                         .expect("a session past the end of its stream");
 
-                    let spare = answer.spare(handle).expect("read buffer full");
+                    let spare = answer.spare(params.handle).expect("read buffer full");
                     let n = bytes.len().min(spare.len());
                     spare[..n].copy_from_slice(&bytes[..n]);
 
@@ -117,14 +117,14 @@ fuzz_target!(|input: Input| {
                         carry = Some(&bytes[n..]);
                     }
 
-                    answer.filled(handle, n);
+                    answer.filled(params.handle, n);
                 }
-                SmtpServerYield::Write((_, bytes)) => {
-                    output.extend(bytes);
+                SmtpServerYield::Write(params) => {
+                    output.extend(params.bytes);
                     answer.reply(SmtpServerOutput::Write(Ok(())));
                 }
-                SmtpServerYield::TlsUpgrade(_) => {
-                    answer.reply(SmtpServerOutput::TlsUpgrade(Ok(())));
+                SmtpServerYield::TlsAccept(_) => {
+                    answer.reply(SmtpServerOutput::TlsAccept(Ok(())));
                 }
                 SmtpServerYield::CredentialsVerify(_) => {
                     answer.reply(SmtpServerOutput::CredentialsVerify(single));

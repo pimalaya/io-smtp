@@ -22,7 +22,7 @@ use base64_codec::codec::Base64Codec;
 use bounded_static::IntoBoundedStatic;
 use io_free::{
     io::Io,
-    net::{Handle, NetError, NetRead, NetTlsUpgrade, NetWrite, ReadView},
+    net::{Handle, NetError, NetRead, NetWrite, ReadView, tls::NetTlsAccept},
     vocab,
     vocab::{Request, Yields},
 };
@@ -286,12 +286,12 @@ impl Request for SmtpServerMessageDeliver {
 
 /// What serving a session asks of a host.
 ///
-/// The TLS upgrade of STARTTLS names [`SmtpServerConfig::hostname`] and
-/// no ALPN protocol: a host accepts TLS with the certificate of its own.
+/// STARTTLS asks the server side of the handshake with no ALPN protocol: the
+/// host brings its own certificate.
 pub trait SmtpServerIo:
     Yields<NetRead>
     + Yields<NetWrite>
-    + Yields<NetTlsUpgrade>
+    + Yields<NetTlsAccept>
     + Yields<SmtpServerCredentialsVerify>
     + Yields<SmtpServerSenderAccept>
     + Yields<SmtpServerRecipientAccept>
@@ -302,7 +302,7 @@ pub trait SmtpServerIo:
 impl<V> SmtpServerIo for V where
     V: Yields<NetRead>
         + Yields<NetWrite>
-        + Yields<NetTlsUpgrade>
+        + Yields<NetTlsAccept>
         + Yields<SmtpServerCredentialsVerify>
         + Yields<SmtpServerSenderAccept>
         + Yields<SmtpServerRecipientAccept>
@@ -314,7 +314,7 @@ vocab! {
     SmtpServer, SmtpServerYield, SmtpServerOutput {
         Read(NetRead),
         Write(NetWrite),
-        TlsUpgrade(NetTlsUpgrade),
+        TlsAccept(NetTlsAccept),
         CredentialsVerify(SmtpServerCredentialsVerify),
         SenderAccept(SmtpServerSenderAccept),
         RecipientAccept(SmtpServerRecipientAccept),
@@ -831,8 +831,7 @@ impl SmtpServerSession {
 
         self.flush(io, handle).await?;
 
-        let host = self.config.hostname.clone();
-        io.tls_upgrade(handle, host, Vec::new()).await?;
+        io.tls_accept(handle, Vec::new()).await?;
 
         debug!("smtp stream upgraded to tls");
         self.tls = true;

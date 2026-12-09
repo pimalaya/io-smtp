@@ -47,13 +47,13 @@
 //!             request,
 //!             mut answer,
 //!         } => match request {
-//!             SmtpYield::Net(NetYield::Write((_, bytes))) => {
-//!                 stream.write_all(&bytes).unwrap();
+//!             SmtpYield::Net(NetYield::Write(params)) => {
+//!                 stream.write_all(&params.bytes).unwrap();
 //!                 answer.reply(SmtpOutput::Net(NetOutput::Write(Ok(()))));
 //!             }
-//!             SmtpYield::Net(NetYield::Read((handle, _))) => {
-//!                 let n = stream.read(answer.spare(handle).unwrap()).unwrap();
-//!                 answer.filled(handle, n);
+//!             SmtpYield::Net(NetYield::Read(params)) => {
+//!                 let n = stream.read(answer.spare(params.handle).unwrap()).unwrap();
+//!                 answer.filled(params.handle, n);
 //!             }
 //!             _ => unreachable!("AUTH only reads and writes"),
 //!         },

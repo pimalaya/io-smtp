@@ -13,7 +13,7 @@ use std::{io, panic, pin::pin};
 use io_free::{
     buffer::{HostBuffers, ReadBuffer},
     io::Io,
-    net::{Handle, NetError, NetTlsUpgrade, NetWrite},
+    net::{Handle, NetError, NetWrite, tls::NetTlsAccept},
     pump::{Pump, PumpState},
 };
 use io_sasl::server::SaslServerMechanism;
@@ -63,7 +63,7 @@ fn accept_all(_: &SmtpServerYield) -> Verdict {
 enum Failing {
     /// The write of this index, the greeting's being 0.
     Write(usize),
-    TlsUpgrade,
+    TlsAccept,
 }
 
 /// A request the session asked, answered.
@@ -71,7 +71,7 @@ enum Failing {
 enum Event {
     Read,
     Write(Vec<u8>),
-    TlsUpgrade,
+    TlsAccept,
     Decision,
 }
 
@@ -194,15 +194,15 @@ impl Harness {
             };
 
             match request {
-                SmtpServerYield::Read((handle, _)) => {
-                    let unread = answer.buffers().view(handle).data().len();
+                SmtpServerYield::Read(params) => {
+                    let unread = answer.buffers().view(params.handle).data().len();
                     seen.max_unread = seen.max_unread.max(unread);
 
                     let Some(bytes) = carry.take().or_else(|| reads.next()) else {
                         break;
                     };
 
-                    let spare = answer.spare(handle).expect("read buffer full");
+                    let spare = answer.spare(params.handle).expect("read buffer full");
                     let n = bytes.len().min(spare.len());
                     spare[..n].copy_from_slice(&bytes[..n]);
 
@@ -211,26 +211,26 @@ impl Harness {
                     }
 
                     seen.events.push(Event::Read);
-                    answer.filled(handle, n);
+                    answer.filled(params.handle, n);
                 }
-                SmtpServerYield::Write((_, bytes)) => {
+                SmtpServerYield::Write(params) => {
                     if self.failing == Some(Failing::Write(writes)) {
                         answer.fail::<NetWrite>(failure());
                         continue;
                     }
 
                     writes += 1;
-                    seen.output.extend_from_slice(&bytes);
-                    seen.events.push(Event::Write(bytes));
+                    seen.output.extend_from_slice(&params.bytes);
+                    seen.events.push(Event::Write(params.bytes));
                     answer.reply(SmtpServerOutput::Write(Ok(())));
                 }
-                SmtpServerYield::TlsUpgrade(_) => {
+                SmtpServerYield::TlsAccept(_) => {
                     seen.upgrades += 1;
-                    seen.events.push(Event::TlsUpgrade);
+                    seen.events.push(Event::TlsAccept);
 
                     match self.failing {
-                        Some(Failing::TlsUpgrade) => answer.fail::<NetTlsUpgrade>(failure()),
-                        _ => answer.reply(SmtpServerOutput::TlsUpgrade(Ok(()))),
+                        Some(Failing::TlsAccept) => answer.fail::<NetTlsAccept>(failure()),
+                        _ => answer.reply(SmtpServerOutput::TlsAccept(Ok(()))),
                     }
                 }
                 request => {
@@ -955,20 +955,20 @@ mod client {
                         SmtpYield::Net(NetYield::Connect(_)) => {
                             answer.reply(SmtpOutput::Net(NetOutput::Connect(Ok(Handle(0)))))
                         }
-                        SmtpYield::Net(NetYield::Write((_, pieces))) => {
-                            server.feed(&pieces);
+                        SmtpYield::Net(NetYield::Write(params)) => {
+                            server.feed(&params.bytes);
                             answer.reply(SmtpOutput::Net(NetOutput::Write(Ok(()))));
                         }
-                        SmtpYield::Net(NetYield::Read((handle, _))) => {
+                        SmtpYield::Net(NetYield::Read(params)) => {
                             if self.pending.is_empty() {
                                 self.pending = to_client(server);
                             }
 
-                            let spare = answer.spare(handle).unwrap();
+                            let spare = answer.spare(params.handle).unwrap();
                             let n = spare.len().min(self.pending.len());
                             spare[..n].copy_from_slice(&self.pending[..n]);
                             self.pending.drain(..n);
-                            answer.filled(handle, n);
+                            answer.filled(params.handle, n);
                         }
                         SmtpYield::Net(NetYield::TlsUpgrade(_)) => panic!("unexpected TLS upgrade"),
                         SmtpYield::Net(NetYield::Close(_)) => panic!("unexpected close"),
@@ -1094,11 +1094,11 @@ fn answer_off_kind(input: &[u8], mut skip: usize) {
         };
 
         let output = match request {
-            SmtpServerYield::Read((handle, _)) => {
+            SmtpServerYield::Read(params) => {
                 let bytes = input.take().expect("input exhausted");
-                let spare = answer.spare(handle).unwrap();
+                let spare = answer.spare(params.handle).unwrap();
                 spare[..bytes.len()].copy_from_slice(bytes);
-                answer.filled(handle, bytes.len());
+                answer.filled(params.handle, bytes.len());
                 continue;
             }
             SmtpServerYield::Write(_) => SmtpServerOutput::Write(Ok(())),
@@ -1169,7 +1169,7 @@ fn the_tls_upgrade_follows_its_reply_and_a_failure_ends_the_session() {
         ..config()
     };
 
-    for failing in [Failing::Write(1), Failing::TlsUpgrade] {
+    for failing in [Failing::Write(1), Failing::TlsAccept] {
         let mut smtp = Harness::new(SmtpServerMode::Smtp, config.clone()).failing(failing);
         smtp.feed(b"EHLO a\r\nSTARTTLS\r\n");
 
@@ -1188,7 +1188,7 @@ fn the_tls_upgrade_follows_its_reply_and_a_failure_ends_the_session() {
         Event::Write(_),
         Event::Read,
         Event::Write(reply),
-        Event::TlsUpgrade,
+        Event::TlsAccept,
     ] = events.as_slice()
     else {
         panic!("unexpected {events:?}");

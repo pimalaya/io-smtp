@@ -14,7 +14,10 @@ mod session {
 
     use io_free::{
         io::Io,
-        net::{Handle, NetEndpoint, NetError, NetProfile},
+        net::{
+            Handle, NetError,
+            connect::{NetEndpoint, NetProfile},
+        },
     };
     use io_sasl::{
         login::SaslLoginCreds, mechanism::Sasl, rfc4505::anonymous::SaslAnonymousCreds,

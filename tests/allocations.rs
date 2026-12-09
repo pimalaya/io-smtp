@@ -144,9 +144,9 @@ fn host<F: Future>(coroutine: F, replies: &[&[u8]]) -> (F::Output, usize) {
                 request: ask,
                 mut answer,
             } => match ask {
-                SmtpYield::Net(NetYield::Write((_, bytes))) => {
-                    written += bytes.len();
-                    drop(bytes);
+                SmtpYield::Net(NetYield::Write(params)) => {
+                    written += params.bytes.len();
+                    drop(params);
 
                     if reply.is_empty() {
                         reply = replies.next().expect("a reply per command");
@@ -154,11 +154,11 @@ fn host<F: Future>(coroutine: F, replies: &[&[u8]]) -> (F::Output, usize) {
 
                     answer.reply(SmtpOutput::Net(NetOutput::Write(Ok(()))));
                 }
-                SmtpYield::Net(NetYield::Read((handle, _))) => {
+                SmtpYield::Net(NetYield::Read(params)) => {
                     let n = reply.len();
-                    answer.spare(handle).unwrap()[..n].copy_from_slice(reply);
+                    answer.spare(params.handle).unwrap()[..n].copy_from_slice(reply);
                     reply = b"";
-                    answer.filled(handle, n);
+                    answer.filled(params.handle, n);
                 }
                 _ => unreachable!("commands only read and write"),
             },

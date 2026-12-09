@@ -766,28 +766,28 @@ mod data {
                     request: ask,
                     mut answer,
                 } => match ask {
-                    SmtpYield::Net(NetYield::Write((_, bytes))) if !accepted => {
-                        assert_eq!(bytes, b"DATA\r\n");
+                    SmtpYield::Net(NetYield::Write(params)) if !accepted => {
+                        assert_eq!(params.bytes, b"DATA\r\n");
                         answer.reply(SmtpOutput::Net(NetOutput::Write(Ok(()))));
                     }
                     SmtpYield::Net(NetYield::Write(_)) if writes == at => {
                         writes += 1;
                         answer.fail::<NetWrite>(NetError::Interrupted);
                     }
-                    SmtpYield::Net(NetYield::Write((_, bytes))) => {
+                    SmtpYield::Net(NetYield::Write(params)) => {
                         writes += 1;
-                        written.extend_from_slice(&bytes);
+                        written.extend_from_slice(&params.bytes);
                         answer.reply(SmtpOutput::Net(NetOutput::Write(Ok(()))));
                     }
-                    SmtpYield::Net(NetYield::Read((handle, _))) if !accepted => {
+                    SmtpYield::Net(NetYield::Read(params)) if !accepted => {
                         accepted = true;
                         let reply = b"354 go\r\n";
-                        answer.spare(handle).unwrap()[..reply.len()].copy_from_slice(reply);
-                        answer.filled(handle, reply.len());
+                        answer.spare(params.handle).unwrap()[..reply.len()].copy_from_slice(reply);
+                        answer.filled(params.handle, reply.len());
                     }
-                    SmtpYield::Net(NetYield::Read((handle, _))) => {
+                    SmtpYield::Net(NetYield::Read(params)) => {
                         assert_eq!(written, prepare_body(message));
-                        answer.filled(handle, 0);
+                        answer.filled(params.handle, 0);
                     }
                     _ => panic!("expected a read or a write"),
                 },
@@ -825,15 +825,15 @@ mod data {
                     request: ask,
                     mut answer,
                 } => match ask {
-                    SmtpYield::Net(NetYield::Write((_, bytes))) => {
-                        writes.push(bytes);
+                    SmtpYield::Net(NetYield::Write(params)) => {
+                        writes.push(params.bytes);
                         answer.reply(SmtpOutput::Net(NetOutput::Write(Ok(()))));
                     }
-                    SmtpYield::Net(NetYield::Read((handle, _))) => {
+                    SmtpYield::Net(NetYield::Read(params)) => {
                         let bytes = reads.next().expect("unexpected read");
-                        let spare = answer.spare(handle).expect("read buffer full");
+                        let spare = answer.spare(params.handle).expect("read buffer full");
                         spare[..bytes.len()].copy_from_slice(bytes);
-                        answer.filled(handle, bytes.len());
+                        answer.filled(params.handle, bytes.len());
                     }
                     _ => panic!("DATA only reads and writes"),
                 },
@@ -1302,15 +1302,15 @@ mod message {
                     request: ask,
                     mut answer,
                 } => match ask {
-                    SmtpYield::Net(NetYield::Write((_, pieces))) => {
-                        written.push(pieces);
+                    SmtpYield::Net(NetYield::Write(params)) => {
+                        written.push(params.bytes);
                         answer.reply(SmtpOutput::Net(NetOutput::Write(Ok(()))));
                     }
-                    SmtpYield::Net(NetYield::Read((handle, _))) => {
+                    SmtpYield::Net(NetYield::Read(params)) => {
                         let reply = replies.next().expect("no canned reply left");
-                        let spare = answer.spare(handle).unwrap();
+                        let spare = answer.spare(params.handle).unwrap();
                         spare[..reply.len()].copy_from_slice(reply);
-                        answer.filled(handle, reply.len());
+                        answer.filled(params.handle, reply.len());
                     }
                     _ => panic!("expected a read or a write"),
                 },

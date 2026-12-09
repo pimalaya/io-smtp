@@ -158,14 +158,14 @@ fn check<F: Future>(coroutine: F, reads: &[Vec<u8>]) -> (usize, F::Output) {
                 SmtpYield::Net(NetYield::Close(_)) => {
                     answer.reply(SmtpOutput::Net(NetOutput::Close(Ok(()))))
                 }
-                SmtpYield::Net(NetYield::Read((handle, _))) => {
+                SmtpYield::Net(NetYield::Read(params)) => {
                     if pending.is_empty() {
                         pending = reads.next().map(Vec::as_slice).unwrap_or_default();
                     }
 
                     let mut answer = answer;
                     let spare = answer
-                        .spare(handle)
+                        .spare(params.handle)
                         .expect("read buffer full before the reply limit");
                     let n = pending.len().min(spare.len());
 
@@ -177,7 +177,7 @@ fn check<F: Future>(coroutine: F, reads: &[Vec<u8>]) -> (usize, F::Output) {
                     spare[..n].copy_from_slice(&pending[..n]);
                     pending = &pending[n..];
                     fed += n;
-                    answer.filled(handle, n);
+                    answer.filled(params.handle, n);
                 }
             },
             PumpState::Complete(output) => break output,

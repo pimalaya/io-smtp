@@ -48,14 +48,14 @@
 //!     match pump.resume() {
 //!         PumpState::Yielded { request: ask, mut answer } => {
 //!             match ask {
-//!                 SmtpYield::Net(NetYield::Write((_, bytes))) => {
-//!                     stream.write_all(&bytes).unwrap();
+//!                 SmtpYield::Net(NetYield::Write(params)) => {
+//!                     stream.write_all(&params.bytes).unwrap();
 //!                     answer.reply(SmtpOutput::Net(NetOutput::Write(Ok(()))));
 //!                 }
-//!                 SmtpYield::Net(NetYield::Read((handle, _))) => {
-//!                     let spare = answer.spare(handle).unwrap();
+//!                 SmtpYield::Net(NetYield::Read(params)) => {
+//!                     let spare = answer.spare(params.handle).unwrap();
 //!                     let n = stream.read(spare).unwrap();
-//!                     answer.filled(handle, n);
+//!                     answer.filled(params.handle, n);
 //!                 }
 //!                 _ => unreachable!("AUTH OAUTHBEARER only reads and writes"),
 //!             }

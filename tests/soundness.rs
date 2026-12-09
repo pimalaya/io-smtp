@@ -107,15 +107,15 @@ fn serve<F: Future>(coroutine: F) -> F::Output {
                 WireYield::Net(NetYield::TlsUpgrade(_)) => {
                     answer.reply(WireOutput::Net(NetOutput::TlsUpgrade(Ok(()))))
                 }
-                WireYield::Net(NetYield::Read((handle, _))) => {
-                    let spare = answer.spare(handle).unwrap();
+                WireYield::Net(NetYield::Read(params)) => {
+                    let spare = answer.spare(params.handle).unwrap();
                     let n = 3.min(outbox.len()).min(spare.len());
                     spare[..n].copy_from_slice(&outbox[..n]);
                     outbox.drain(..n);
-                    answer.filled(handle, n);
+                    answer.filled(params.handle, n);
                 }
-                WireYield::Net(NetYield::Write((_, bytes))) => {
-                    inbox.extend_from_slice(&bytes);
+                WireYield::Net(NetYield::Write(params)) => {
+                    inbox.extend_from_slice(&params.bytes);
 
                     while let Some(end) = inbox.windows(2).position(|w| w == b"\r\n") {
                         let line: Vec<u8> = inbox.drain(..end + 2).collect();

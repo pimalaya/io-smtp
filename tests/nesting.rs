@@ -15,7 +15,7 @@ use std::{
 use io_free::{
     buffer::{HostBuffers, ReadBuffer, ReadBufferFull},
     io::Io,
-    net::*,
+    net::{tls::NetTlsUpgrade, *},
     pump::{Pump, PumpState},
 };
 use io_sasl::mechanism::Sasl;
@@ -73,15 +73,15 @@ async fn xor<F: Future>(inner: Pin<&mut F>, key: u8) -> F::Output {
                 request: ask,
                 mut answer,
             } => match ask {
-                SmtpYield::Net(NetYield::Write((handle, bytes))) => {
-                    let bytes: Vec<u8> = bytes.iter().map(|byte| byte ^ key).collect();
-                    let written = IO.write(handle, &[&bytes]).await;
+                SmtpYield::Net(NetYield::Write(params)) => {
+                    let bytes: Vec<u8> = params.bytes.iter().map(|byte| byte ^ key).collect();
+                    let written = IO.write(params.handle, &[&bytes]).await;
                     answer.reply(SmtpOutput::Net(NetOutput::Write(written)));
                 }
-                SmtpYield::Net(NetYield::Read((handle, timeout))) => {
+                SmtpYield::Net(NetYield::Read(params)) => {
                     let decipher = |mut view: ReadView<'_>| {
                         let data = view.data();
-                        let spare = answer.spare(handle)?;
+                        let spare = answer.spare(params.handle)?;
                         let n = data.len().min(spare.len());
 
                         for (to, from) in spare.iter_mut().zip(&data[..n]) {
@@ -92,17 +92,17 @@ async fn xor<F: Future>(inner: Pin<&mut F>, key: u8) -> F::Output {
                         Ok::<_, ReadBufferFull>(n)
                     };
 
-                    let unread = IO.peek(handle, |view| !view.data().is_empty()).await;
+                    let unread = IO.peek(params.handle, |view| !view.data().is_empty()).await;
                     let n = match unread {
-                        true => Ok(IO.peek(handle, decipher).await),
+                        true => Ok(IO.peek(params.handle, decipher).await),
                         false => {
                             let then = |reply: Result<ReadView<'_>, NetError>| reply.map(decipher);
-                            IO.r#yield::<NetRead, _, _>((handle, timeout), then).await
+                            IO.r#yield::<NetRead, _, _>(params, then).await
                         }
                     };
 
                     match n {
-                        Ok(Ok(n)) => answer.filled(handle, n),
+                        Ok(Ok(n)) => answer.filled(params.handle, n),
                         Ok(Err(full)) => answer.fail::<NetRead>(full.into()),
                         Err(err) => answer.fail::<NetRead>(err),
                     }
@@ -199,18 +199,18 @@ fn serve<F: Future>(
                     seen.stalled += 1;
                     answer.fail::<NetRead>(NetError::Interrupted);
                 }
-                SmtpYield::Net(NetYield::Read((handle, _))) => {
-                    let spare = answer.spare(handle).unwrap();
+                SmtpYield::Net(NetYield::Read(params)) => {
+                    let spare = answer.spare(params.handle).unwrap();
                     let n = chunk.min(outbox.len()).min(spare.len());
 
                     for (to, from) in spare.iter_mut().zip(outbox.drain(..n)) {
                         *to = from ^ key;
                     }
 
-                    answer.filled(handle, n);
+                    answer.filled(params.handle, n);
                 }
-                SmtpYield::Net(NetYield::Write((_, bytes))) => {
-                    inbox.extend(bytes.iter().map(|byte| byte ^ key));
+                SmtpYield::Net(NetYield::Write(params)) => {
+                    inbox.extend(params.bytes.iter().map(|byte| byte ^ key));
 
                     while let Some(end) = inbox.windows(2).position(|w| w == b"\r\n") {
                         let line: Vec<u8> = inbox.drain(..end + 2).collect();

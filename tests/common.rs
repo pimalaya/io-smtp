@@ -96,13 +96,13 @@ fn complete<S: Read + Write, F: Future>(
                 request: ask,
                 mut answer,
             } => match ask {
-                SmtpYield::Net(NetYield::Read((handle, _))) => {
-                    let spare = answer.spare(handle).expect("read buffer");
+                SmtpYield::Net(NetYield::Read(params)) => {
+                    let spare = answer.spare(params.handle).expect("read buffer");
                     let n = stream.read(spare).expect("read");
-                    answer.filled(handle, n);
+                    answer.filled(params.handle, n);
                 }
-                SmtpYield::Net(NetYield::Write((_, pieces))) => {
-                    stream.write_all(&pieces).expect("write");
+                SmtpYield::Net(NetYield::Write(params)) => {
+                    stream.write_all(&params.bytes).expect("write");
                     stream.flush().expect("flush");
 
                     answer.reply(SmtpOutput::Net(NetOutput::Write(Ok(()))));

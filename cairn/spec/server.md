@@ -43,7 +43,7 @@ MAIL before a hello, a nested MAIL, RCPT or DATA without MAIL, and AUTH twice or
 
 ## Requirement: STARTTLS
 
-STARTTLS SHALL be honoured only when advertised and TLS is not active. Answering it, the session SHALL drop any byte already buffered, write its 220 with the replies before it, ask for the upgrade (`NetTlsUpgrade` naming the config's hostname and no ALPN protocol; nothing being unread, io-free never refuses it with `TlsUpgradeUnread`), then forget the hello, the identity and the transaction (RFC 3207 4.2): an identity authenticated in plaintext SHALL NOT reach an envelope received over TLS, a MAIL under `auth_required` SHALL get 530 5.7.0 until the client authenticates again, and that AUTH SHALL be accepted.
+STARTTLS SHALL be honoured only when advertised and TLS is not active. Answering it, the session SHALL drop any byte already buffered, write its 220 with the replies before it, ask for the server side of the handshake (`NetTlsAccept` with no ALPN protocol, the host bringing its own certificate; nothing being unread, io-free never refuses it with `TlsUpgradeUnread`), then forget the hello, the identity and the transaction (RFC 3207 4.2): an identity authenticated in plaintext SHALL NOT reach an envelope received over TLS, a MAIL under `auth_required` SHALL get 530 5.7.0 until the client authenticates again, and that AUTH SHALL be accepted.
 
 ## Requirement: AUTH
 
