@@ -14,14 +14,19 @@ io-smtp SHALL frame ANONYMOUS (RFC 4505), LOGIN, PLAIN (RFC 4616), OAUTHBEARER (
 
 `rfc4954::authenticate::smtp_authenticate` SHALL run the coroutine of the mechanism the credentials (io-sasl's `Sasl`) name, with `SmtpAuthenticateOptions`, and SHALL be the only SASL command, `smtp_authenticate(session, sasl, domain, opts)`, and the SASL step of `smtp_session_open`.
 
-The `scram` feature SHALL NOT pull `rand`, nor any feature: the coroutine takes the client nonce with the credentials, so the coroutine layer with `scram` builds without std, and the commands draw no nonce. The `pim` backend asks its host the random bytes of its own.
+The `scram` feature SHALL NOT pull `rand`, nor any feature: the coroutine asks its host the random bytes of a nonce, so the coroutine layer with `scram` builds without std. The `pim` backend asks its host the random bytes of its own.
 
-An empty client nonce SHALL never reach the wire: `smtp_auth_scram_sha256` SHALL fail with `SmtpAuthScramSha256Error::NonceEmpty` before writing anything, and so SHALL `smtp_authenticate` and the SASL step of a session (`SmtpSessionOpenError::AuthScramSha256`) through it. The error SHALL NOT tell a lost connection.
+An empty client nonce SHALL never reach the wire, and SHALL never be refused: `smtp_auth_scram_sha256` SHALL draw a nonce left empty before writing anything, 18 bytes asked of the host with io-free's `RandomBytes`, in standard base64 (24 characters), whoever runs it (`smtp_authenticate`, the SASL step of a session, the commands, a host pumping it by hand). A nonce given SHALL be sent untouched. A host failing to give the bytes SHALL fail the exchange with `SmtpAuthScramSha256Error::Random`, nothing written; the error SHALL NOT tell a lost connection. `coroutine::SmtpAuthenticateIo` (`SmtpIo` and io-free's `RandomIo`, whatever the features) SHALL bound `smtp_authenticate` and the SCRAM coroutine, and `SmtpSessionIo` SHALL build on it.
 
 ### Scenario: SCRAM credentials without a nonce
-- GIVEN SCRAM-SHA-256 credentials whose nonce is empty
+- GIVEN SCRAM-SHA-256 credentials whose nonce is empty, and a host giving the random bytes 0, 1, 2 and so on
 - WHEN a session opens with them
-- THEN it fails with `AuthScramSha256(NonceEmpty)` after EHLO, no AUTH written, the connection kept
+- THEN after EHLO the host was asked 18 random bytes, and the AUTH written carries `r=AAECAwQFBgcICQoLDA0ODxAR`
+
+### Scenario: No random bytes
+- GIVEN SCRAM-SHA-256 credentials whose nonce is empty, and a host failing every random request
+- WHEN a session opens with them
+- THEN it fails with `AuthScramSha256(Random)` after EHLO, no AUTH written, the connection kept
 
 io-sasl computes more mechanisms than this crate frames. Credentials for one io-smtp has no coroutine for SHALL fail `smtp_authenticate` with `SmtpAuthenticateError::UnsupportedMechanism`, and a session with `SmtpSessionOpenError::UnsupportedMechanism`, naming the mechanism, before anything is written, rather than skipping the exchange silently: a caller learns which of its credentials this crate cannot use. A mechanism io-sasl gains under a feature this crate does not enable falls into that same arm, so a build combining the two cannot authenticate by accident.
 

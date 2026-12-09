@@ -14,9 +14,11 @@ use std::{
 
 use io_free::{
     buffer::{HostBuffers, ReadBuffer, ReadBufferFull},
+    forward::Forward,
     io::Io,
     net::{tls::NetTlsUpgrade, *},
     pump::{Pump, PumpState},
+    random::RandomBytes,
 };
 use io_sasl::mechanism::Sasl;
 use io_smtp::{
@@ -57,6 +59,12 @@ async fn relay<F: Future, B: HostBuffers>(inner: Pin<&mut F>, buffer: B) -> F::O
                 answer,
             } => {
                 ask.forward(IO, answer).await;
+            }
+            PumpState::Yielded {
+                request: SmtpYield::Random(len),
+                answer,
+            } => {
+                RandomBytes::forward(IO, len, answer).await;
             }
             PumpState::Complete(output) => break output,
         }
@@ -108,6 +116,7 @@ async fn xor<F: Future>(inner: Pin<&mut F>, key: u8) -> F::Output {
                     }
                 }
                 SmtpYield::Net(ask) => ask.forward(IO, answer).await,
+                SmtpYield::Random(len) => RandomBytes::forward(IO, len, answer).await,
             },
             PumpState::Complete(output) => break output,
         }
@@ -244,6 +253,7 @@ fn serve<F: Future>(
                     answer.reply(SmtpOutput::Net(NetOutput::Close(Ok(()))));
                 }
                 SmtpYield::Net(_) => panic!("unexpected network request"),
+                SmtpYield::Random(_) => panic!("no SCRAM nonce to draw"),
             },
             PumpState::Complete(output) => break output,
         }

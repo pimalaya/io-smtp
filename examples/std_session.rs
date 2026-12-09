@@ -9,7 +9,7 @@
 //! std_session` with `URL` (`smtps://smtp.example.org`) and `DOMAIN`
 //! (`client.example.org`).
 
-use std::{env, error::Error};
+use std::{env, error::Error, sync::Arc};
 
 use io_free_hosts::net::view::NetView;
 use io_smtp::{
@@ -22,6 +22,17 @@ use url::Url;
 io_free::app! {
     net: io_free_hosts::net::std;
     env: io_free_hosts::env::std;
+    random: io_free_hosts::random;
+}
+
+/// The application's configuration: the net view alone, shared with the
+/// net module.
+struct Config(Arc<NetView>);
+
+impl AsRef<Arc<NetView>> for Config {
+    fn as_ref(&self) -> &Arc<NetView> {
+        &self.0
+    }
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -34,7 +45,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let opts = SmtpSessionOpenOptions::default();
 
     let view = NetView::default();
-    let mut app = App::new(&view);
+    let mut app = App::new(&Config(Arc::new(view)));
 
     let (mut session, data) = app.smtp_session_open(&transport, domain, None, &opts)?;
 

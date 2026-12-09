@@ -18,7 +18,8 @@
 //! reading a transport from a URL. Every configuration is no_std.
 //!
 //! There is no TLS nor runtime feature: sockets, TLS and proxies belong to
-//! the net module of the application's catalogue (io-free's `app!`).
+//! the net module of the application's catalogue (io-free's `app!`), the
+//! random bytes of a SCRAM client nonce left empty to its random module.
 //!
 //! ## The coroutine contract
 //!

@@ -18,6 +18,7 @@ use crate::{replying::App, scripted::HANDLE};
 mod replying {
     io_free::app! {
         net: crate::scripted::replies;
+        random: crate::scripted::random;
     }
 }
 

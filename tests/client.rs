@@ -63,18 +63,21 @@ const EXCHANGE: [Step<'static>; 14] = [
 mod blocking {
     io_free::app! {
         net: crate::scripted::net;
+        random: crate::scripted::random;
     }
 }
 
 mod futures {
     io_free::app_async! {
         net: crate::scripted::net;
+        random: crate::scripted::random;
     }
 }
 
 mod replying {
     io_free::app! {
         net: crate::scripted::replies;
+        random: crate::scripted::random;
     }
 }
 
@@ -441,12 +444,61 @@ fn a_refused_connect_fails_with_the_stream_error() {
     assert!(net.source().is_some(), "{net:?}");
 }
 
-/// SCRAM credentials without a client nonce fail the session after EHLO,
-/// before AUTH is written, and lose nothing.
+/// SCRAM credentials without a client nonce open a session with one drawn
+/// from the catalogue's random module: 18 bytes in base64, carried by the
+/// client-first-message.
 #[cfg(feature = "scram")]
 #[test]
-fn a_scram_session_without_a_nonce_fails_before_auth() {
-    use io_sasl::{mechanism::Sasl, rfc5801::SaslGs2ChannelBinding, rfc5802::SaslScramCreds};
+fn a_scram_session_without_a_nonce_draws_it_from_the_random_module() {
+    let command = scram_command();
+    let mut steps = exchange();
+    steps.truncate(4);
+    steps.extend([Write(command), Read(b"535 5.7.8 denied\r\n"), Close(HANDLE)]);
+
+    let mut app = scripting(&steps);
+    let opts = SmtpSessionOpenOptions::default();
+    let err = app
+        .smtp_session_open(&tcp(), domain(), Some(scram()), &opts)
+        .unwrap_err();
+
+    assert!(
+        matches!(
+            err,
+            SmtpClientError::SessionOpen(SmtpSessionOpenError::AuthScramSha256(_))
+        ),
+        "{err:?}"
+    );
+    assert_eq!(app.modules.random.asked, [18]);
+    app.modules.net.script.done();
+}
+
+/// The same, run by `smtp_authenticate` on an opened session.
+#[cfg(feature = "scram")]
+#[test]
+fn smtp_authenticate_draws_an_empty_scram_nonce() {
+    let command = scram_command();
+    let mut steps = exchange();
+    steps.truncate(4);
+    steps.extend([Write(command), Read(b"535 5.7.8 denied\r\n")]);
+
+    let mut app = scripting(&steps);
+    let opts = SmtpSessionOpenOptions::default();
+    let (mut session, _) = app
+        .smtp_session_open(&tcp(), domain(), None, &opts)
+        .unwrap();
+    let authenticated = app.smtp_authenticate(&mut session, scram(), domain(), Default::default());
+
+    assert!(authenticated.is_err(), "{authenticated:?}");
+    assert_eq!(app.modules.random.asked, [18]);
+    app.modules.net.script.done();
+}
+
+/// A random module failing fails the session after EHLO, before AUTH is
+/// written, and loses nothing.
+#[cfg(feature = "scram")]
+#[test]
+fn a_random_module_failing_writes_no_auth() {
+    use io_free::random::RandomError;
     use io_smtp::rfc7677::auth_scram_sha_256::SmtpAuthScramSha256Error;
 
     let mut steps = exchange();
@@ -454,28 +506,51 @@ fn a_scram_session_without_a_nonce_fails_before_auth() {
     steps.push(Close(HANDLE));
 
     let mut app = scripting(&steps);
-    let sasl = Sasl::ScramSha256(SaslScramCreds {
-        username: String::from("alice"),
-        password: String::from("pencil").into(),
-        nonce: Vec::new(),
-        channel_binding: SaslGs2ChannelBinding::Unsupported,
-    });
+    app.modules.random.unavailable = true;
     let opts = SmtpSessionOpenOptions::default();
     let err = app
-        .smtp_session_open(&tcp(), domain(), Some(sasl), &opts)
+        .smtp_session_open(&tcp(), domain(), Some(scram()), &opts)
         .unwrap_err();
 
     assert!(
         matches!(
             err,
             SmtpClientError::SessionOpen(SmtpSessionOpenError::AuthScramSha256(
-                SmtpAuthScramSha256Error::NonceEmpty
+                SmtpAuthScramSha256Error::Random(RandomError::Unavailable)
             ))
         ),
         "{err:?}"
     );
     assert!(!err.is_connection_lost());
     app.modules.net.script.done();
+}
+
+/// SCRAM-SHA-256 credentials with no client nonce.
+#[cfg(feature = "scram")]
+fn scram() -> io_sasl::mechanism::Sasl {
+    use io_sasl::{mechanism::Sasl, rfc5801::SaslGs2ChannelBinding, rfc5802::SaslScramCreds};
+
+    Sasl::ScramSha256(SaslScramCreds {
+        username: String::from("alice"),
+        password: String::from("pencil").into(),
+        nonce: Vec::new(),
+        channel_binding: SaslGs2ChannelBinding::Unsupported,
+    })
+}
+
+/// The AUTH of [`scram`], its nonce drawn from the bytes 0 to 17.
+#[cfg(feature = "scram")]
+fn scram_command() -> &'static [u8] {
+    use base64_codec::codec::Base64Codec;
+
+    let mut client_first = Vec::new();
+    let bare = b"n,,n=alice,r=AAECAwQFBgcICQoLDA0ODxAR";
+    Base64Codec::default().encode_vec(bare, &mut client_first);
+    let client_first = String::from_utf8(client_first).unwrap();
+
+    format!("AUTH SCRAM-SHA-256 {client_first}\r\n")
+        .leak()
+        .as_bytes()
 }
 
 /// A session failing after its connect closes the stream it opened, which

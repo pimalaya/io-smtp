@@ -3,10 +3,12 @@
 //! The vocabulary the SMTP coroutines run over, and what they ask of any
 //! other; the core (requests, vocabularies, pump) lives in [io-free](io_free).
 //!
-//! Every coroutine is an `async fn` bounded by [`SmtpIo`] or
-//! [`SmtpSessionIo`], so it runs over [`Smtp`] or an application's own
-//! [`vocab!`](io_free::vocab!) or `app!` catalogue. [`Smtp`] embeds io-free's
-//! whole network group, which a net module serves in one arm.
+//! Every coroutine is an `async fn` bounded by [`SmtpIo`],
+//! [`SmtpAuthenticateIo`] or [`SmtpSessionIo`], so it runs over [`Smtp`] or
+//! an application's own [`vocab!`](io_free::vocab!) or `app!` catalogue.
+//! [`Smtp`] embeds io-free's whole network group, which a net module serves
+//! in one arm, and io-free's [`RandomBytes`], which authenticating asks for
+//! a SCRAM client nonce left empty.
 //!
 //! Each vocabulary compiles its own copy of the coroutines: a binary running
 //! SMTP over both [`Smtp`] and its own vocabulary nearly doubles its SMTP
@@ -21,14 +23,17 @@
 //! use io_smtp::coroutine::{Smtp, SmtpYield};
 //! use io_free::{
 //!     buffer::ReadBuffer,
+//!     forward::Forward,
 //!     io::Io,
 //!     pump::{Pump, PumpState},
+//!     random::RandomBytes,
 //!     vocab,
 //! };
 //!
 //! vocab! {
 //!     App, AppYield, AppOutput {
 //!         Net(group io_free::net_group),
+//!         Random(RandomBytes),
 //!     }
 //! }
 //!
@@ -52,6 +57,12 @@
 //!             } => {
 //!                 ask.forward(io, answer).await;
 //!             }
+//!             PumpState::Yielded {
+//!                 request: SmtpYield::Random(len),
+//!                 answer,
+//!             } => {
+//!                 RandomBytes::forward(io, len, answer).await;
+//!             }
 //!             PumpState::Complete(output) => break output,
 //!         }
 //!     };
@@ -67,6 +78,7 @@
 
 use io_free::{
     net::{NetRead, NetWrite, connect::NetConnect, tls::NetTlsUpgrade},
+    random::{RandomBytes, RandomIo},
     vocab,
     vocab::Yields,
 };
@@ -76,13 +88,21 @@ pub trait SmtpIo: Yields<NetRead> + Yields<NetWrite> {}
 
 impl<V: Yields<NetRead> + Yields<NetWrite>> SmtpIo for V {}
 
-/// What opening an SMTP session consumes.
-pub trait SmtpSessionIo: SmtpIo + Yields<NetConnect> + Yields<NetTlsUpgrade> {}
+/// What authenticating consumes: a command's, plus random bytes for a SCRAM
+/// client nonce left empty, whatever the features.
+pub trait SmtpAuthenticateIo: SmtpIo + RandomIo {}
 
-impl<V: SmtpIo + Yields<NetConnect> + Yields<NetTlsUpgrade>> SmtpSessionIo for V {}
+impl<V: SmtpIo + RandomIo> SmtpAuthenticateIo for V {}
+
+/// What opening an SMTP session consumes: authenticating's, plus the
+/// connection and its TLS upgrade.
+pub trait SmtpSessionIo: SmtpAuthenticateIo + Yields<NetConnect> + Yields<NetTlsUpgrade> {}
+
+impl<V: SmtpAuthenticateIo + Yields<NetConnect> + Yields<NetTlsUpgrade>> SmtpSessionIo for V {}
 
 vocab! {
     Smtp, SmtpYield, SmtpOutput {
         Net(group io_free::net_group),
+        Random(RandomBytes),
     }
 }

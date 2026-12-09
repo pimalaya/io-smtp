@@ -195,9 +195,17 @@ smtp_auth_lost! {
     SmtpAuthXoauth2Error => Rejected | RejectedWithError, ExpectedContinuationRequest;
 }
 
+/// A nonce not drawn fails before any write, keeping the connection.
 #[cfg(feature = "scram")]
-smtp_auth_lost! {
-    SmtpAuthScramSha256Error => Rejected, NonceEmpty;
+impl SmtpAuthLost for SmtpAuthScramSha256Error {
+    fn lost(&self) -> bool {
+        match self {
+            Self::Rejected { code, .. } => *code == CLOSING,
+            Self::Random(_) => false,
+            Self::Ehlo(err) => ehlo_lost(err),
+            Self::Challenge(_) | Self::Mechanism(_) | Self::Send(_) => true,
+        }
+    }
 }
 
 /// Whether a command failure lost the connection.

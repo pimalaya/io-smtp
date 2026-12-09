@@ -7,7 +7,7 @@
 #![allow(dead_code)]
 #![cfg(all(feature = "client", feature = "url"))]
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use bounded_static::IntoBoundedStatic;
 use io_free::{
@@ -56,6 +56,7 @@ mod live {
     io_free::app! {
         net: io_free_hosts::net::std;
         env: io_free_hosts::env::std;
+        random: io_free_hosts::random;
         time: io_free_hosts::time::std;
     }
 }
@@ -67,22 +68,32 @@ pub enum Auth {
     Login { username: String, password: String },
 }
 
+/// The configuration of a run: the net view alone, shared with the net
+/// module.
+pub struct Config(Arc<NetView>);
+
+impl AsRef<Arc<NetView>> for Config {
+    fn as_ref(&self) -> &Arc<NetView> {
+        &self.0
+    }
+}
+
 /// The network settings of a run: the default TLS and the system's proxy,
 /// each socket operation bounded by a minute.
-pub fn view() -> NetView {
+pub fn view() -> Config {
     let deadline = Some(Duration::from_secs(60));
 
-    NetView {
+    Config(Arc::new(NetView {
         connect_timeout: deadline,
         read_timeout: deadline,
         write_timeout: deadline,
         ..Default::default()
-    }
+    }))
 }
 
 /// A catalogue on `view`, its read buffers bounded at twice the longest
 /// reply, so a reply too long fails in its coroutine first.
-pub fn app(view: &NetView) -> live::App<'_> {
+pub fn app(view: &Config) -> live::App<'static> {
     let mut app = live::App::new(view);
     app.buffers = ReadBuffers::new(4096, 2 * SMTP_MAX_REPLY_LEN);
     app

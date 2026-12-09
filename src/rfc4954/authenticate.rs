@@ -82,7 +82,7 @@ use log::debug;
 #[cfg(feature = "scram")]
 use crate::rfc7677::auth_scram_sha_256::*;
 use crate::{
-    coroutine::SmtpIo,
+    coroutine::SmtpAuthenticateIo,
     rfc5321::ehlo_domain::SmtpEhloDomain,
     rfc7628::auth_oauthbearer::*,
     sasl::{auth_anonymous::*, auth_login::*, auth_plain::*, auth_xoauth2::*},
@@ -207,9 +207,10 @@ impl Default for SmtpAuthenticateOptions {
 /// Runs the AUTH exchange of the mechanism `sasl` names.
 ///
 /// `domain` is what a refreshing EHLO sends. A mechanism this crate does not
-/// frame fails before anything is written. SCRAM draws nothing here: its
-/// nonce travels with the credentials.
-pub async fn smtp_authenticate<V: SmtpIo>(
+/// frame fails before anything is written. SCRAM credentials with an empty
+/// client nonce get one drawn from the host's random bytes before anything
+/// is written; every other mechanism asks none.
+pub async fn smtp_authenticate<V: SmtpAuthenticateIo>(
     io: Io<V>,
     handle: Handle,
     sasl: Sasl,

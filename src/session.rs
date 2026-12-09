@@ -199,7 +199,8 @@ pub async fn smtp_session_connect<V: SmtpSessionIo>(
 ///
 /// The upgrade names the transport host, so a host shared by protocols needs
 /// no per-session settings. EHLO goes again over TLS (RFC 3207 §4.2), and bytes
-/// past the STARTTLS 220 refuse the upgrade. SCRAM brings its own nonce.
+/// past the STARTTLS 220 refuse the upgrade. SCRAM credentials with an empty
+/// client nonce get one drawn from the host's random bytes.
 pub async fn smtp_session_start<V: SmtpSessionIo>(
     io: Io<V>,
     handle: Handle,

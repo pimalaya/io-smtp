@@ -65,7 +65,7 @@ The LOGIN and XOAUTH2 mechanisms have no RFC: they follow the historical draft a
 
 ## Usage
 
-An application declares its catalogue once with io-free's `app!`, a net module among its modules ([io-free-hosts](https://github.com/pimalaya/io-free-hosts) ships one, with TLS and proxies), opens a session, then lends it to each command of `SmtpRun`:
+An application declares its catalogue once with io-free's `app!`, a net and a random module among its modules ([io-free-hosts](https://github.com/pimalaya/io-free-hosts) ships them, the net one with TLS and proxies, the random one drawing a SCRAM client nonce left empty), opens a session, then lends it to each command of `SmtpRun`:
 
 ```rust,ignore
 use io_smtp::client::SmtpRun;
@@ -73,6 +73,7 @@ use io_smtp::client::SmtpRun;
 io_free::app! {
     net: io_free_hosts::net::std;
     env: io_free_hosts::env::std;
+    random: io_free_hosts::random;
 }
 
 let mut app = App::new(&config);

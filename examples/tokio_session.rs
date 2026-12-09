@@ -2,7 +2,7 @@
 //!
 //! Opens a session and sends NOOP through [`SmtpRunAsync`], on an
 //! `app_async!` catalogue whose net module answers with tokio sockets and
-//! tokio-rustls.
+//! tokio-rustls, its random module with rustls' secure source.
 //!
 //! The runtime, sockets and TLS stack are the application's net module; the
 //! protocol decisions (the socket a scheme implies, greeting before EHLO, a
@@ -14,7 +14,7 @@
 //! `unix://` work too). Without credentials it stops after EHLO, as a
 //! pre-authenticated socket proxy wants.
 
-use std::{env, error::Error};
+use std::{env, error::Error, sync::Arc};
 
 use io_sasl::{mechanism::Sasl, rfc4616::plain::SaslPlainCreds};
 use io_smtp::{
@@ -34,15 +34,17 @@ use crate::net_tokio::NetTokioView;
 
 io_free::app_async! {
     net: crate::net_tokio;
+    random: crate::random;
 }
 
-/// The application's configuration, projected onto each module's view.
+/// The application's configuration, projected onto each module's view:
+/// the net one shared, so the catalogue borrows nothing of it.
 struct Config {
-    net: NetTokioView,
+    net: Arc<NetTokioView>,
 }
 
-impl AsRef<NetTokioView> for Config {
-    fn as_ref(&self) -> &NetTokioView {
+impl AsRef<Arc<NetTokioView>> for Config {
+    fn as_ref(&self) -> &Arc<NetTokioView> {
         &self.net
     }
 }
@@ -78,11 +80,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
     };
 
     let tls = ClientConfig::with_platform_verifier()?;
-    let config: &'static Config = Box::leak(Box::new(Config {
-        net: NetTokioView { tls },
-    }));
+    let config = Config {
+        net: Arc::new(NetTokioView { tls }),
+    };
 
-    let mut app = App::new(config);
+    let mut app = App::new(&config);
     let opened = app.smtp_session_open(&transport, domain, sasl, &opts).await;
     let (mut session, data) = opened?;
 
@@ -132,12 +134,12 @@ mod net_tokio {
     }
 
     /// The streams, each at the index of its handle.
-    pub struct NetTokio<'a> {
-        view: &'a NetTokioView,
+    pub struct NetTokio {
+        view: Arc<NetTokioView>,
         streams: Vec<Option<TokioStream>>,
     }
 
-    impl NetTokio<'_> {
+    impl NetTokio {
         /// A connector offering `alpn`.
         fn connector(&self, alpn: Vec<String>) -> TlsConnector {
             let mut config = self.view.tls.clone();
@@ -174,11 +176,11 @@ mod net_tokio {
         }
     }
 
-    impl<'a> app::Module<'a> for NetTokio<'a> {
+    impl app::Module<'_> for NetTokio {
         type Vocab = Net;
-        type View = &'a NetTokioView;
+        type View = Arc<NetTokioView>;
 
-        fn new(view: &'a NetTokioView) -> Self {
+        fn new(view: Arc<NetTokioView>) -> Self {
             Self {
                 view,
                 streams: Vec::new(),
@@ -186,7 +188,7 @@ mod net_tokio {
         }
     }
 
-    impl<V: NetIo> ServeAsync<Net, V> for NetTokio<'_> {
+    impl<V: NetIo> ServeAsync<Net, V> for NetTokio {
         async fn serve<B: HostBuffers>(&mut self, ask: NetYield, mut answer: Answer<'_, V, B>) {
             match ask {
                 NetYield::Connect(to) => match self.connect(to.endpoint).await {
@@ -306,8 +308,46 @@ mod net_tokio {
     }
 
     /// The module the catalogue reads.
-    pub type Module<'a> = NetTokio<'a>;
+    pub type Module<'a> = NetTokio;
 
     /// Its slot.
     pub type Slot = slot::Net;
+}
+
+/// The random module: the secure source of the TLS provider, for a SCRAM
+/// client nonce left empty.
+mod random {
+    use io_free::{
+        app::{self, ServeAsync},
+        buffer::HostBuffers,
+        pump::Answer,
+        random::{RandomBytes, RandomError},
+        slot,
+        vocab::Yields,
+    };
+
+    /// Draws the random bytes the coroutines ask for.
+    pub struct RandomTokio;
+
+    impl app::Module<'_> for RandomTokio {
+        type Vocab = RandomBytes;
+        type View = ();
+
+        fn new((): ()) -> Self {
+            Self
+        }
+    }
+
+    impl<V: Yields<RandomBytes>> ServeAsync<RandomBytes, V> for RandomTokio {
+        async fn serve<B: HostBuffers>(&mut self, len: usize, answer: Answer<'_, V, B>) {
+            let mut bytes = vec![0; len];
+            let random = rustls::crypto::ring::default_provider().secure_random;
+            let drawn = random.fill(&mut bytes).map(|()| bytes);
+            answer.reply(V::reply(drawn.map_err(|_| RandomError::Unavailable)));
+        }
+    }
+
+    pub type Module<'a> = RandomTokio;
+
+    pub type Slot = slot::Random;
 }

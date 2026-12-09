@@ -14,7 +14,7 @@ The scripted host of tests/scripted/mod.rs SHALL take the shape io-imap's and io
 
 ## Requirement: Commands run on test catalogues
 
-The tests of the commands SHALL run them on `app!` and `app_async!` catalogues over net modules written in tests/scripted/, never a real server: `net` answering a `Script`, and `replies` answering each read with the next canned reply, accepting every write and failing the read past the last reply as a reset connection. Each module SHALL refuse a network request no SMTP command asks with a wildcard arm. The io-pim backend's tests SHALL run on a catalogue of their own over plain loopback streams. Live tests SHALL run on a catalogue over io-free-hosts' blocking net module, ignored by default.
+The tests of the commands SHALL run them on `app!` and `app_async!` catalogues over net modules written in tests/scripted/ and its random module (tests/scripted/random.rs, the bytes 0, 1, 2 and so on, which `Scripted` gives too), never a real server: `net` answering a `Script`, and `replies` answering each read with the next canned reply, accepting every write and failing the read past the last reply as a reset connection. Each module SHALL refuse a network request no SMTP command asks with a wildcard arm. The io-pim backend's tests SHALL run on a catalogue of their own over plain loopback streams. Live tests SHALL run on a catalogue over io-free-hosts' blocking net module and its random module, ignored by default.
 
 ## Requirement: Tests through the public API live in tests/
 

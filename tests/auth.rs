@@ -983,9 +983,11 @@ mod auth_scram_sha_256 {
         assert!(!SmtpAuthScramSha256Options::default().ensure_capabilities);
     }
 
-    /// RFC 5802 reads an empty nonce as none: it never reaches the wire.
+    /// RFC 5802 reads an empty nonce as none, so the coroutine draws one
+    /// from the host's random bytes before any write: 18 of them in base64,
+    /// which the client-first-message carries.
     #[test]
-    fn empty_nonce_fails_before_any_write() {
+    fn an_empty_nonce_is_drawn_from_the_host() {
         let creds = SaslScramCreds {
             username: "user".to_string(),
             password: SecretString::from("pencil".to_string()),
@@ -998,14 +1000,16 @@ mod auth_scram_sha_256 {
         let io = Io::<Smtp>::new();
         let auth = smtp_auth_scram_sha256(io, HANDLE, creds, &domain, &opts);
 
-        let err = script(auth, &[]).unwrap_err();
-        assert!(
-            matches!(err, SmtpAuthScramSha256Error::NonceEmpty),
-            "{err:?}"
+        let command = format!(
+            "AUTH SCRAM-SHA-256 {}\r\n",
+            encode("n,,n=user,r=AAECAwQFBgcICQoLDA0ODxAR")
         );
-        assert_eq!(
-            err.to_string(),
-            "SMTP AUTH SCRAM-SHA-256 failed: empty client nonce"
+        let steps = [Write(command.as_bytes()), Read(b"535 5.7.8 denied\r\n")];
+
+        let err = script(auth, &steps).unwrap_err();
+        assert!(
+            matches!(err, SmtpAuthScramSha256Error::Rejected { code: 535, .. }),
+            "{err:?}"
         );
     }
 

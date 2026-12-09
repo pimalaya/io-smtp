@@ -7,6 +7,10 @@
 //! proof, the server messages and the server signature. A server ending the
 //! exchange without proving itself is refused, never believed.
 //!
+//! The client nonce travels with the credentials; left empty, the
+//! coroutine draws one from the host's random bytes (io-free's
+//! `RandomBytes`) before anything is written.
+//!
 //! # Example
 //!
 //! ```rust,no_run
@@ -34,7 +38,7 @@
 //! // A ready stream: connected, TLS negotiated, EHLO done.
 //! let mut stream = TcpStream::connect("localhost:25").unwrap();
 //!
-//! // A real client draws its nonce from a cryptographic source.
+//! // A nonce given is sent as is; an empty one is drawn from the host.
 //! let creds = SaslScramCreds {
 //!     username: "alice".into(),
 //!     password: SecretString::from("secret".to_string()),
@@ -78,7 +82,7 @@ use core::{error::Error, fmt};
 use alloc::{borrow::Cow, string::String, vec::Vec};
 
 use base64_codec::codec::Base64Codec;
-use io_free::{io::Io, net::Handle};
+use io_free::{io::Io, net::Handle, random::RandomError};
 use io_sasl::{
     coroutine::SaslArg,
     rfc5802::{SaslScramCreds, SaslScramError, SaslScramOptions},
@@ -88,7 +92,7 @@ use log::debug;
 use secrecy::SecretBox;
 
 use crate::{
-    coroutine::SmtpIo,
+    coroutine::SmtpAuthenticateIo,
     rfc4954::{
         auth::{SmtpAuthCommand, SmtpAuthMechanism},
         auth_data::SmtpAuthChallengeError,
@@ -100,6 +104,10 @@ use crate::{
 
 /// The mechanism name, as on the wire.
 pub const SCRAM_SHA_256: &str = "SCRAM-SHA-256";
+
+/// The random bytes a client nonce left empty is drawn from: 144 bits,
+/// 24 characters once in base64.
+const NONCE_LEN: usize = 18;
 
 /// The failure of [`smtp_auth_scram_sha256`].
 #[derive(Debug)]
@@ -123,8 +131,9 @@ pub enum SmtpAuthScramSha256Error {
     Send(SmtpCommandSendError),
     /// The capability refresh after success failed.
     Ehlo(SmtpEhloError),
-    /// The credentials carry no client nonce: nothing was written.
-    NonceEmpty,
+    /// The client nonce left empty could not be drawn: the host's random
+    /// bytes failed, before anything was written.
+    Random(RandomError),
 }
 
 impl fmt::Display for SmtpAuthScramSha256Error {
@@ -140,7 +149,9 @@ impl fmt::Display for SmtpAuthScramSha256Error {
                 f.write_str("SMTP AUTH SCRAM-SHA-256 failed")
             }
             Self::Ehlo(err) => fmt::Display::fmt(err, f),
-            Self::NonceEmpty => f.write_str("SMTP AUTH SCRAM-SHA-256 failed: empty client nonce"),
+            Self::Random(_) => {
+                f.write_str("SMTP AUTH SCRAM-SHA-256 failed: client nonce not drawn")
+            }
         }
     }
 }
@@ -152,8 +163,15 @@ impl Error for SmtpAuthScramSha256Error {
             Self::Mechanism(err) => Some(err),
             Self::Send(err) => Some(err),
             Self::Ehlo(err) => err.source(),
+            Self::Random(err) => Some(err),
             _ => None,
         }
+    }
+}
+
+impl From<RandomError> for SmtpAuthScramSha256Error {
+    fn from(err: RandomError) -> Self {
+        Self::Random(err)
     }
 }
 
@@ -206,21 +224,24 @@ impl Default for SmtpAuthScramSha256Options {
 
 /// Authenticates with AUTH SCRAM-SHA-256.
 ///
-/// The credentials carry the client nonce: the coroutine draws nothing, and
-/// refuses an empty one before any write (RFC 5802 §5.1). A
-/// server-final-message may come in the success reply, behind its enhanced
-/// status code (RFC 4954 §4): it goes to the mechanism too.
-pub async fn smtp_auth_scram_sha256<V: SmtpIo>(
+/// The credentials carry the client nonce, which RFC 5802 wants
+/// unpredictable. One left empty is drawn before any write: 18 random bytes
+/// asked of the host, in base64, a failure being `Random`. One given is
+/// sent untouched. A server-final-message may come in the success reply,
+/// behind its enhanced status code (RFC 4954 §4): it goes to the mechanism
+/// too.
+pub async fn smtp_auth_scram_sha256<V: SmtpAuthenticateIo>(
     io: Io<V>,
     handle: Handle,
-    creds: SaslScramCreds,
+    mut creds: SaslScramCreds,
     domain: &SmtpEhloDomain<'_>,
     opts: &SmtpAuthScramSha256Options,
 ) -> Result<(), SmtpAuthScramSha256Error> {
     type E = SmtpAuthScramSha256Error;
 
     if creds.nonce.is_empty() {
-        return Err(E::NonceEmpty);
+        let random = io.random_bytes(NONCE_LEN).await?;
+        Base64Codec::default().encode_vec(&random, &mut creds.nonce);
     }
 
     let mut mechanism = SaslScramSha256::new(creds, opts.scram.clone());

@@ -1,10 +1,11 @@
 //! # Scripted hosts
 //!
 //! Hosts running coroutines with no socket: [`Scripted`] pumps a coroutine
-//! over [`Smtp`], checking each request against the next step of a script;
-//! [`net`] and [`replies`] are net modules for test catalogues, the first
-//! following a script the same way, the second answering each read with the
-//! next reply, then failing it as a reset connection.
+//! over [`Smtp`], checking each network request against the next step of a
+//! script and giving random bytes 0, 1, 2 and so on; [`net`] and [`replies`]
+//! are net modules for test catalogues, the first following a script the
+//! same way, the second answering each read with the next reply, then
+//! failing it as a reset connection; [`random`] is their random module.
 //!
 //! A canned read larger than the free space of the buffer is handed over in as
 //! many reads as it takes.
@@ -12,6 +13,7 @@
 #![allow(dead_code)]
 
 pub mod net;
+pub mod random;
 pub mod replies;
 
 use core::{future::Future, pin::pin};
@@ -28,7 +30,7 @@ use io_free::{
     pump::{Answer, Pump, PumpState},
     vocab::Yields,
 };
-use io_smtp::coroutine::{Smtp, SmtpYield};
+use io_smtp::coroutine::{Smtp, SmtpOutput, SmtpYield};
 
 /// The handle every scripted connection gets.
 pub const HANDLE: Handle = Handle(0);
@@ -204,6 +206,10 @@ impl<'a> Scripted<'a> {
                     request: SmtpYield::Net(ask),
                     answer,
                 } => script.answer(ask, answer),
+                PumpState::Yielded {
+                    request: SmtpYield::Random(len),
+                    answer,
+                } => answer.reply(SmtpOutput::Random(Ok(counting(len)))),
                 PumpState::Complete(output) => break output,
             }
         }
@@ -246,6 +252,12 @@ pub fn describe(ask: NetYield) -> String {
 
 fn escape(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// The random bytes [`Scripted`] gives: 0, 1, 2 and so on, as [`random`]
+/// does.
+pub fn counting(len: usize) -> Vec<u8> {
+    (0..len).map(|n| n as u8).collect()
 }
 
 /// The error of a request a script has no transport for.
