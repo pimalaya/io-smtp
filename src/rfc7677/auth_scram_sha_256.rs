@@ -123,6 +123,8 @@ pub enum SmtpAuthScramSha256Error {
     Send(SmtpCommandSendError),
     /// The capability refresh after success failed.
     Ehlo(SmtpEhloError),
+    /// The credentials carry no client nonce: nothing was written.
+    NonceEmpty,
 }
 
 impl fmt::Display for SmtpAuthScramSha256Error {
@@ -138,6 +140,7 @@ impl fmt::Display for SmtpAuthScramSha256Error {
                 f.write_str("SMTP AUTH SCRAM-SHA-256 failed")
             }
             Self::Ehlo(err) => fmt::Display::fmt(err, f),
+            Self::NonceEmpty => f.write_str("SMTP AUTH SCRAM-SHA-256 failed: empty client nonce"),
         }
     }
 }
@@ -203,7 +206,8 @@ impl Default for SmtpAuthScramSha256Options {
 
 /// Authenticates with AUTH SCRAM-SHA-256.
 ///
-/// The credentials carry the client nonce: the coroutine draws nothing. A
+/// The credentials carry the client nonce: the coroutine draws nothing, and
+/// refuses an empty one before any write (RFC 5802 §5.1). A
 /// server-final-message may come in the success reply, behind its enhanced
 /// status code (RFC 4954 §4): it goes to the mechanism too.
 pub async fn smtp_auth_scram_sha256<V: SmtpIo>(
@@ -214,6 +218,10 @@ pub async fn smtp_auth_scram_sha256<V: SmtpIo>(
     opts: &SmtpAuthScramSha256Options,
 ) -> Result<(), SmtpAuthScramSha256Error> {
     type E = SmtpAuthScramSha256Error;
+
+    if creds.nonce.is_empty() {
+        return Err(E::NonceEmpty);
+    }
 
     let mut mechanism = SaslScramSha256::new(creds, opts.scram.clone());
     let payload = sasl_resume::<_, E>(&mut mechanism, SaslArg::None)?.unwrap_or_default();

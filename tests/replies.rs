@@ -1,6 +1,6 @@
 //! # Replies
 //!
-//! How a client reads replies, however the server's bytes are cut.
+//! How a command reads replies, however the server's bytes are cut.
 
 #![cfg(feature = "client")]
 
@@ -8,9 +8,33 @@ mod scripted;
 
 use std::error::Error;
 
-use io_smtp::{client::SmtpClient, rfc5321::ehlo_domain::SmtpEhloDomain};
+use io_smtp::{
+    client::{SmtpRun, SmtpSession},
+    rfc5321::ehlo_domain::SmtpEhloDomain,
+};
 
-use crate::scripted::Replies;
+use crate::{replying::App, scripted::HANDLE};
+
+mod replying {
+    io_free::app! {
+        net: crate::scripted::replies;
+    }
+}
+
+/// A catalogue answering each read with the next of `replies`.
+fn replying<'a>(replies: impl IntoIterator<Item = &'a [u8]>) -> App<'static> {
+    let mut app = App::new(&());
+    app.modules.net.reply(replies);
+    app
+}
+
+/// A fresh session on [`HANDLE`].
+fn session() -> SmtpSession {
+    SmtpSession {
+        handle: HANDLE,
+        lost: false,
+    }
+}
 
 /// Every message of the chain, outermost first.
 fn chain(err: &(dyn Error + 'static)) -> Vec<String> {
@@ -27,10 +51,11 @@ fn chain(err: &(dyn Error + 'static)) -> Vec<String> {
 
 /// Reads the greeting then sends NOOP, returning how each ended.
 fn greeting_then_noop(chunks: Vec<&'static [u8]>) -> (Result<String, String>, Result<(), String>) {
-    let mut client = Replies::new(chunks);
-    let greeting = client.greeting();
+    let mut app = replying(chunks);
+    let mut session = session();
+    let greeting = app.smtp_greeting_get(&mut session);
     let greeting = greeting.map(|greeting| greeting.domain.to_string());
-    let noop = client.noop();
+    let noop = app.smtp_noop(&mut session);
     (
         greeting.map_err(|e| e.to_string()),
         noop.map_err(|e| e.to_string()),
@@ -50,8 +75,8 @@ fn a_reply_ends_the_same_whatever_the_reads() {
 /// The parse error comes last and names where the reply breaks.
 #[test]
 fn a_malformed_reply_reads_link_by_link() {
-    let mut client = Replies::new([&b"250x a\r\n250 b\r\n"[..]]);
-    let err = client.noop().unwrap_err();
+    let mut app = replying([&b"250x a\r\n250 b\r\n"[..]]);
+    let err = app.smtp_noop(&mut session()).unwrap_err();
 
     let expected = [
         "SMTP NOOP failed",
@@ -65,10 +90,11 @@ fn a_malformed_reply_reads_link_by_link() {
 /// Each failure prints its own level only.
 #[test]
 fn greeting_and_ehlo_failures_give_the_exchange_as_source() {
-    let mut client = Replies::new([&b"220 mx\r\n"[..], b"250-a\r\n25x b\r\n"]);
-    client.greeting().unwrap();
+    let mut app = replying([&b"220 mx\r\n"[..], b"250-a\r\n25x b\r\n"]);
+    let mut opened = session();
+    app.smtp_greeting_get(&mut opened).unwrap();
     let domain = SmtpEhloDomain::try_from("localhost").unwrap();
-    let err = client.ehlo(domain).unwrap_err();
+    let err = app.smtp_ehlo(&mut opened, domain).unwrap_err();
 
     let expected = [
         "SMTP EHLO failed",
@@ -78,8 +104,8 @@ fn greeting_and_ehlo_failures_give_the_exchange_as_source() {
 
     assert_eq!(chain(&err), expected);
 
-    let mut client = Replies::new([]);
-    let err = client.greeting().unwrap_err();
+    let mut app = replying([]);
+    let err = app.smtp_greeting_get(&mut session()).unwrap_err();
 
     let expected = [
         "SMTP greeting failed",

@@ -983,6 +983,32 @@ mod auth_scram_sha_256 {
         assert!(!SmtpAuthScramSha256Options::default().ensure_capabilities);
     }
 
+    /// RFC 5802 reads an empty nonce as none: it never reaches the wire.
+    #[test]
+    fn empty_nonce_fails_before_any_write() {
+        let creds = SaslScramCreds {
+            username: "user".to_string(),
+            password: SecretString::from("pencil".to_string()),
+            nonce: Vec::new(),
+            channel_binding: SaslGs2ChannelBinding::Unsupported,
+        };
+
+        let domain = SmtpEhloDomain::try_from("example.com").unwrap();
+        let opts = SmtpAuthScramSha256Options::default();
+        let io = Io::<Smtp>::new();
+        let auth = smtp_auth_scram_sha256(io, HANDLE, creds, &domain, &opts);
+
+        let err = script(auth, &[]).unwrap_err();
+        assert!(
+            matches!(err, SmtpAuthScramSha256Error::NonceEmpty),
+            "{err:?}"
+        );
+        assert_eq!(
+            err.to_string(),
+            "SMTP AUTH SCRAM-SHA-256 failed: empty client nonce"
+        );
+    }
+
     /// The server proves itself in a last challenge, answered empty.
     ///
     /// The success reply follows, its text base64 or not.

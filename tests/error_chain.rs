@@ -20,7 +20,7 @@ use io_sasl::{
     xoauth2::SaslXoauth2Creds,
 };
 use io_smtp::{
-    client::{SmtpClient, error::SmtpClientError},
+    client::{SmtpRun, SmtpSession, error::SmtpClientError},
     message::SmtpMessageSendOptions,
     rfc5321::{
         domain::SmtpDomain,
@@ -31,7 +31,34 @@ use io_smtp::{
 };
 use secrecy::SecretString;
 
-use crate::scripted::Replies;
+use crate::{replying::App, scripted::HANDLE};
+
+mod replying {
+    io_free::app! {
+        net: crate::scripted::replies;
+    }
+}
+
+mod scripting {
+    io_free::app! {
+        net: crate::scripted::net;
+    }
+}
+
+/// A catalogue answering each read with the next of `replies`.
+fn replying<'a>(replies: impl IntoIterator<Item = &'a [u8]>) -> App<'static> {
+    let mut app = App::new(&());
+    app.modules.net.reply(replies);
+    app
+}
+
+/// A fresh session on [`HANDLE`].
+fn session() -> SmtpSession {
+    SmtpSession {
+        handle: HANDLE,
+        lost: false,
+    }
+}
 
 /// Every message of the chain, outermost first.
 fn chain(err: &(dyn Error + 'static)) -> Vec<String> {
@@ -65,65 +92,71 @@ fn password() -> SecretString {
     SecretString::from("pencil".to_owned())
 }
 
-type Command = fn(&mut Replies) -> Result<(), SmtpClientError>;
+type Command = fn(&mut App<'static>, &mut SmtpSession) -> Result<(), SmtpClientError>;
 
-/// Every client command, its result dropped.
+/// Every command, its result dropped.
 fn commands() -> Vec<(&'static str, Command)> {
     let commands: Vec<(&'static str, Command)> = vec![
-        ("greeting", |c| c.greeting().map(drop)),
-        ("ehlo", |c| c.ehlo(domain()).map(drop)),
-        ("helo", |c| {
-            c.helo(SmtpDomain::try_from("localhost").unwrap())
+        ("greeting", |a, s| a.smtp_greeting_get(s).map(drop)),
+        ("ehlo", |a, s| a.smtp_ehlo(s, domain()).map(drop)),
+        ("helo", |a, s| {
+            a.smtp_helo(s, SmtpDomain::try_from("localhost").unwrap())
         }),
-        ("starttls", |c| c.starttls().map(drop)),
-        ("quit", |c| c.quit()),
-        ("authenticate anonymous", |c| {
+        ("starttls", |a, s| a.smtp_start_tls(s)),
+        ("quit", |a, s| a.smtp_quit(s)),
+        ("authenticate anonymous", |a, s| {
             let sasl = Sasl::Anonymous(SaslAnonymousCreds { message: None });
-            c.authenticate(sasl, domain(), Default::default())
+            a.smtp_authenticate(s, sasl, domain(), Default::default())
         }),
-        ("authenticate login", |c| {
+        ("authenticate login", |a, s| {
             let sasl = Sasl::Login(SaslLoginCreds {
                 username: "user".to_owned(),
                 password: password(),
             });
-            c.authenticate(sasl, domain(), Default::default())
+            a.smtp_authenticate(s, sasl, domain(), Default::default())
         }),
-        ("authenticate plain", |c| {
+        ("authenticate plain", |a, s| {
             let sasl = Sasl::Plain(SaslPlainCreds {
                 authzid: None,
                 authcid: "user".to_owned(),
                 passwd: password(),
             });
-            c.authenticate(sasl, domain(), Default::default())
+            a.smtp_authenticate(s, sasl, domain(), Default::default())
         }),
-        ("authenticate oauthbearer", |c| {
+        ("authenticate oauthbearer", |a, s| {
             let sasl = Sasl::Oauthbearer(SaslOauthbearerCreds {
                 username: "user".to_owned(),
                 host: "localhost".to_owned(),
                 port: 587,
                 token: password(),
             });
-            c.authenticate(sasl, domain(), Default::default())
+            a.smtp_authenticate(s, sasl, domain(), Default::default())
         }),
-        ("authenticate xoauth2", |c| {
+        ("authenticate xoauth2", |a, s| {
             let sasl = Sasl::Xoauth2(SaslXoauth2Creds {
                 username: "user".to_owned(),
                 token: password(),
             });
-            c.authenticate(sasl, domain(), Default::default())
+            a.smtp_authenticate(s, sasl, domain(), Default::default())
         }),
-        ("mail", |c| {
-            c.mail(SmtpReversePath::SmtpMailbox(mailbox("a@localhost")), vec![])
+        ("mail", |a, s| {
+            let from = SmtpReversePath::SmtpMailbox(mailbox("a@localhost"));
+            a.smtp_mail(s, from, vec![])
         }),
-        ("rcpt", |c| {
-            c.rcpt(SmtpForwardPath(mailbox("b@localhost")), vec![])
+        ("rcpt", |a, s| {
+            a.smtp_rcpt(s, SmtpForwardPath(mailbox("b@localhost")), vec![])
         }),
-        ("data", |c| c.data(b"Subject: hi\r\n\r\nHello.\r\n")),
-        ("rset", |c| c.rset()),
-        ("noop", |c| c.noop()),
-        ("raw", |c| c.raw(Cow::Borrowed("VRFY bob")).map(drop)),
-        ("message_send", |c| {
-            c.message_send(
+        ("data", |a, s| {
+            a.smtp_data(s, b"Subject: hi\r\n\r\nHello.\r\n")
+        }),
+        ("rset", |a, s| a.smtp_rset(s)),
+        ("noop", |a, s| a.smtp_noop(s)),
+        ("raw", |a, s| {
+            a.smtp_raw(s, Cow::Borrowed("VRFY bob")).map(drop)
+        }),
+        ("message_send", |a, s| {
+            a.smtp_message_send(
+                s,
                 SmtpReversePath::SmtpMailbox(mailbox("a@localhost")),
                 vec![SmtpForwardPath(mailbox("b@localhost"))],
                 b"Subject: hi\r\n\r\nHello.\r\n",
@@ -144,7 +177,10 @@ fn commands() -> Vec<(&'static str, Command)> {
 }
 
 #[cfg(feature = "scram")]
-fn auth_scram_sha256(client: &mut Replies) -> Result<(), SmtpClientError> {
+fn auth_scram_sha256(
+    app: &mut App<'static>,
+    session: &mut SmtpSession,
+) -> Result<(), SmtpClientError> {
     use io_sasl::{rfc5801::SaslGs2ChannelBinding, rfc5802::SaslScramCreds};
 
     let creds = SaslScramCreds {
@@ -154,7 +190,12 @@ fn auth_scram_sha256(client: &mut Replies) -> Result<(), SmtpClientError> {
         channel_binding: SaslGs2ChannelBinding::Unsupported,
     };
 
-    client.authenticate(Sasl::ScramSha256(creds), domain(), Default::default())
+    app.smtp_authenticate(
+        session,
+        Sasl::ScramSha256(creds),
+        domain(),
+        Default::default(),
+    )
 }
 
 /// Runs every command against `replies`, naming each that repeats a cause.
@@ -162,8 +203,8 @@ fn run_every_command(replies: &[&'static [u8]]) {
     let mut repeats = Vec::new();
 
     for (name, command) in commands() {
-        let mut client = Replies::new(replies.iter().copied());
-        let Err(err) = command(&mut client) else {
+        let mut app = replying(replies.iter().copied());
+        let Err(err) = command(&mut app, &mut session()) else {
             continue;
         };
 
@@ -184,8 +225,8 @@ fn a_failed_read_names_each_cause_once() {
 /// A read failing under NOOP reads as four links, each its own level.
 #[test]
 fn a_failed_read_under_a_command_reads_link_by_link() {
-    let mut client = Replies::new([]);
-    let err = client.noop().unwrap_err();
+    let mut app = replying([]);
+    let err = app.smtp_noop(&mut session()).unwrap_err();
 
     let expected = [
         "SMTP NOOP failed",
@@ -200,10 +241,11 @@ fn a_failed_read_under_a_command_reads_link_by_link() {
 /// The failed recipient comes first, then its RCPT TO step.
 #[test]
 fn a_failed_recipient_gives_its_step_as_source() {
-    let mut client = Replies::new([&b"250 OK\r\n"[..]]);
+    let mut app = replying([&b"250 OK\r\n"[..]]);
 
-    let err = client
-        .message_send(
+    let err = app
+        .smtp_message_send(
+            &mut session(),
             SmtpReversePath::SmtpMailbox(mailbox("a@localhost")),
             vec![SmtpForwardPath(mailbox("b@localhost"))],
             b"Subject: hi\r\n\r\nHello.\r\n",
@@ -239,22 +281,20 @@ fn a_refused_mechanism_names_each_cause_once() {
     run_every_command(&[b"334 \r\n", b"334 \r\n", b"334 \r\n", b"501 cancelled\r\n"]);
 }
 
-/// The session opening fails to connect, through the client's own host.
-#[cfg(feature = "std")]
+/// The session opening fails to connect, the net module refusing it.
 #[test]
 fn a_refused_connection_names_each_cause_once() {
-    use std::net::TcpListener;
+    use io_smtp::session::{SmtpSessionOpenOptions, transport::SmtpSessionTransport};
 
-    use io_smtp::client::{connect::SmtpClientConnectOptions, std::SmtpClientStd};
-    use url::Url;
-
-    let closed = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("smtp://{}", closed.local_addr().unwrap());
-    let url = Url::parse(&url).unwrap();
-    drop(closed);
-
-    let opts = SmtpClientConnectOptions::default();
-    let err = SmtpClientStd::connect(&url, domain(), opts).unwrap_err();
+    let mut app = replying([]);
+    let transport = SmtpSessionTransport::Tcp {
+        host: String::from("localhost"),
+        port: 25,
+    };
+    let opts = SmtpSessionOpenOptions::default();
+    let err = app
+        .smtp_session_open(&transport, domain(), None, &opts)
+        .unwrap_err();
 
     if let Some(messages) = repeated_cause(&err) {
         panic!("connect repeats a cause: {messages:?}");
@@ -274,7 +314,7 @@ mod client {
     use io_free::net::NetError;
     use io_sasl::{mechanism::Sasl, rfc4616::plain::SaslPlainCreds};
     use io_smtp::{
-        client::{error::SmtpClientError, *},
+        client::{SmtpRun, error::SmtpClientError},
         rfc4954::authenticate::SmtpAuthenticateOptions,
         rfc5321::{
             domain::SmtpDomain,
@@ -284,18 +324,28 @@ mod client {
         },
     };
 
-    use crate::scripted::{Scripted, Step, Step::*};
+    use crate::{
+        scripted::{Script, Step, Step::*},
+        scripting::App,
+        session,
+    };
+
+    /// A catalogue answering `steps` in order.
+    fn scripting(steps: &[Step<'static>]) -> App<'static> {
+        let mut app = App::new(&());
+        app.modules.net.script = Script::new(steps);
+        app
+    }
 
     /// Its options reach the mechanism: the EHLO refreshing them follows.
     #[test]
     fn authenticate_runs_the_mechanism_of_the_credentials() {
-        let steps = [
+        let mut app = scripting(&[
             Write(b"AUTH PLAIN AGFsaWNlAHNlY3JldA==\r\n"),
             Read(b"235 2.7.0 Authentication successful\r\n"),
             Write(b"EHLO example.com\r\n"),
             Read(b"250 example.com\r\n"),
-        ];
-        let mut client = Scripted::new(&steps);
+        ]);
         let sasl = Sasl::Plain(SaslPlainCreds {
             authzid: None,
             authcid: String::from("alice"),
@@ -307,31 +357,33 @@ mod client {
             ..Default::default()
         };
 
-        client.authenticate(sasl, domain, opts).unwrap();
-        client.finish();
+        app.smtp_authenticate(&mut session(), sasl, domain, opts)
+            .unwrap();
+        app.modules.net.script.done();
     }
 
     /// The RSET after a refused recipient got no reply: out of step.
     #[test]
     fn a_send_whose_rset_got_no_reply_loses_the_connection() {
-        let steps = [
+        let mut app = scripting(&[
             Write(b"MAIL FROM:<a@x>\r\n"),
             Read(b"250 OK\r\n"),
             Write(b"RCPT TO:<c@x>\r\n"),
             Read(b"550 no such user\r\n"),
             Write(b"RSET\r\n"),
             Read(b""),
-        ];
-        let mut client = Scripted::new(&steps);
+        ]);
         let from = SmtpReversePath::SmtpMailbox(SmtpMailbox::try_from("a@x").unwrap());
         let to = vec![SmtpForwardPath(SmtpMailbox::try_from("c@x").unwrap())];
+        let mut session = session();
 
-        let err = client
-            .message_send(from, to, b"\r\nbody\r\n", Default::default())
+        let err = app
+            .smtp_message_send(&mut session, from, to, b"\r\nbody\r\n", Default::default())
             .unwrap_err();
-        client.finish();
+        app.modules.net.script.done();
 
         assert!(err.is_connection_lost(), "{err:?}");
+        assert!(session.lost);
     }
 
     /// Every command with no failure of its own, alone then within a send.
@@ -366,7 +418,7 @@ mod client {
         };
 
         let fail = |answer: Step<'static>| {
-            let steps = [
+            let mut app = scripting(&[
                 Write(b"HELO example.com\r\n"),
                 answer.clone(),
                 Write(b"MAIL FROM:<a@x>\r\n"),
@@ -381,23 +433,22 @@ mod client {
                 answer.clone(),
                 Write(b"MAIL FROM:<a@x>\r\n"),
                 answer,
-            ];
-            let mut client = Scripted::new(&steps);
+            ]);
             let domain = SmtpDomain::try_from("example.com").unwrap();
             let send = Default::default();
 
             let errs = [
-                client.helo(domain).unwrap_err(),
-                client.mail(from(), Vec::new()).unwrap_err(),
-                client.rcpt(to(), Vec::new()).unwrap_err(),
-                client.noop().unwrap_err(),
-                client.rset().unwrap_err(),
-                client.quit().unwrap_err(),
-                client
-                    .message_send(from(), vec![to()], b"\r\nbody\r\n", send)
+                app.smtp_helo(&mut session(), domain).unwrap_err(),
+                app.smtp_mail(&mut session(), from(), Vec::new())
+                    .unwrap_err(),
+                app.smtp_rcpt(&mut session(), to(), Vec::new()).unwrap_err(),
+                app.smtp_noop(&mut session()).unwrap_err(),
+                app.smtp_rset(&mut session()).unwrap_err(),
+                app.smtp_quit(&mut session()).unwrap_err(),
+                app.smtp_message_send(&mut session(), from(), vec![to()], b"\r\nbody\r\n", send)
                     .unwrap_err(),
             ];
-            client.finish();
+            app.modules.net.script.done();
 
             errs
         };
@@ -436,12 +487,12 @@ mod client {
                 steps.push(Read(b"250 OK\r\n"));
             }
 
-            let mut client = Scripted::new(&steps);
+            let mut app = scripting(&steps);
             let send = Default::default();
-            let err = client
-                .message_send(from(), vec![to()], b"\r\nbody\r\n", send)
+            let err = app
+                .smtp_message_send(&mut session(), from(), vec![to()], b"\r\nbody\r\n", send)
                 .unwrap_err();
-            client.finish();
+            app.modules.net.script.done();
 
             let mut expected = vec![String::from("Recipient <c@x>")];
             expected.extend(levels_of("RCPT TO"));

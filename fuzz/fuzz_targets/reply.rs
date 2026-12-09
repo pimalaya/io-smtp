@@ -179,6 +179,7 @@ fn check<F: Future>(coroutine: F, reads: &[Vec<u8>]) -> (usize, F::Output) {
                     fed += n;
                     answer.filled(params.handle, n);
                 }
+                SmtpYield::Net(_) => unreachable!("SMTP clients ask no other request"),
             },
             PumpState::Complete(output) => break output,
         }

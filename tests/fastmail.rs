@@ -3,7 +3,7 @@
 //! A live submission through Fastmail, ignored by default: set
 //! `FASTMAIL_EMAIL` and `FASTMAIL_APP_PASSWORD`, then pass `--ignored`.
 
-#![cfg(feature = "std")]
+#![cfg(all(feature = "client", feature = "url"))]
 
 mod common;
 

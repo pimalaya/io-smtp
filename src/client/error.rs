@@ -1,13 +1,9 @@
 //! # SMTP client error
 //!
-//! [`SmtpClientError`], the error of every client surface, and the rule
-//! telling whether it lost the connection.
+//! [`SmtpClientError`], the error of every command, and the rule telling
+//! whether it lost the connection.
 
 use core::{error::Error, fmt};
-
-use alloc::{boxed::Box, string::String, vec::Vec};
-
-use io_free::net::connect::NetProfile;
 
 #[cfg(feature = "scram")]
 use crate::rfc7677::auth_scram_sha_256::*;
@@ -22,7 +18,7 @@ use crate::{
     session::error::SmtpSessionOpenError,
 };
 
-/// The error of the client surfaces.
+/// The error of the SMTP commands.
 #[derive(Debug)]
 pub enum SmtpClientError {
     /// HELO, MAIL FROM, RCPT TO, NOOP, RSET or QUIT failed.
@@ -43,19 +39,6 @@ pub enum SmtpClientError {
     Raw(SmtpRawError),
     /// The composite message send coroutine failed.
     MessageSend(SmtpMessageSendError),
-    /// The TLS and session options set two different ALPN lists.
-    ///
-    /// Which one to offer is ambiguous, so the connect fails before any socket.
-    AlpnConflict {
-        /// The protocols of `tls.rustls.alpn`.
-        tls: Vec<String>,
-        /// The protocols of `session.alpn`.
-        session: Vec<String>,
-    },
-    /// A network profile other than 0, the only one the std client holds.
-    ProfileUnsupported(NetProfile),
-    /// The implementor's own transport failed, outside any coroutine.
-    Transport(Box<dyn Error + Send + Sync>),
     /// Refused unwritten: an earlier command lost the connection.
     ConnectionLost,
 }
@@ -77,8 +60,7 @@ impl SmtpClientError {
             Self::Data(err) => data_lost(err),
             Self::Raw(SmtpRawError::Send(_)) => true,
             Self::MessageSend(err) => message_send_lost(err),
-            Self::AlpnConflict { .. } | Self::ProfileUnsupported(_) => false,
-            Self::Transport(_) | Self::ConnectionLost => true,
+            Self::ConnectionLost => true,
         }
     }
 }
@@ -95,16 +77,6 @@ impl fmt::Display for SmtpClientError {
             Self::Data(err) => fmt::Display::fmt(err, f),
             Self::Raw(err) => fmt::Display::fmt(err, f),
             Self::MessageSend(err) => fmt::Display::fmt(err, f),
-            Self::AlpnConflict { tls, session } => write!(
-                f,
-                "ALPN set in the TLS options as {tls:?} and in the session options as {session:?}"
-            ),
-            Self::ProfileUnsupported(profile) => write!(
-                f,
-                "SMTP network profile {} unsupported: the std client connects with profile 0 only",
-                profile.0
-            ),
-            Self::Transport(err) => fmt::Display::fmt(err, f),
             Self::ConnectionLost => {
                 f.write_str("SMTP connection lost: reconnect before sending a command")
             }
@@ -124,8 +96,7 @@ impl Error for SmtpClientError {
             Self::Data(err) => err.source(),
             Self::Raw(err) => err.source(),
             Self::MessageSend(err) => err.source(),
-            Self::Transport(err) => err.source(),
-            _ => None,
+            Self::ConnectionLost => None,
         }
     }
 }
@@ -188,23 +159,25 @@ impl From<SmtpMessageSendError> for SmtpClientError {
 trait SmtpAuthLost {
     /// Whether the exchange lost the connection.
     ///
-    /// Only a refusal read whole, 421 aside, and a success where a challenge
-    /// was expected keep it.
+    /// Only a refusal read whole, 421 aside, a success where a challenge was
+    /// expected, and a refusal before any write keep it.
     fn lost(&self) -> bool;
 }
 
 /// Implements [`SmtpAuthLost`] for AUTH errors.
 ///
-/// Each names its refusal variants, holding a reply code, then the success
-/// read where a challenge was expected, when the mechanism has one.
+/// Each names its refusal variants, holding a reply code, then the variant
+/// keeping the connection without one, when the mechanism has it: the
+/// success read where a challenge was expected, or a refusal before any
+/// write.
 macro_rules! smtp_auth_lost {
-    ($($err:ty => $($refusal:ident)|+ $(, $success:ident)?;)+) => {
+    ($($err:ty => $($refusal:ident)|+ $(, $kept:ident)?;)+) => {
         $(
             impl SmtpAuthLost for $err {
                 fn lost(&self) -> bool {
                     match self {
                         $(Self::$refusal { code, .. })|+ => *code == CLOSING,
-                        $(Self::$success => false,)?
+                        $(Self::$kept => false,)?
                         Self::Ehlo(err) => ehlo_lost(err),
                         Self::Challenge(_) | Self::Mechanism(_) | Self::Send(_) => true,
                     }
@@ -224,7 +197,7 @@ smtp_auth_lost! {
 
 #[cfg(feature = "scram")]
 smtp_auth_lost! {
-    SmtpAuthScramSha256Error => Rejected;
+    SmtpAuthScramSha256Error => Rejected, NonceEmpty;
 }
 
 /// Whether a command failure lost the connection.

@@ -243,6 +243,7 @@ fn serve<F: Future>(
                 SmtpYield::Net(NetYield::Close(_)) => {
                     answer.reply(SmtpOutput::Net(NetOutput::Close(Ok(()))));
                 }
+                SmtpYield::Net(_) => panic!("unexpected network request"),
             },
             PumpState::Complete(output) => break output,
         }

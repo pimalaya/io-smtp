@@ -5,8 +5,8 @@
 //!
 //! Every coroutine is an `async fn` bounded by [`SmtpIo`] or
 //! [`SmtpSessionIo`], so it runs over [`Smtp`] or an application's own
-//! [`vocab!`](io_free::vocab!). [`Smtp`] embeds io-free's whole network
-//! group, which pimalaya-stream's `NetHost::answer` answers in one arm.
+//! [`vocab!`](io_free::vocab!) or `app!` catalogue. [`Smtp`] embeds io-free's
+//! whole network group, which a net module serves in one arm.
 //!
 //! Each vocabulary compiles its own copy of the coroutines: a binary running
 //! SMTP over both [`Smtp`] and its own vocabulary nearly doubles its SMTP

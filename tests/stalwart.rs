@@ -3,7 +3,7 @@
 //! Live runs against a local Stalwart on port 25, unauthenticated, ignored by
 //! default: start it with tests/stalwart.sh, then pass `--ignored`.
 
-#![cfg(feature = "std")]
+#![cfg(all(feature = "client", feature = "url"))]
 
 mod common;
 
@@ -16,7 +16,7 @@ fn stalwart() {
     run_smtp("localhost", Auth::None, "test@pimalaya.org");
 }
 
-/// The std client flow.
+/// The commands flow.
 #[test]
 #[ignore = "requires a running Stalwart instance on localhost:25 and --ignored"]
 fn stalwart_client() {

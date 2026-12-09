@@ -43,11 +43,7 @@ vocab! {
 /// A layer passing every request down untouched.
 ///
 /// The caller pins the inner coroutine and lends a buffer for the whole stream.
-async fn relay<V, F>(io: Io<V>, inner: Pin<&mut F>, buffer: &mut ReadBuffer) -> F::Output
-where
-    V: NetIo,
-    F: Future,
-{
+async fn relay<F: Future>(io: Io<Wire>, inner: Pin<&mut F>, buffer: &mut ReadBuffer) -> F::Output {
     let mut pump = Pump::<Smtp, _, _>::new(inner, buffer);
 
     loop {
@@ -144,6 +140,7 @@ fn serve<F: Future>(coroutine: F) -> F::Output {
                 WireYield::Net(NetYield::Close(_)) => {
                     answer.reply(WireOutput::Net(NetOutput::Close(Ok(()))));
                 }
+                WireYield::Net(_) => panic!("unexpected network request"),
             },
             PumpState::Complete(output) => break output,
         }

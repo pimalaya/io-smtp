@@ -972,6 +972,7 @@ mod client {
                         }
                         SmtpYield::Net(NetYield::TlsUpgrade(_)) => panic!("unexpected TLS upgrade"),
                         SmtpYield::Net(NetYield::Close(_)) => panic!("unexpected close"),
+                        SmtpYield::Net(_) => panic!("unexpected network request"),
                     },
                     PumpState::Complete(output) => break output,
                 }

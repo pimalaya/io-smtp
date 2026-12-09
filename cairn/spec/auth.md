@@ -12,9 +12,16 @@ The `AUTH` extension (RFC 4954) and the SASL mechanisms io-smtp frames over it. 
 
 io-smtp SHALL frame ANONYMOUS (RFC 4505), LOGIN, PLAIN (RFC 4616), OAUTHBEARER (RFC 7628), XOAUTH2 and SCRAM-SHA-256 (RFC 7677), each as its own coroutine: ANONYMOUS, LOGIN, PLAIN and XOAUTH2 under the `sasl` module, OAUTHBEARER under `rfc7628`, SCRAM-SHA-256 under `rfc7677`. SCRAM-SHA-256 SHALL sit behind the `scram` feature, which is what pulls the hash crates; the rest SHALL be unconditional.
 
-`rfc4954::authenticate::smtp_authenticate` SHALL run the coroutine of the mechanism the credentials (io-sasl's `Sasl`) name, with `SmtpAuthenticateOptions`, and SHALL be the only SASL method of the client traits, `authenticate(sasl, domain, opts)`, and the SASL step of `smtp_session_open`.
+`rfc4954::authenticate::smtp_authenticate` SHALL run the coroutine of the mechanism the credentials (io-sasl's `Sasl`) name, with `SmtpAuthenticateOptions`, and SHALL be the only SASL command, `smtp_authenticate(session, sasl, domain, opts)`, and the SASL step of `smtp_session_open`.
 
-The `scram` feature SHALL NOT pull `rand`: the coroutine takes the client nonce with the credentials, so the coroutine layer with `scram` builds without std. `rand` SHALL come with the `connect` feature, `SmtpClientConnectOptions::prepare` (which `SmtpClientStd::connect` runs) being the only code drawing a nonce (the `pim` backend asks its host the random bytes of its own), and without its default features beyond `thread_rng`.
+The `scram` feature SHALL NOT pull `rand`, nor any feature: the coroutine takes the client nonce with the credentials, so the coroutine layer with `scram` builds without std, and the commands draw no nonce. The `pim` backend asks its host the random bytes of its own.
+
+An empty client nonce SHALL never reach the wire: `smtp_auth_scram_sha256` SHALL fail with `SmtpAuthScramSha256Error::NonceEmpty` before writing anything, and so SHALL `smtp_authenticate` and the SASL step of a session (`SmtpSessionOpenError::AuthScramSha256`) through it. The error SHALL NOT tell a lost connection.
+
+### Scenario: SCRAM credentials without a nonce
+- GIVEN SCRAM-SHA-256 credentials whose nonce is empty
+- WHEN a session opens with them
+- THEN it fails with `AuthScramSha256(NonceEmpty)` after EHLO, no AUTH written, the connection kept
 
 io-sasl computes more mechanisms than this crate frames. Credentials for one io-smtp has no coroutine for SHALL fail `smtp_authenticate` with `SmtpAuthenticateError::UnsupportedMechanism`, and a session with `SmtpSessionOpenError::UnsupportedMechanism`, naming the mechanism, before anything is written, rather than skipping the exchange silently: a caller learns which of its credentials this crate cannot use. A mechanism io-sasl gains under a feature this crate does not enable falls into that same arm, so a build combining the two cannot authenticate by accident.
 
@@ -41,11 +48,11 @@ A server advertising no `AUTH` line SHALL yield an empty result. Unlike IMAP, wh
 
 ## Requirement: The OAuth mechanisms are verified live
 
-OAUTHBEARER and XOAUTH2 SHALL each be exercised by an ignored live test against Gmail's submission service, authenticating as a Workspace test user with a token the test mints from a service account key, so the suite runs unattended. The tests SHALL go through `SmtpClientStd::connect`, one over implicit TLS and one over STARTTLS, so the session layer and the upgrade are verified against a real server too. XOAUTH2 SHALL also be exercised against Exchange Online's submission service, over STARTTLS, acting on a test mailbox with an app-only token the test mints through the client credentials grant; Exchange advertises no OAUTHBEARER. Each test message SHALL go to the authenticated mailbox only.
+OAUTHBEARER and XOAUTH2 SHALL each be exercised by an ignored live test against Gmail's submission service, authenticating as a Workspace test user with a token the test mints from a service account key, so the suite runs unattended. The tests SHALL go through the `smtp_session_open` command on an `app!` catalogue over io-free-hosts' blocking net module, one over implicit TLS and one over STARTTLS, so the session layer and the upgrade are verified against a real server too. XOAUTH2 SHALL also be exercised against Exchange Online's submission service, over STARTTLS, acting on a test mailbox with an app-only token the test mints through the client credentials grant; Exchange advertises no OAUTHBEARER. The tokens SHALL be minted through io-oauth's commands (`Oauth20Run`) on a catalogue of the same modules. Each test message SHALL go to the authenticated mailbox only.
 
 ## Requirement: A rejected token and a whole message are verified live
 
-An ignored live test against Exchange Online SHALL connect with a token the server refuses and expect the failure at the XOAUTH2 step, refused outright with no error challenge. Another SHALL send one message through `SmtpClient::message_send`, the one-call exchange a mail client uses, to the authenticated mailbox only.
+An ignored live test against Exchange Online SHALL connect with a token the server refuses and expect the failure at the XOAUTH2 step, refused outright with no error challenge. Another SHALL send one message through the `smtp_message_send` command, the one-call exchange a mail client uses, to the authenticated mailbox only.
 
 ## Requirement: The XOAUTH2 error challenge is verified live
 
@@ -77,7 +84,7 @@ LOGIN prompted a third time is a refusal read whole, so when its `*` is not writ
 
 ## Requirement: The SCRAM iteration count is bounded
 
-The iteration count a server announces in its server-first-message SHALL be checked against a floor and a ceiling before any key is derived, the derivation running inside one resume for as long as the count says. The bounds SHALL default to those of io-sasl, 4096 and five million, and SHALL be reachable at every layer running the exchange: `SmtpAuthScramSha256Options::scram`, `SmtpSessionOpenOptions::scram_min_iterations` and `scram_max_iterations`, which `SmtpClientStd::connect` hands over with the rest of the session options, and `SmtpAuthenticateOptions::scram`, the options argument of `authenticate` on both client traits.
+The iteration count a server announces in its server-first-message SHALL be checked against a floor and a ceiling before any key is derived, the derivation running inside one resume for as long as the count says. The bounds SHALL default to those of io-sasl, 4096 and five million, and SHALL be reachable at every layer running the exchange: `SmtpAuthScramSha256Options::scram`, `SmtpSessionOpenOptions::scram_min_iterations` and `scram_max_iterations`, which the `smtp_session_open` command hands over with the rest of the session options, and `SmtpAuthenticateOptions::scram`, the options argument of the `smtp_authenticate` command.
 
 The two session fields SHALL exist in every build, so that a struct literal of the session options does not depend on the `scram` feature; without the feature nothing reads them.
 

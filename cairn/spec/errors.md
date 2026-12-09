@@ -28,10 +28,10 @@ A command with no failure of its own (HELO, MAIL FROM, RCPT TO, NOOP, RSET, QUIT
 
 A command with a failure of its own SHALL keep its own error enum, with its own `Rejected` and `Send` variants where it has them (the greeting, EHLO, STARTTLS, DATA, the six AUTH exchanges; the raw passthrough has `Send` alone): none of them runs on that step.
 
-`SmtpClientError` SHALL hold the common error in one variant, `Command(SmtpCommandError)`, with a `From`, so `run` takes those coroutines. `SmtpMessageSendError` SHALL hold it in `MailFrom` and in the `error` of `RcptTo`, and SHALL have no `From` for it: two variants holding the same error, each site maps by name.
+`SmtpClientError` SHALL hold the common error in one variant, `Command(SmtpCommandError)`, with a `From`, so `SmtpSession::run` takes those coroutines. `SmtpMessageSendError` SHALL hold it in `MailFrom` and in the `error` of `RcptTo`, and SHALL have no `From` for it: two variants holding the same error, each site maps by name.
 
 ### Scenario: A command refused through the client
-- GIVEN each of HELO, MAIL FROM, RCPT TO, NOOP, RSET and QUIT, and the MAIL FROM of a message send, answered `550 no` through a client
+- GIVEN each of HELO, MAIL FROM, RCPT TO, NOOP, RSET and QUIT, and the MAIL FROM of a message send, answered `550 no` through the commands
 - WHEN its error chain is walked through `source()`
 - THEN it reads `SMTP <COMMAND> failed: rejected 550 no` alone, naming the command sent, and the connection is kept
 
@@ -42,7 +42,7 @@ A command with a failure of its own SHALL keep its own error enum, with its own 
 
 ## Requirement: A lost connection is told apart
 
-`SmtpClientError::is_connection_lost` SHALL be true for a failure that may leave a reply, or part of one, on the stream: a network failure or a deadline passed, the end of the stream, a reply past `SMTP_MAX_REPLY_LEN` or that does not parse, `SmtpDataError::Unconfirmed`, bytes past a STARTTLS reply (`Injection`, `StartTlsInjection`), an AUTH exchange failing on a challenge or in its mechanism, a failed RSET after a refused transaction (`SmtpMessageSendError::ResetFailed`), `Transport` and `ConnectionLost`. It SHALL be true too for a command refused with 421, whatever the command or the step of a message send or of a session open: the server is closing the connection (RFC 5321 section 3.8). It SHALL be false for any other refusal read whole, for a success reply where an AUTH challenge was expected, and for a refusal before any write (`AlpnConflict`, `ProfileUnsupported`, `StartTlsOverTls`, `StartTlsOverUnix`, `UnsupportedMechanism`, the URL errors). No error reports bytes past a greeting, which stay unread for the next reply. A 421 failing no command is not told: the reply `smtp_raw` returns as its answer, and the reply to the `RSET` a message send recovers with.
+`SmtpClientError::is_connection_lost` SHALL be true for a failure that may leave a reply, or part of one, on the stream: a network failure or a deadline passed, the end of the stream, a reply past `SMTP_MAX_REPLY_LEN` or that does not parse, `SmtpDataError::Unconfirmed`, bytes past a STARTTLS reply (`Injection`, `StartTlsInjection`), an AUTH exchange failing on a challenge or in its mechanism, a failed RSET after a refused transaction (`SmtpMessageSendError::ResetFailed`), and `ConnectionLost`. It SHALL be true too for a command refused with 421, whatever the command or the step of a message send or of a session open: the server is closing the connection (RFC 5321 section 3.8). It SHALL be false for any other refusal read whole, for a success reply where an AUTH challenge was expected, and for a refusal before any write (`StartTlsOverTls`, `StartTlsOverUnix`, `UnsupportedMechanism`, the URL errors). No error reports bytes past a greeting, which stay unread for the next reply. A 421 failing no command is not told: the reply `smtp_raw` returns as its answer, and the reply to the `RSET` a message send recovers with.
 
 Every variant of `SmtpClientError`, and of each coroutine error it holds, SHALL be classed by name, with no wildcard over them.
 

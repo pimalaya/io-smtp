@@ -1,22 +1,27 @@
 //! # Live flows
 //!
-//! The flows the live suites share: the raw coroutines pumped over a
-//! pimalaya-stream socket, or [`SmtpClientStd`] end to end.
+//! The flows the live suites share, on an `app!` catalogue over
+//! io-free-hosts' blocking net module: the raw coroutines run one by one,
+//! or the commands of `SmtpRun` end to end.
 
 #![allow(dead_code)]
-#![cfg(feature = "std")]
+#![cfg(all(feature = "client", feature = "url"))]
 
-use std::{
-    io::{Read, Write},
-    pin::pin,
-};
+use std::time::Duration;
 
 use bounded_static::IntoBoundedStatic;
-use io_free::{buffer::*, io::*, net::*, pump::*};
+use io_free::{
+    buffer::ReadBuffers,
+    net::{
+        Handle,
+        connect::{NetEndpoint, NetProfile},
+    },
+    run::Run,
+};
+use io_free_hosts::net::view::NetView;
 use io_sasl::mechanism::Sasl;
 use io_smtp::{
-    client::{SmtpClient, connect::SmtpClientConnectOptions, std::SmtpClientStd},
-    coroutine::*,
+    client::SmtpRun,
     message::{SmtpMessageSendOptions, smtp_message_send},
     rfc1870::size::SmtpSizeCapability,
     rfc3461::parameter::{SmtpDsnNotify, SmtpDsnRet},
@@ -41,17 +46,19 @@ use io_smtp::{
         auth_plain::{SmtpAuthPlainOptions, smtp_auth_plain},
     },
     send::SMTP_MAX_REPLY_LEN,
-    session::SmtpSessionOpenOptions,
-};
-use pimalaya_stream::{
-    stream::{Stream, TcpConnectOptions, TlsConnectOptions},
-    tls::Tls,
+    session::{SmtpSessionOpenOptions, transport::SmtpSessionTransport},
 };
 use secrecy::SecretString;
 use url::Url;
 
-/// The stream every raw coroutine runs on.
-const HANDLE: Handle = Handle(0);
+/// The catalogue of the live suites, the clock for the token exchanges.
+mod live {
+    io_free::app! {
+        net: io_free_hosts::net::std;
+        env: io_free_hosts::env::std;
+        time: io_free_hosts::time::std;
+    }
+}
 
 /// The mechanism of a test run.
 pub enum Auth {
@@ -60,77 +67,71 @@ pub enum Auth {
     Login { username: String, password: String },
 }
 
+/// The network settings of a run: the default TLS and the system's proxy,
+/// each socket operation bounded by a minute.
+pub fn view() -> NetView {
+    let deadline = Some(Duration::from_secs(60));
+
+    NetView {
+        connect_timeout: deadline,
+        read_timeout: deadline,
+        write_timeout: deadline,
+        ..Default::default()
+    }
+}
+
+/// A catalogue on `view`, its read buffers bounded at twice the longest
+/// reply, so a reply too long fails in its coroutine first.
+pub fn app(view: &NetView) -> live::App<'_> {
+    let mut app = live::App::new(view);
+    app.buffers = ReadBuffers::new(4096, 2 * SMTP_MAX_REPLY_LEN);
+    app
+}
+
 /// The raw flow over SMTP, on port 25.
 pub fn run_smtp(host: &str, auth: Auth, email: &str) {
-    let _ = env_logger::try_init();
-    let opts = TcpConnectOptions::default();
-    let stream = Stream::connect_tcp(host, 25, opts).expect("TCP connect");
-    run(stream, auth, email)
+    let endpoint = NetEndpoint::Tcp {
+        host: host.to_owned(),
+        port: 25,
+    };
+
+    run(endpoint, auth, email)
 }
 
 /// The raw flow over SMTPS (implicit TLS).
 pub fn run_smtps(host: &str, port: u16, auth: Auth, email: &str) {
-    let _ = env_logger::try_init();
-    let opts = TlsConnectOptions {
-        tls: Tls::default(),
-        ..Default::default()
+    let endpoint = NetEndpoint::Tls {
+        host: host.to_owned(),
+        port,
+        alpn: Vec::new(),
     };
-    let stream = Stream::connect_tls(host, port, opts).expect("TLS connect");
-    run(stream, auth, email)
+
+    run(endpoint, auth, email)
 }
 
-/// Pumps one coroutine to completion against `stream`.
-///
-/// `buffer` outlives it, so no byte read past a reply is lost to the next one.
-fn complete<S: Read + Write, F: Future>(
-    stream: &mut S,
-    buffer: &mut ReadBuffer,
-    coroutine: F,
-) -> F::Output {
-    let coroutine = pin!(coroutine);
-    let mut pump = Pump::<Smtp, _, _>::new(coroutine, buffer);
-
-    loop {
-        match pump.resume() {
-            PumpState::Yielded {
-                request: ask,
-                mut answer,
-            } => match ask {
-                SmtpYield::Net(NetYield::Read(params)) => {
-                    let spare = answer.spare(params.handle).expect("read buffer");
-                    let n = stream.read(spare).expect("read");
-                    answer.filled(params.handle, n);
-                }
-                SmtpYield::Net(NetYield::Write(params)) => {
-                    stream.write_all(&params.bytes).expect("write");
-                    stream.flush().expect("flush");
-
-                    answer.reply(SmtpOutput::Net(NetOutput::Write(Ok(()))));
-                }
-                _ => panic!("unexpected transport request"),
-            },
-            PumpState::Complete(output) => break output,
-        }
-    }
-}
-
-/// The raw flow, each step through its own coroutine.
+/// The raw flow, each step through its own coroutine, on one catalogue.
 ///
 /// Greeting, HELO, EHLO, AUTH, NOOP, an aborted transaction, a message, QUIT.
-fn run(mut stream: impl Read + Write, auth: Auth, email: &str) {
+fn run(endpoint: NetEndpoint, auth: Auth, email: &str) {
+    let _ = env_logger::try_init();
+    let view = view();
+    let mut app = app(&view);
+
+    let profile = NetProfile::default();
+    let handle: Handle = app
+        .run(|io| io.connect(endpoint, profile))
+        .expect("connect");
+
     let domain = SmtpDomain::try_from("pimalaya.org").unwrap();
     let ehlo_domain: SmtpEhloDomain<'static> = domain.clone().into();
 
-    let io = Io::<Smtp>::new();
-    let mut buf = ReadBuffer::new(4096, 2 * SMTP_MAX_REPLY_LEN);
-
-    complete(&mut stream, &mut buf, smtp_greeting_get(io, HANDLE))
+    app.run(|io| smtp_greeting_get(io, handle))
         .unwrap_or_else(|err| panic!("GREETING: {err}"));
 
-    complete(&mut stream, &mut buf, smtp_helo(io, HANDLE, &domain))
+    app.run(|io| smtp_helo(io, handle, &domain))
         .unwrap_or_else(|err| panic!("HELO: {err}"));
 
-    complete(&mut stream, &mut buf, smtp_ehlo(io, HANDLE, &ehlo_domain))
+    app.run(|io| smtp_ehlo(io, handle, &ehlo_domain))
         .unwrap_or_else(|err| panic!("EHLO: {err}"));
 
     match auth {
@@ -138,21 +139,20 @@ fn run(mut stream: impl Read + Write, auth: Auth, email: &str) {
         Auth::Plain { username, password } => {
             let password = SecretString::from(password);
             let opts = SmtpAuthPlainOptions::default();
-            let coroutine =
-                smtp_auth_plain(io, HANDLE, None, &username, &password, &ehlo_domain, &opts);
-            complete(&mut stream, &mut buf, coroutine)
-                .unwrap_or_else(|err| panic!("AUTH PLAIN: {err}"));
+            app.run(|io| {
+                smtp_auth_plain(io, handle, None, &username, &password, &ehlo_domain, &opts)
+            })
+            .unwrap_or_else(|err| panic!("AUTH PLAIN: {err}"));
         }
         Auth::Login { username, password } => {
             let password = SecretString::from(password);
             let opts = SmtpAuthLoginOptions::default();
-            let coroutine = smtp_auth_login(io, HANDLE, &username, &password, &ehlo_domain, &opts);
-            complete(&mut stream, &mut buf, coroutine)
+            app.run(|io| smtp_auth_login(io, handle, &username, &password, &ehlo_domain, &opts))
                 .unwrap_or_else(|err| panic!("AUTH LOGIN: {err}"));
         }
     }
 
-    complete(&mut stream, &mut buf, smtp_noop(io, HANDLE))
+    app.run(|io| smtp_noop(io, handle))
         .unwrap_or_else(|err| panic!("NOOP: {err}"));
 
     let mailbox = SmtpMailbox::try_from(email).unwrap();
@@ -160,101 +160,76 @@ fn run(mut stream: impl Read + Write, auth: Auth, email: &str) {
     let reverse_path = SmtpReversePath::SmtpMailbox(mailbox.clone());
     let forward_path = SmtpForwardPath(mailbox);
 
-    complete(
-        &mut stream,
-        &mut buf,
-        smtp_mail(io, HANDLE, &reverse_path, &[]),
-    )
-    .unwrap_or_else(|err| panic!("MAIL FROM (aborted): {err}"));
+    app.run(|io| smtp_mail(io, handle, &reverse_path, &[]))
+        .unwrap_or_else(|err| panic!("MAIL FROM (aborted): {err}"));
 
-    complete(
-        &mut stream,
-        &mut buf,
-        smtp_rcpt(io, HANDLE, &forward_path, &[]),
-    )
-    .unwrap_or_else(|err| panic!("RCPT TO (aborted): {err}"));
+    app.run(|io| smtp_rcpt(io, handle, &forward_path, &[]))
+        .unwrap_or_else(|err| panic!("RCPT TO (aborted): {err}"));
 
-    complete(&mut stream, &mut buf, smtp_rset(io, HANDLE))
+    app.run(|io| smtp_rset(io, handle))
         .unwrap_or_else(|err| panic!("RSET: {err}"));
 
-    let eml = [
-        &format!("From: io-smtp test <{email}>"),
-        &format!("To: io-smtp test <{email}>"),
-        "Subject: io-smtp integration test",
-        "Date: Thu, 01 Jan 2026 00:00:00 +0000",
-        "MIME-Version: 1.0",
-        "Content-Type: text/plain; charset=utf-8",
-        "",
-        "This is an automated test email from io-smtp integration tests.",
-    ]
-    .join("\r\n");
-
+    let eml = message(email);
     let forward_paths = [forward_path];
     let options = SmtpMessageSendOptions::default();
-    let send = smtp_message_send(
-        io,
-        HANDLE,
-        &reverse_path,
-        &forward_paths,
-        eml.as_bytes(),
-        &options,
-    );
-    let refused =
-        complete(&mut stream, &mut buf, send).unwrap_or_else(|err| panic!("send message: {err}"));
+    let refused = app
+        .run(|io| {
+            smtp_message_send(
+                io,
+                handle,
+                &reverse_path,
+                &forward_paths,
+                eml.as_bytes(),
+                &options,
+            )
+        })
+        .unwrap_or_else(|err| panic!("send message: {err}"));
     assert_eq!(refused, [], "refused recipients");
 
-    complete(&mut stream, &mut buf, smtp_quit(io, HANDLE))
+    app.run(|io| smtp_quit(io, handle))
         .unwrap_or_else(|err| panic!("QUIT: {err}"));
+
+    app.close(handle).expect("close");
 }
 
-/// The flow over [`SmtpClientStd`], the client layer consumers use.
+/// The flow over the commands of `SmtpRun`, as applications send.
 ///
-/// After [`SmtpClientStd::connect`]: NOOP, a raw NOOP, an aborted transaction,
-/// a message with SIZE and DSN when advertised, QUIT.
+/// After the session opens: NOOP, a raw NOOP, an aborted transaction, a
+/// message with SIZE and DSN when advertised, QUIT.
 pub fn run_client(url: &str, sasl: Option<Sasl>, email: &str, starttls: bool) {
     let _ = env_logger::try_init();
-    let url = Url::parse(url).expect("parse SMTP URL");
-    let domain = SmtpDomain::try_from("pimalaya.org").unwrap();
+    let view = view();
+    let mut app = app(&view);
 
-    let opts = SmtpClientConnectOptions {
-        sasl,
-        session: SmtpSessionOpenOptions {
-            starttls,
-            ..Default::default()
-        },
+    let url = Url::parse(url).expect("parse SMTP URL");
+    let transport = SmtpSessionTransport::from_url(&url).expect("SMTP URL");
+    let domain = SmtpDomain::try_from("pimalaya.org").unwrap();
+    let opts = SmtpSessionOpenOptions {
+        starttls,
         ..Default::default()
     };
-    let (mut client, capabilities) =
-        SmtpClientStd::connect(&url, domain.into(), opts).expect("connect");
+
+    let (mut session, data) = app
+        .smtp_session_open(&transport, domain.into(), sasl, &opts)
+        .expect("open session");
+    let capabilities = data.capabilities;
     assert!(!capabilities.is_empty(), "no capability after connect");
 
-    client.noop().expect("NOOP");
-    let reply = client.raw("NOOP".into()).expect("RAW");
+    app.smtp_noop(&mut session).expect("NOOP");
+    let reply = app.smtp_raw(&mut session, "NOOP".into()).expect("RAW");
     assert!(reply.starts_with("250"), "RAW NOOP answered {reply}");
 
     let mailbox = SmtpMailbox::try_from(email).unwrap().into_static();
     let reverse_path = SmtpReversePath::SmtpMailbox(mailbox.clone());
     let forward_path = SmtpForwardPath(mailbox);
 
-    client
-        .mail(reverse_path.clone(), Vec::new())
+    app.smtp_mail(&mut session, reverse_path.clone(), Vec::new())
         .expect("MAIL FROM (aborted)");
-    client
-        .rcpt(forward_path.clone(), Vec::new())
+    app.smtp_rcpt(&mut session, forward_path.clone(), Vec::new())
         .expect("RCPT TO (aborted)");
-    client.rset().expect("RSET");
+    app.smtp_rset(&mut session).expect("RSET");
 
-    let eml = [
-        &format!("From: io-smtp test <{email}>"),
-        &format!("To: io-smtp test <{email}>"),
-        "Subject: io-smtp integration test",
-        "Date: Thu, 01 Jan 2026 00:00:00 +0000",
-        "MIME-Version: 1.0",
-        "Content-Type: text/plain; charset=utf-8",
-        "",
-        "This is an automated test email from io-smtp integration tests.",
-    ]
-    .join("\r\n");
+    let eml = message(email);
 
     let advertised = |keyword: &str| {
         capabilities.iter().find(|line| {
@@ -288,11 +263,27 @@ pub fn run_client(url: &str, sasl: Option<Sasl>, email: &str, starttls: bool) {
         assert!(auth.mechanisms().next().is_some(), "empty AUTH line");
     }
 
-    client
-        .mail(reverse_path, mail_parameters)
+    app.smtp_mail(&mut session, reverse_path, mail_parameters)
         .expect("MAIL FROM");
-    client.rcpt(forward_path, rcpt_parameters).expect("RCPT TO");
-    client.data(eml.as_bytes()).expect("DATA");
+    app.smtp_rcpt(&mut session, forward_path, rcpt_parameters)
+        .expect("RCPT TO");
+    app.smtp_data(&mut session, eml.as_bytes()).expect("DATA");
 
-    client.quit().expect("QUIT");
+    app.smtp_quit(&mut session).expect("QUIT");
+    app.close(session.handle).expect("close");
+}
+
+/// The test message, from and to `email`.
+fn message(email: &str) -> String {
+    [
+        &format!("From: io-smtp test <{email}>"),
+        &format!("To: io-smtp test <{email}>"),
+        "Subject: io-smtp integration test",
+        "Date: Thu, 01 Jan 2026 00:00:00 +0000",
+        "MIME-Version: 1.0",
+        "Content-Type: text/plain; charset=utf-8",
+        "",
+        "This is an automated test email from io-smtp integration tests.",
+    ]
+    .join("\r\n")
 }

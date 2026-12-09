@@ -15,9 +15,11 @@ ignore = [
 [sources]
 allow-git = [
   "https://github.com/pimalaya/io-free",
+  "https://github.com/pimalaya/io-free-hosts",
+  "https://github.com/pimalaya/io-http",
+  "https://github.com/pimalaya/io-oauth",
   "https://github.com/pimalaya/io-pim",
-  "https://github.com/pimalaya/io-proxy",
-  "https://github.com/pimalaya/stream",
+  "https://github.com/pimalaya/io-socks",
 ]
 unknown-git = "deny"
 unknown-registry = "deny"

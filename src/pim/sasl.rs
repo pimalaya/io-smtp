@@ -206,7 +206,8 @@ pub(crate) fn smtp_pim_auth_refused(err: &SmtpSessionOpenError) -> bool {
             SmtpAuthScramSha256Error::Mechanism(_)
             | SmtpAuthScramSha256Error::Challenge(_)
             | SmtpAuthScramSha256Error::Send(_)
-            | SmtpAuthScramSha256Error::Ehlo(_) => false,
+            | SmtpAuthScramSha256Error::Ehlo(_)
+            | SmtpAuthScramSha256Error::NonceEmpty => false,
         },
         Session::StartTlsOverTls
         | Session::StartTlsOverUnix

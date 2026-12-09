@@ -17,8 +17,7 @@ I/O-free SMTP library for Rust: client coroutines, an SMTP and LMTP server sessi
 ## Features
 
 - **I/O-free client** (`client`, default): no_std coroutines for every SMTP command, SCRAM-SHA-256 behind `scram` (default).
-- **Blocking client** (`std`, default): TCP, unix and TLS via [pimalaya-stream](https://crates.io/crates/pimalaya-stream)'s `rustls-ring`, `rustls-aws` or `native-tls`.
-- **Connect options** (`connect`): the TLS, proxy and timeout settings of a connect, shared by clients on any runtime.
+- **Commands on any runtime**: blocking or async, the same commands run on your app's catalogue, whatever its net module.
 - **Transport URLs** (`url`): read where the server listens from an `smtp://`, `smtps://` or `unix://` URL.
 - **SMTP and LMTP server** (`server`): an I/O-free submission or LMTP session, the host deciding what to accept.
 - **io-pim backend** (`pim`): message submission for [io-pim](https://github.com/pimalaya/io-pim), one session kept between submissions.
@@ -65,6 +64,26 @@ The LOGIN and XOAUTH2 mechanisms have no RFC: they follow the historical draft a
 [7677]: https://www.rfc-editor.org/rfc/rfc7677
 
 ## Usage
+
+An application declares its catalogue once with io-free's `app!`, a net module among its modules ([io-free-hosts](https://github.com/pimalaya/io-free-hosts) ships one, with TLS and proxies), opens a session, then lends it to each command of `SmtpRun`:
+
+```rust,ignore
+use io_smtp::client::SmtpRun;
+
+io_free::app! {
+    net: io_free_hosts::net::std;
+    env: io_free_hosts::env::std;
+}
+
+let mut app = App::new(&config);
+let (mut session, _) = app.smtp_session_open(&transport, domain, sasl, &opts)?;
+
+app.smtp_message_send(&mut session, from, to, message, Default::default())?;
+app.smtp_quit(&mut session)?;
+app.close(session.handle)?;
+```
+
+An async catalogue (`app_async!`) runs the same commands through `SmtpRunAsync`, each a `Send` future.
 
 See documentation at [docs.rs](https://docs.rs/io-smtp/latest/io_smtp).
 
