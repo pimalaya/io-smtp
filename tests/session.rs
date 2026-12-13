@@ -12,12 +12,10 @@ mod scripted;
 mod session {
     use alloc::{borrow::Cow, string::ToString};
 
-    use io_free::{
-        io::Io,
-        net::{
-            Handle, NetError,
-            connect::{NetEndpoint, NetProfile},
-        },
+    use io_free::{buffer::Handle, io::Io};
+    use io_net::{
+        NetError,
+        connect::{NetEndpoint, NetProfile},
     };
     use io_sasl::{
         login::SaslLoginCreds, mechanism::Sasl, rfc4505::anonymous::SaslAnonymousCreds,
@@ -556,7 +554,8 @@ mod session {
 mod starttls {
     use alloc::{vec, vec::Vec};
 
-    use io_free::{io::Io, net::NetError};
+    use io_free::io::Io;
+    use io_net::NetError;
     use io_smtp::{
         coroutine::Smtp,
         rfc3207::starttls::*,

@@ -8,7 +8,7 @@
 //! exchange without proving itself is refused, never believed.
 //!
 //! The client nonce travels with the credentials; left empty, the
-//! coroutine draws one from the host's random bytes (io-free's
+//! coroutine draws one from the host's random bytes (io-random's
 //! `RandomBytes`) before anything is written.
 //!
 //! # Example
@@ -29,11 +29,11 @@
 //!     rfc7677::auth_scram_sha_256::{SmtpAuthScramSha256Options, smtp_auth_scram_sha256},
 //! };
 //! use io_free::{
-//!     buffer::ReadBuffer,
+//!     buffer::{Handle, ReadBuffer},
 //!     io::Io,
-//!     net::{Handle, NetOutput, NetYield},
 //!     pump::{Pump, PumpState},
 //! };
+//! use io_net::{NetAnswer, NetOutput, NetYield};
 //!
 //! // A ready stream: connected, TLS negotiated, EHLO done.
 //! let mut stream = TcpStream::connect("localhost:25").unwrap();
@@ -82,7 +82,8 @@ use core::{error::Error, fmt};
 use alloc::{borrow::Cow, string::String, vec::Vec};
 
 use base64_codec::codec::Base64Codec;
-use io_free::{io::Io, net::Handle, random::RandomError};
+use io_free::{buffer::Handle, io::Io};
+use io_random::{RandomAsk, RandomError};
 use io_sasl::{
     coroutine::SaslArg,
     rfc5802::{SaslScramCreds, SaslScramError, SaslScramOptions},

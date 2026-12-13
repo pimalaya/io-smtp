@@ -22,6 +22,8 @@ mod common;
 use std::{borrow::Cow, env};
 
 use bounded_static::IntoBoundedStatic;
+use io_free::run::Run;
+use io_net::NetAsk;
 use io_oauth::{
     client::{Oauth20Run, Oauth20Session},
     rfc6749::client_credentials::Oauth20ClientCredentialsRequestParams,
@@ -138,7 +140,7 @@ fn oauth_message_send() {
     )
     .expect("send");
     app.smtp_quit(&mut session).expect("QUIT");
-    app.close(session.handle).expect("close");
+    app.run(|io| io.close(session.handle)).expect("close");
 }
 
 /// Exchange Online's submission port.

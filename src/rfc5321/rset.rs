@@ -16,11 +16,11 @@
 //!     rfc5321::rset::smtp_rset,
 //! };
 //! use io_free::{
-//!     buffer::ReadBuffer,
+//!     buffer::{Handle, ReadBuffer},
 //!     io::Io,
-//!     net::{Handle, NetOutput, NetYield},
 //!     pump::{Pump, PumpState},
 //! };
+//! use io_net::{NetAnswer, NetOutput, NetYield};
 //!
 //! // A connected stream, TLS done, session open
 //! let mut stream = TcpStream::connect("localhost:25").unwrap();
@@ -52,7 +52,7 @@
 //! output.unwrap();
 //! ```
 
-use io_free::{io::Io, net::Handle};
+use io_free::{buffer::Handle, io::Io};
 use log::debug;
 
 use crate::{

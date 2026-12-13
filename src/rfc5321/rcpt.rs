@@ -16,11 +16,11 @@
 //!     rfc5321::{path::SmtpForwardPath, mailbox::SmtpMailbox, rcpt::smtp_rcpt},
 //! };
 //! use io_free::{
-//!     buffer::ReadBuffer,
+//!     buffer::{Handle, ReadBuffer},
 //!     io::Io,
-//!     net::{Handle, NetOutput, NetYield},
 //!     pump::{Pump, PumpState},
 //! };
+//! use io_net::{NetAnswer, NetOutput, NetYield};
 //!
 //! // A connected stream, TLS done, MAIL FROM accepted
 //! let mut stream = TcpStream::connect("localhost:25").unwrap();
@@ -59,7 +59,7 @@ use alloc::{
     vec::Vec,
 };
 
-use io_free::{io::Io, net::Handle};
+use io_free::{buffer::Handle, io::Io};
 use log::debug;
 
 use crate::{

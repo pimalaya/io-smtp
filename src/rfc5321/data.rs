@@ -17,11 +17,11 @@
 //!     rfc5321::data::smtp_data,
 //! };
 //! use io_free::{
-//!     buffer::ReadBuffer,
+//!     buffer::{Handle, ReadBuffer},
 //!     io::Io,
-//!     net::{Handle, NetOutput, NetYield},
 //!     pump::{Pump, PumpState},
 //! };
+//! use io_net::{NetAnswer, NetOutput, NetYield};
 //!
 //! // A connected stream, TLS done, MAIL FROM and RCPT TO accepted
 //! let mut stream = TcpStream::connect("localhost:25").unwrap();
@@ -58,10 +58,8 @@ use core::{error::Error, fmt, mem};
 
 use alloc::{string::String, vec::Vec};
 
-use io_free::{
-    io::{Io, WRITE_CHUNK},
-    net::Handle,
-};
+use io_free::{buffer::Handle, io::Io};
+use io_net::{NET_WRITE_CHUNK, NetAsk};
 use log::{debug, trace};
 use memchr::memchr2;
 
@@ -130,9 +128,9 @@ impl From<SmtpCommandSendError> for SmtpDataError {
 
 /// Sends `DATA`, then `message` (headers and body) and its terminator.
 ///
-/// The body goes in [`WRITE_CHUNK`] writes, one at a time, so the heap holds
-/// one chunk whatever the message. Only [`SmtpDataError::Unconfirmed`], not
-/// the bytes written, tells a host the message may have been delivered.
+/// The body goes in [`NET_WRITE_CHUNK`] writes, one at a time, so the heap
+/// holds one chunk whatever the message. Only [`SmtpDataError::Unconfirmed`],
+/// not the bytes written, tells a host the message may have been delivered.
 pub async fn smtp_data<V: SmtpIo>(
     io: Io<V>,
     handle: Handle,
@@ -148,20 +146,20 @@ pub async fn smtp_data<V: SmtpIo>(
 
     debug!("data accepted, sending body");
 
-    let mut chunk = Vec::with_capacity(message.len().saturating_add(5).min(WRITE_CHUNK));
+    let mut chunk = Vec::with_capacity(message.len().saturating_add(5).min(NET_WRITE_CHUNK));
 
     for mut piece in SmtpDataPieces::new(message) {
         while !piece.is_empty() {
             if chunk.capacity() == 0 {
-                chunk.reserve_exact(WRITE_CHUNK);
+                chunk.reserve_exact(NET_WRITE_CHUNK);
             }
 
-            let room = WRITE_CHUNK - chunk.len();
+            let room = NET_WRITE_CHUNK - chunk.len();
             let (now, rest) = piece.split_at(room.min(piece.len()));
             chunk.extend_from_slice(now);
             piece = rest;
 
-            if chunk.len() == WRITE_CHUNK {
+            if chunk.len() == NET_WRITE_CHUNK {
                 io.write_owned(handle, mem::take(&mut chunk))
                     .await
                     .map_err(SmtpCommandSendError::from)?;

@@ -16,6 +16,8 @@
 
 use std::{env, error::Error, sync::Arc};
 
+use io_free::run::RunAsync;
+use io_net::NetAsk;
 use io_sasl::{mechanism::Sasl, rfc4616::plain::SaslPlainCreds};
 use io_smtp::{
     client::SmtpRunAsync,
@@ -99,7 +101,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     .await??;
 
     app.smtp_quit(&mut session).await?;
-    app.close(session.handle).await?;
+    app.run(|io| io.close(session.handle)).await?;
 
     Ok(())
 }
@@ -110,15 +112,14 @@ mod net_tokio {
 
     use io_free::{
         app::{self, ServeAsync},
-        buffer::HostBuffers,
-        net::{
-            Handle, Net, NetClose, NetError, NetIo, NetRead, NetWrite, NetYield,
-            connect::{NetConnect, NetEndpoint},
-            tls::NetTlsUpgrade,
-        },
+        buffer::{Handle, HostBuffers},
         pump::Answer,
-        slot,
         vocab::Yields,
+    };
+    use io_net::{
+        Net, NetAnswer, NetClose, NetError, NetIo, NetRead, NetSlot, NetWrite, NetYield,
+        connect::{NetConnect, NetEndpoint},
+        tls::NetTlsUpgrade,
     };
     use rustls::{ClientConfig, pki_types::ServerName};
     use tokio::{
@@ -244,7 +245,6 @@ mod net_tokio {
                         *stream = None;
                     }
 
-                    answer.buffers().remove(handle);
                     answer.reply(<V as Yields<NetClose>>::reply(Ok(())));
                 }
                 _ => unimplemented!("a request SMTP never asks"),
@@ -311,7 +311,7 @@ mod net_tokio {
     pub type Module<'a> = NetTokio;
 
     /// Its slot.
-    pub type Slot = slot::Net;
+    pub type Slot = NetSlot;
 }
 
 /// The random module: the secure source of the TLS provider, for a SCRAM
@@ -321,10 +321,9 @@ mod random {
         app::{self, ServeAsync},
         buffer::HostBuffers,
         pump::Answer,
-        random::{RandomBytes, RandomError},
-        slot,
         vocab::Yields,
     };
+    use io_random::{RandomBytes, RandomError, RandomSlot};
 
     /// Draws the random bytes the coroutines ask for.
     pub struct RandomTokio;
@@ -349,5 +348,5 @@ mod random {
 
     pub type Module<'a> = RandomTokio;
 
-    pub type Slot = slot::Random;
+    pub type Slot = RandomSlot;
 }

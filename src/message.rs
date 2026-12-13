@@ -16,11 +16,11 @@
 //!     rfc5321::{path::{SmtpForwardPath, SmtpReversePath}, mailbox::SmtpMailbox},
 //! };
 //! use io_free::{
-//!     buffer::ReadBuffer,
+//!     buffer::{Handle, ReadBuffer},
 //!     io::Io,
-//!     net::{Handle, NetOutput, NetYield},
 //!     pump::{Pump, PumpState},
 //! };
+//! use io_net::{NetAnswer, NetOutput, NetYield};
 //!
 //! // A ready stream: connected, TLS negotiated, authenticated
 //! let mut stream = TcpStream::connect("localhost:25").unwrap();
@@ -72,7 +72,7 @@ use core::{error::Error, fmt};
 use alloc::{borrow::Cow, boxed::Box, string::String, vec::Vec};
 
 use bounded_static::IntoBoundedStatic;
-use io_free::{io::Io, net::Handle};
+use io_free::{buffer::Handle, io::Io};
 use log::debug;
 use memchr::memchr2;
 

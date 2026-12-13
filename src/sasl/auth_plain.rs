@@ -23,11 +23,11 @@
 //!     sasl::auth_plain::{SmtpAuthPlainOptions, smtp_auth_plain},
 //! };
 //! use io_free::{
-//!     buffer::ReadBuffer,
+//!     buffer::{Handle, ReadBuffer},
 //!     io::Io,
-//!     net::{Handle, NetOutput, NetYield},
 //!     pump::{Pump, PumpState},
 //! };
+//! use io_net::{NetAnswer, NetOutput, NetYield};
 //!
 //! // A ready stream: connected, TLS negotiated, EHLO done.
 //! let mut stream = TcpStream::connect("localhost:25").unwrap();
@@ -69,7 +69,7 @@ use core::{error::Error, fmt};
 
 use alloc::string::{String, ToString};
 
-use io_free::{io::Io, net::Handle};
+use io_free::{buffer::Handle, io::Io};
 use io_sasl::rfc4616::plain::{SaslPlain, SaslPlainCreds, SaslPlainError};
 use secrecy::SecretString;
 

@@ -18,11 +18,11 @@
 //!     sasl::auth_anonymous::{SmtpAuthAnonymousOptions, smtp_auth_anonymous},
 //! };
 //! use io_free::{
-//!     buffer::ReadBuffer,
+//!     buffer::{Handle, ReadBuffer},
 //!     io::Io,
-//!     net::{Handle, NetOutput, NetYield},
 //!     pump::{Pump, PumpState},
 //! };
+//! use io_net::{NetAnswer, NetOutput, NetYield};
 //!
 //! // A ready stream: connected, TLS negotiated, EHLO done.
 //! let mut stream = TcpStream::connect("localhost:25").unwrap();
@@ -63,7 +63,7 @@ use core::{error::Error, fmt};
 
 use alloc::string::{String, ToString};
 
-use io_free::{io::Io, net::Handle};
+use io_free::{buffer::Handle, io::Io};
 use io_sasl::rfc4505::anonymous::{SaslAnonymous, SaslAnonymousCreds, SaslAnonymousError};
 
 use crate::{

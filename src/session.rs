@@ -24,11 +24,11 @@
 //!     },
 //! };
 //! use io_free::{
-//!     buffer::ReadBuffer,
+//!     buffer::{Handle, ReadBuffer},
 //!     io::Io,
-//!     net::{Handle, NetOutput, NetYield, connect::NetEndpoint},
 //!     pump::{Pump, PumpState},
 //! };
+//! use io_net::{NetAnswer, NetOutput, NetYield, connect::NetEndpoint};
 //!
 //! let transport = SmtpSessionTransport::Tcp {
 //!     host: String::from("localhost"),
@@ -88,12 +88,10 @@ pub mod transport;
 
 use alloc::{borrow::Cow, string::String, vec::Vec};
 
-use io_free::{
-    io::Io,
-    net::{
-        Handle,
-        connect::{NetEndpoint, NetProfile},
-    },
+use io_free::{buffer::Handle, io::Io};
+use io_net::{
+    NetAsk,
+    connect::{NetEndpoint, NetProfile},
 };
 use io_sasl::mechanism::Sasl;
 #[cfg(feature = "scram")]

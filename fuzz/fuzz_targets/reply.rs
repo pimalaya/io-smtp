@@ -12,11 +12,11 @@ use std::{future::Future, pin::pin};
 
 use arbitrary::Arbitrary;
 use io_free::{
-    buffer::ReadBuffer,
+    buffer::{Handle, ReadBuffer},
     io::Io,
-    net::{Handle, NetOutput, NetYield},
     pump::{Pump, PumpState},
 };
+use io_net::{NetAnswer, NetOutput, NetYield};
 use io_sasl::{
     rfc5801::SaslGs2ChannelBinding,
     rfc5802::{SaslScramCreds, SaslScramOptions},

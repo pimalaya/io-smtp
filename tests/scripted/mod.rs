@@ -21,14 +21,14 @@ use core::{future::Future, pin::pin};
 use std::{collections::VecDeque, io};
 
 use io_free::{
-    buffer::{HostBuffers, ReadBuffer},
-    net::{
-        Handle, NetClose, NetError, NetIo, NetRead, NetWrite, NetYield,
-        connect::{NetConnect, NetConnectTo, NetEndpoint, NetProfile},
-        tls::NetTlsUpgrade,
-    },
+    buffer::{Handle, HostBuffers, ReadBuffer},
     pump::{Answer, Pump, PumpState},
     vocab::Yields,
+};
+use io_net::{
+    NetAnswer, NetClose, NetError, NetIo, NetRead, NetWrite, NetYield,
+    connect::{NetConnect, NetConnectTo, NetEndpoint, NetProfile},
+    tls::NetTlsUpgrade,
 };
 use io_smtp::coroutine::{Smtp, SmtpOutput, SmtpYield};
 
@@ -157,7 +157,6 @@ impl<'a> Script<'a> {
             }
             (NetYield::Close(handle), Some(Step::Close(expected))) => {
                 assert_eq!(handle, expected, "unexpected close");
-                answer.buffers().remove(handle);
                 answer.reply(<V as Yields<NetClose>>::reply(Ok(())));
             }
             (ask, step) => panic!("expected {step:?}, got {}", describe(ask)),

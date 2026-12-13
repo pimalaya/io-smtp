@@ -17,11 +17,11 @@
 //!     rfc5321::{ehlo_domain::SmtpEhloDomain, ehlo::smtp_ehlo},
 //! };
 //! use io_free::{
-//!     buffer::ReadBuffer,
+//!     buffer::{Handle, ReadBuffer},
 //!     io::Io,
-//!     net::{Handle, NetOutput, NetYield},
 //!     pump::{Pump, PumpState},
 //! };
+//! use io_net::{NetAnswer, NetOutput, NetYield};
 //!
 //! // A connected stream, TLS done, greeting read
 //! let mut stream = TcpStream::connect("localhost:25").unwrap();
@@ -65,10 +65,8 @@ use alloc::{
 
 use bounded_static::IntoBoundedStatic;
 use bounded_static_derive::ToStatic;
-use io_free::{
-    io::Io,
-    net::{Handle, NetError},
-};
+use io_free::{buffer::Handle, io::Io};
+use io_net::{NetAsk, NetError};
 use log::{debug, trace};
 
 use crate::{

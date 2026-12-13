@@ -14,12 +14,20 @@ ignore = [
 
 [sources]
 allow-git = [
+  "https://github.com/pimalaya/io-env",
+  "https://github.com/pimalaya/io-env-std",
   "https://github.com/pimalaya/io-free",
-  "https://github.com/pimalaya/io-free-hosts",
   "https://github.com/pimalaya/io-http",
+  "https://github.com/pimalaya/io-net",
+  "https://github.com/pimalaya/io-net-std",
   "https://github.com/pimalaya/io-oauth",
   "https://github.com/pimalaya/io-pim",
+  "https://github.com/pimalaya/io-process",
+  "https://github.com/pimalaya/io-random",
+  "https://github.com/pimalaya/io-random-std",
   "https://github.com/pimalaya/io-socks",
+  "https://github.com/pimalaya/io-time",
+  "https://github.com/pimalaya/io-time-std",
 ]
 unknown-git = "deny"
 unknown-registry = "deny"

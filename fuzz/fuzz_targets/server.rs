@@ -12,11 +12,11 @@ use std::pin::pin;
 
 use arbitrary::Arbitrary;
 use io_free::{
-    buffer::{HostBuffers, ReadBuffer},
+    buffer::{Handle, HostBuffers, ReadBuffer},
     io::Io,
-    net::Handle,
     pump::{Pump, PumpState},
 };
+use io_net::NetAnswer;
 use io_smtp::server::{
     reply::SmtpServerReply,
     session::{

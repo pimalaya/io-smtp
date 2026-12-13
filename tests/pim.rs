@@ -17,9 +17,8 @@ use std::{
 };
 
 use base64_codec::codec::Base64Codec;
-#[cfg(feature = "scram")]
-use io_free::random::RandomError;
-use io_free::{net::NetError, run::Run};
+use io_free::run::Run;
+use io_net::NetError;
 use io_pim::{
     capability::MAIL_SUBMIT,
     error::PimError,
@@ -33,6 +32,8 @@ use io_pim::{
         raw::PimSecretRaw,
     },
 };
+#[cfg(feature = "scram")]
+use io_random::RandomError;
 #[cfg(feature = "scram")]
 use io_sasl::rfc5802::SaslScramError;
 #[cfg(feature = "scram")]
@@ -73,14 +74,13 @@ mod loopback {
 
     use io_free::{
         app::{self, Serve},
-        buffer::HostBuffers,
-        net::{
-            Handle, Net, NetClose, NetError, NetIo, NetRead, NetWrite, NetYield,
-            connect::{NetConnect, NetEndpoint},
-        },
+        buffer::{Handle, HostBuffers},
         pump::Answer,
-        slot,
         vocab::Yields,
+    };
+    use io_net::{
+        Net, NetAnswer, NetClose, NetError, NetIo, NetRead, NetSlot, NetWrite, NetYield,
+        connect::{NetConnect, NetEndpoint},
     };
 
     /// The streams, each at the index of its handle, and what was closed.
@@ -163,7 +163,6 @@ mod loopback {
                 NetYield::Close(handle) => {
                     self.streams[handle.0 as usize] = None;
                     self.closed += 1;
-                    answer.buffers().remove(handle);
                     answer.reply(<V as Yields<NetClose>>::reply(Ok(())));
                 }
                 _ => panic!("unexpected stream request"),
@@ -175,7 +174,7 @@ mod loopback {
     pub type Module<'a> = NetLoopback;
 
     /// Its slot.
-    pub type Slot = slot::Net;
+    pub type Slot = NetSlot;
 }
 
 /// A program printing the password, counting its runs.
@@ -183,11 +182,10 @@ mod exec {
     use io_free::{
         app::{self, Serve},
         buffer::HostBuffers,
-        process::{ProcessCommand, ProcessExec, ProcessOutput},
         pump::Answer,
-        slot,
         vocab::Yields,
     };
+    use io_process::{ProcessCommand, ProcessExec, ProcessOutput, ProcessSlot};
 
     use crate::PASSWORD;
 
@@ -221,7 +219,7 @@ mod exec {
     pub type Module<'a> = ProcessPass;
 
     /// Its slot.
-    pub type Slot = slot::Process;
+    pub type Slot = ProcessSlot;
 }
 
 /// Random bytes answered as set, each length asked kept.
@@ -230,10 +228,9 @@ mod random {
         app::{self, Serve},
         buffer::HostBuffers,
         pump::Answer,
-        random::{RandomBytes, RandomError},
-        slot,
         vocab::Yields,
     };
+    use io_random::{RandomBytes, RandomError, RandomSlot};
 
     /// What each request of random bytes gets, and their lengths.
     #[derive(Debug)]
@@ -265,7 +262,7 @@ mod random {
     pub type Module<'a> = RandomScripted;
 
     /// Its slot.
-    pub type Slot = slot::Random;
+    pub type Slot = RandomSlot;
 }
 
 pim_secret! {

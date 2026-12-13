@@ -15,7 +15,8 @@
 //! parameters, capabilities) build in every configuration. `client` (default)
 //! adds the client coroutines and commands, `server` the server side, `pim`
 //! the io-pim backend, `scram` (default) the SCRAM-SHA-256 mechanism, `url`
-//! reading a transport from a URL. Every configuration is no_std.
+//! reading a transport from a URL. Every configuration is no_std. `client`
+//! and `server` pull io-free and io-net, `client` io-random too.
 //!
 //! There is no TLS nor runtime feature: sockets, TLS and proxies belong to
 //! the net module of the application's catalogue (io-free's `app!`), the
@@ -24,9 +25,10 @@
 //! ## The coroutine contract
 //!
 //! A client coroutine is an `async fn` taking a vocabulary token
-//! ([`io_free::io::Io`]) and a stream handle ([`io_free::net::Handle`]). Each
-//! request it awaits suspends it till its host answers, through a
-//! [`io_free::pump::Pump`]; reads land in the host's bounded buffers.
+//! ([`io_free::io::Io`]) and a stream handle ([`io_free::buffer::Handle`]).
+//! Each request it awaits (io-net's network requests, io-random's bytes)
+//! suspends it till its host answers, through a [`io_free::pump::Pump`];
+//! reads land in the host's bounded buffers.
 //!
 //! Most coroutines send through [`send::smtp_command_send`], one command and
 //! its reply, and only read the reply code. Each command module compiles an

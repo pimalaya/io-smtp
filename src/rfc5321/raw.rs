@@ -21,11 +21,11 @@
 //!     rfc5321::raw::smtp_raw,
 //! };
 //! use io_free::{
-//!     buffer::ReadBuffer,
+//!     buffer::{Handle, ReadBuffer},
 //!     io::Io,
-//!     net::{Handle, NetOutput, NetYield},
 //!     pump::{Pump, PumpState},
 //! };
+//! use io_net::{NetAnswer, NetOutput, NetYield};
 //!
 //! // A connected stream, TLS done, session open
 //! let mut stream = TcpStream::connect("localhost:25").unwrap();
@@ -65,7 +65,7 @@ use core::{
 
 use alloc::{borrow::Cow, string::String, vec::Vec};
 
-use io_free::{io::Io, net::Handle};
+use io_free::{buffer::Handle, io::Io};
 use log::{debug, trace};
 
 use crate::{

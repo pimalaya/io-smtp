@@ -1,13 +1,14 @@
 //! # SMTP vocabulary
 //!
 //! The vocabulary the SMTP coroutines run over, and what they ask of any
-//! other; the core (requests, vocabularies, pump) lives in [io-free](io_free).
+//! other; the core (vocabularies, pump) lives in [io-free](io_free), the
+//! requests in [io-net](io_net) and [io-random](io_random).
 //!
 //! Every coroutine is an `async fn` bounded by [`SmtpIo`],
 //! [`SmtpAuthenticateIo`] or [`SmtpSessionIo`], so it runs over [`Smtp`] or
 //! an application's own [`vocab!`](io_free::vocab!) or `app!` catalogue.
-//! [`Smtp`] embeds io-free's whole network group, which a net module serves
-//! in one arm, and io-free's [`RandomBytes`], which authenticating asks for
+//! [`Smtp`] embeds io-net's whole network group, which a net module serves
+//! in one arm, and io-random's [`RandomBytes`], which authenticating asks for
 //! a SCRAM client nonce left empty.
 //!
 //! Each vocabulary compiles its own copy of the coroutines: a binary running
@@ -26,13 +27,13 @@
 //!     forward::Forward,
 //!     io::Io,
 //!     pump::{Pump, PumpState},
-//!     random::RandomBytes,
 //!     vocab,
 //! };
+//! use io_random::RandomBytes;
 //!
 //! vocab! {
 //!     App, AppYield, AppOutput {
-//!         Net(group io_free::net_group),
+//!         Net(group io_net::net_group),
 //!         Random(RandomBytes),
 //!     }
 //! }
@@ -76,12 +77,9 @@
 //! Without [`Smtp`] elsewhere, the application vocabulary alone is cheaper:
 //! the layer adds a pump and copies each read into its buffer.
 
-use io_free::{
-    net::{NetRead, NetWrite, connect::NetConnect, tls::NetTlsUpgrade},
-    random::{RandomBytes, RandomIo},
-    vocab,
-    vocab::Yields,
-};
+use io_free::{vocab, vocab::Yields};
+use io_net::{NetRead, NetWrite, connect::NetConnect, tls::NetTlsUpgrade};
+use io_random::{RandomBytes, RandomIo};
 
 /// What every SMTP command consumes.
 pub trait SmtpIo: Yields<NetRead> + Yields<NetWrite> {}
@@ -102,7 +100,7 @@ impl<V: SmtpAuthenticateIo + Yields<NetConnect> + Yields<NetTlsUpgrade>> SmtpSes
 
 vocab! {
     Smtp, SmtpYield, SmtpOutput {
-        Net(group io_free::net_group),
+        Net(group io_net::net_group),
         Random(RandomBytes),
     }
 }

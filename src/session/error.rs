@@ -8,7 +8,7 @@ use core::{error::Error, fmt};
 #[cfg(feature = "url")]
 use alloc::string::String;
 
-use io_free::net::NetError;
+use io_net::NetError;
 use io_sasl::mechanism::SaslMechanism;
 
 #[cfg(feature = "scram")]

@@ -8,10 +8,8 @@ use core::{error::Error, fmt, future::Future};
 use alloc::{borrow::Cow, string::String};
 
 use bounded_static::IntoBoundedStatic;
-use io_free::{
-    io::Io,
-    net::{Handle, NetError},
-};
+use io_free::{buffer::Handle, io::Io};
+use io_net::{NetAsk, NetError};
 use log::{debug, trace};
 
 use crate::{

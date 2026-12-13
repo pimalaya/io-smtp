@@ -46,7 +46,7 @@ It SHALL refuse an envelope address SMTP cannot carry (`SmtpPimAddressError`) be
 
 ## Requirement: The SCRAM nonce is asked of the host
 
-`SmtpPimVocab` SHALL ask io-free's `RandomIo` whatever the cargo features. With the `scram` feature, `SmtpPimSasl::ScramSha256` SHALL exist, and a backend configured with it SHALL ask its host 18 random bytes (`RandomBytes`) each time it opens a session, before it resolves the password and before it connects, its client nonce being those bytes in base64: 24 characters, each printable and none a comma (RFC 5802 section 5.1). A `RandomError` SHALL fail the submission as `PimError::Failed`, the error its source, with no connection opened and no secret resolved nor forgotten. A backend configured with another mechanism, or with none, SHALL ask no random bytes.
+`SmtpPimVocab` SHALL ask io-random's `RandomIo` whatever the cargo features. With the `scram` feature, `SmtpPimSasl::ScramSha256` SHALL exist, and a backend configured with it SHALL ask its host 18 random bytes (`RandomBytes`) each time it opens a session, before it resolves the password and before it connects, its client nonce being those bytes in base64: 24 characters, each printable and none a comma (RFC 5802 section 5.1). A `RandomError` SHALL fail the submission as `PimError::Failed`, the error its source, with no connection opened and no secret resolved nor forgotten. A backend configured with another mechanism, or with none, SHALL ask no random bytes.
 
 ### Scenario: The nonce the host drew
 - GIVEN a backend configured with SCRAM-SHA-256, its host answering `RandomBytes` with the 18 bytes 0 to 17

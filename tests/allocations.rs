@@ -15,11 +15,11 @@ use std::{
 };
 
 use io_free::{
-    buffer::{HostBuffers, ReadBuffer},
-    io::{Io, WRITE_CHUNK},
-    net::{Handle, NetOutput, NetYield},
+    buffer::{Handle, HostBuffers, ReadBuffer},
+    io::Io,
     pump::{Pump, PumpState},
 };
+use io_net::{NET_WRITE_CHUNK, NetAnswer, NetOutput, NetYield};
 use io_smtp::{
     coroutine::{Smtp, SmtpOutput, SmtpYield},
     rfc5321::{
@@ -255,6 +255,6 @@ fn data_holds_a_bounded_copy_whatever_the_lines() {
         out.unwrap();
 
         assert!(written > message.len(), "{name}");
-        assert!(peak <= 2 * WRITE_CHUNK, "{name}: peak {peak} bytes");
+        assert!(peak <= 2 * NET_WRITE_CHUNK, "{name}: peak {peak} bytes");
     }
 }

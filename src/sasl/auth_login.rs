@@ -28,11 +28,11 @@
 //!     sasl::auth_login::{SmtpAuthLoginOptions, smtp_auth_login},
 //! };
 //! use io_free::{
-//!     buffer::ReadBuffer,
+//!     buffer::{Handle, ReadBuffer},
 //!     io::Io,
-//!     net::{Handle, NetOutput, NetYield},
 //!     pump::{Pump, PumpState},
 //! };
+//! use io_net::{NetAnswer, NetOutput, NetYield};
 //!
 //! // A ready stream: connected, TLS negotiated, EHLO done.
 //! let mut stream = TcpStream::connect("localhost:25").unwrap();
@@ -77,7 +77,7 @@ use alloc::{
     vec::Vec,
 };
 
-use io_free::{io::Io, net::Handle};
+use io_free::{buffer::Handle, io::Io};
 use io_sasl::{
     coroutine::SaslArg,
     login::{SaslLogin, SaslLoginCreds, SaslLoginError},

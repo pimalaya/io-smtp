@@ -9,22 +9,24 @@
 //! `app!`, a net and a random module among its modules, opens a session and
 //! lends it to each command. The net module owns the sockets, TLS, proxy
 //! and deadlines, the random module draws a SCRAM client nonce left empty;
-//! `App::close` ends the stream.
+//! `app.run(|io| io.close(session.handle))` ends the stream.
 //!
 //! ```rust,ignore
+//! use io_free::run::Run;
+//! use io_net::NetAsk;
 //! use io_smtp::client::SmtpRun;
 //!
 //! io_free::app! {
-//!     net: io_free_hosts::net::std;
-//!     env: io_free_hosts::env::std;
-//!     random: io_free_hosts::random;
+//!     net: io_net_std;
+//!     env: io_env_std;
+//!     random: io_random_std;
 //! }
 //!
 //! let mut app = App::new(&config);
 //! let (mut session, _) = app.smtp_session_open(&transport, domain, sasl, &opts)?;
 //! app.smtp_message_send(&mut session, from, to, message, Default::default())?;
 //! app.smtp_quit(&mut session)?;
-//! app.close(session.handle)?;
+//! app.run(|io| io.close(session.handle))?;
 //! ```
 
 pub mod error;
@@ -33,10 +35,9 @@ use core::future::Future;
 
 use alloc::{borrow::Cow, string::String, vec::Vec};
 
-use io_free::{
-    net::{Handle, NetIo},
-    random::RandomIo,
-};
+use io_free::buffer::Handle;
+use io_net::{NetAsk, NetIo};
+use io_random::RandomIo;
 use io_sasl::mechanism::Sasl;
 use log::debug;
 

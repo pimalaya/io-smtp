@@ -7,10 +7,9 @@ use io_free::{
     app::{self, Serve, ServeAsync},
     buffer::HostBuffers,
     pump::Answer,
-    random::{RandomBytes, RandomError},
-    slot,
     vocab::Yields,
 };
+use io_random::{RandomBytes, RandomError, RandomSlot};
 
 /// What the module was asked, and whether it fails.
 #[derive(Debug, Default)]
@@ -57,4 +56,4 @@ impl<V: Yields<RandomBytes>> ServeAsync<RandomBytes, V> for RandomScripted {
 pub type Module<'a> = RandomScripted;
 
 /// Its slot.
-pub type Slot = slot::Random;
+pub type Slot = RandomSlot;

@@ -10,8 +10,11 @@ use alloc::vec::Vec;
 
 #[cfg(feature = "scram")]
 use base64_codec::codec::Base64Codec;
-use io_free::{io::Io, random::RandomIo};
+use io_free::io::Io;
 use io_pim::{error::PimError, secret::PimSecret};
+#[cfg(feature = "scram")]
+use io_random::RandomAsk;
+use io_random::RandomIo;
 #[cfg(feature = "scram")]
 use io_sasl::rfc5802::SaslScramError;
 use io_sasl::{
@@ -233,10 +236,10 @@ mod tests {
         buffer::ReadBufferNone,
         io::Io,
         pump::{Pump, PumpState},
-        random::RandomBytes,
         vocab,
     };
     use io_pim::secret::raw::PimSecretRaw;
+    use io_random::RandomBytes;
     use io_sasl::mechanism::Sasl;
 
     use crate::{

@@ -65,15 +65,17 @@ The LOGIN and XOAUTH2 mechanisms have no RFC: they follow the historical draft a
 
 ## Usage
 
-An application declares its catalogue once with io-free's `app!`, a net and a random module among its modules ([io-free-hosts](https://github.com/pimalaya/io-free-hosts) ships them, the net one with TLS and proxies, the random one drawing a SCRAM client nonce left empty), opens a session, then lends it to each command of `SmtpRun`:
+An application declares its catalogue once with io-free's `app!`, a net and a random module among its modules ([io-net-std](https://github.com/pimalaya/io-net-std) and [io-random-std](https://github.com/pimalaya/io-random-std) ship them, the net one with TLS and proxies, the random one drawing a SCRAM client nonce left empty), opens a session, then lends it to each command of `SmtpRun`:
 
 ```rust,ignore
+use io_free::run::Run;
+use io_net::NetAsk;
 use io_smtp::client::SmtpRun;
 
 io_free::app! {
-    net: io_free_hosts::net::std;
-    env: io_free_hosts::env::std;
-    random: io_free_hosts::random;
+    net: io_net_std;
+    env: io_env_std;
+    random: io_random_std;
 }
 
 let mut app = App::new(&config);
@@ -81,7 +83,7 @@ let (mut session, _) = app.smtp_session_open(&transport, domain, sasl, &opts)?;
 
 app.smtp_message_send(&mut session, from, to, message, Default::default())?;
 app.smtp_quit(&mut session)?;
-app.close(session.handle)?;
+app.run(|io| io.close(session.handle))?;
 ```
 
 An async catalogue (`app_async!`) runs the same commands through `SmtpRunAsync`, each a `Send` future.

@@ -1,7 +1,7 @@
 //! # Live flows
 //!
 //! The flows the live suites share, on an `app!` catalogue over
-//! io-free-hosts' blocking net module: the raw coroutines run one by one,
+//! io-net-std's blocking net module: the raw coroutines run one by one,
 //! or the commands of `SmtpRun` end to end.
 
 #![allow(dead_code)]
@@ -11,14 +11,14 @@ use std::{sync::Arc, time::Duration};
 
 use bounded_static::IntoBoundedStatic;
 use io_free::{
-    buffer::ReadBuffers,
-    net::{
-        Handle,
-        connect::{NetEndpoint, NetProfile},
-    },
+    buffer::{Handle, ReadBuffers},
     run::Run,
 };
-use io_free_hosts::net::view::NetView;
+use io_net::{
+    NetAsk,
+    connect::{NetEndpoint, NetProfile},
+};
+use io_net_std::view::NetView;
 use io_sasl::mechanism::Sasl;
 use io_smtp::{
     client::SmtpRun,
@@ -54,10 +54,10 @@ use url::Url;
 /// The catalogue of the live suites, the clock for the token exchanges.
 mod live {
     io_free::app! {
-        net: io_free_hosts::net::std;
-        env: io_free_hosts::env::std;
-        random: io_free_hosts::random;
-        time: io_free_hosts::time::std;
+        net: io_net_std;
+        env: io_env_std;
+        random: io_random_std;
+        time: io_time_std;
     }
 }
 
@@ -200,7 +200,7 @@ fn run(endpoint: NetEndpoint, auth: Auth, email: &str) {
     app.run(|io| smtp_quit(io, handle))
         .unwrap_or_else(|err| panic!("QUIT: {err}"));
 
-    app.close(handle).expect("close");
+    app.run(|io| io.close(handle)).expect("close");
 }
 
 /// The flow over the commands of `SmtpRun`, as applications send.
@@ -281,7 +281,7 @@ pub fn run_client(url: &str, sasl: Option<Sasl>, email: &str, starttls: bool) {
     app.smtp_data(&mut session, eml.as_bytes()).expect("DATA");
 
     app.smtp_quit(&mut session).expect("QUIT");
-    app.close(session.handle).expect("close");
+    app.run(|io| io.close(session.handle)).expect("close");
 }
 
 /// The test message, from and to `email`.

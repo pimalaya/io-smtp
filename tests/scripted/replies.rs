@@ -9,13 +9,12 @@ use std::{collections::VecDeque, io};
 use io_free::{
     app::{self, Serve, ServeAsync},
     buffer::HostBuffers,
-    net::{
-        Net, NetClose, NetError, NetIo, NetRead, NetWrite, NetYield, connect::NetConnect,
-        tls::NetTlsUpgrade,
-    },
     pump::Answer,
-    slot,
     vocab::Yields,
+};
+use io_net::{
+    Net, NetAnswer, NetClose, NetError, NetIo, NetRead, NetSlot, NetWrite, NetYield,
+    connect::NetConnect, tls::NetTlsUpgrade,
 };
 
 use crate::scripted::no_transport;
@@ -87,4 +86,4 @@ impl<V: NetIo> ServeAsync<Net, V> for NetReplies {
 pub type Module<'a> = NetReplies;
 
 /// Its slot.
-pub type Slot = slot::Net;
+pub type Slot = NetSlot;

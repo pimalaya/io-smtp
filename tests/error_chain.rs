@@ -313,7 +313,7 @@ mod client {
         vec::Vec,
     };
 
-    use io_free::net::NetError;
+    use io_net::NetError;
     use io_sasl::{mechanism::Sasl, rfc4616::plain::SaslPlainCreds};
     use io_smtp::{
         client::{SmtpRun, error::SmtpClientError},

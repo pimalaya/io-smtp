@@ -19,9 +19,10 @@ use std::{
 };
 
 use io_free::{
-    net::{Handle, NetError, NetOutOfStep, connect::NetEndpoint},
-    run::Run,
+    buffer::Handle,
+    run::{Run, RunAsync},
 };
+use io_net::{NetAsk, NetError, NetOutOfStep, connect::NetEndpoint};
 use io_smtp::{
     client::{SmtpRun, SmtpRunAsync, SmtpSession, error::SmtpClientError},
     message::SmtpMessageSendOptions,
@@ -198,7 +199,7 @@ fn a_session_runs_on_a_blocking_catalogue() {
     app.smtp_quit(&mut session).unwrap();
     drop(envelope);
 
-    app.close(session.handle).unwrap();
+    app.run(|io| io.close(session.handle)).unwrap();
     app.modules.net.script.done();
 }
 
@@ -226,7 +227,7 @@ fn a_session_runs_on_an_async_catalogue() {
     block_on(app.smtp_quit(&mut session)).unwrap();
     drop(envelope);
 
-    block_on(app.close(session.handle)).unwrap();
+    block_on(app.run(|io| io.close(session.handle))).unwrap();
     app.modules.net.script.done();
 }
 
@@ -258,7 +259,7 @@ async fn each_command_runs_on_a_task_of_its_own() {
     let app = tokio::spawn(async move {
         let (mut app, mut session) = (app, session);
         app.smtp_quit(&mut session).await.unwrap();
-        app.close(session.handle).await.unwrap();
+        app.run(|io| io.close(session.handle)).await.unwrap();
         app
     })
     .await
@@ -305,7 +306,7 @@ fn a_failed_read_comes_back_in_the_command_error() {
 /// the net module sees it, so none passes for a byte read over TLS.
 #[test]
 fn starttls_plaintext_blocks_the_upgrade_after_it() {
-    use io_free::net::tls::TlsUpgradeUnread;
+    use io_net::tls::TlsUpgradeUnread;
     use io_smtp::rfc3207::starttls::smtp_start_tls;
 
     let injection = [
@@ -498,7 +499,7 @@ fn smtp_authenticate_draws_an_empty_scram_nonce() {
 #[cfg(feature = "scram")]
 #[test]
 fn a_random_module_failing_writes_no_auth() {
-    use io_free::random::RandomError;
+    use io_random::RandomError;
     use io_smtp::rfc7677::auth_scram_sha_256::SmtpAuthScramSha256Error;
 
     let mut steps = exchange();

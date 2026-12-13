@@ -12,11 +12,11 @@ use std::{
 };
 
 use io_free::{
-    buffer::ReadBuffer,
+    buffer::{Handle, ReadBuffer},
     io::Io,
-    net::{Handle, NetOutput, NetYield},
     pump::{Pump, PumpState},
 };
+use io_net::{NetAnswer, NetOutput, NetYield};
 use io_smtp::{
     coroutine::{Smtp, SmtpOutput, SmtpYield},
     rfc3207::starttls::smtp_start_tls,

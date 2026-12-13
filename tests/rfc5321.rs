@@ -93,7 +93,8 @@ fn rset_ok() {
 }
 
 mod greeting {
-    use io_free::{io::Io, net::NetError};
+    use io_free::io::Io;
+    use io_net::NetError;
     use io_smtp::{
         coroutine::Smtp,
         rfc5321::greeting::*,
@@ -221,7 +222,8 @@ mod greeting {
 }
 
 mod ehlo {
-    use io_free::{io::Io, net::NetError};
+    use io_free::io::Io;
+    use io_net::NetError;
     use io_smtp::{
         coroutine::Smtp,
         rfc5321::{ehlo::*, ehlo_domain::SmtpEhloDomain},
@@ -544,10 +546,10 @@ mod data {
 
     use io_free::{
         buffer::ReadBuffer,
-        io::{Io, WRITE_CHUNK},
-        net::{NetError, NetOutput, NetWrite, NetYield},
+        io::Io,
         pump::{Pump, PumpState},
     };
+    use io_net::{NET_WRITE_CHUNK, NetAnswer, NetError, NetOutput, NetWrite, NetYield};
     use io_smtp::{
         coroutine::{Smtp, SmtpOutput, SmtpYield},
         rfc5321::data::*,
@@ -721,7 +723,7 @@ mod data {
     /// `Unconfirmed`.
     #[test]
     fn only_a_failure_past_the_terminator_returns_unconfirmed() {
-        let around = |n: usize| n * WRITE_CHUNK - 8..n * WRITE_CHUNK + 8;
+        let around = |n: usize| n * NET_WRITE_CHUNK - 8..n * NET_WRITE_CHUNK + 8;
         let lens = (0..8).chain(around(1)).chain(around(2));
 
         for len in lens {
@@ -812,7 +814,7 @@ mod data {
     /// Full chunks, each handed over whole, then the rest with the terminator.
     #[test]
     fn a_long_body_is_written_in_full_chunks() {
-        let message = vec![b'x'; 2 * WRITE_CHUNK + 10];
+        let message = vec![b'x'; 2 * NET_WRITE_CHUNK + 10];
         let body = prepare_body(&message);
         let coroutine = pin!(smtp_data(Io::<Smtp>::new(), HANDLE, &message));
         let mut pump = Pump::<Smtp, _, _>::new(coroutine, ReadBuffer::new(64, 1024));
@@ -845,15 +847,15 @@ mod data {
         assert!(reads.next().is_none(), "reads never asked");
 
         let lens: Vec<usize> = writes.iter().map(Vec::len).collect();
-        let rest = body.len() - 2 * WRITE_CHUNK;
-        assert_eq!(lens, [6, WRITE_CHUNK, WRITE_CHUNK, rest]);
+        let rest = body.len() - 2 * NET_WRITE_CHUNK;
+        assert_eq!(lens, [6, NET_WRITE_CHUNK, NET_WRITE_CHUNK, rest]);
         assert_eq!(writes[1..].concat(), body);
     }
 
     /// A message over a chunk fails at its first: the rest is never written.
     #[test]
     fn a_failed_chunk_returns_net_error() {
-        let message = vec![b'x'; WRITE_CHUNK + 1];
+        let message = vec![b'x'; NET_WRITE_CHUNK + 1];
         let steps = [
             Write(b"DATA\r\n"),
             Read(b"354 send body\r\n"),
@@ -1036,9 +1038,9 @@ mod message {
     use io_free::{
         buffer::ReadBuffer,
         io::Io,
-        net::{NetOutput, NetYield},
         pump::{Pump, PumpState},
     };
+    use io_net::{NetAnswer, NetOutput, NetYield};
     use io_smtp::{
         coroutine::{Smtp, SmtpOutput, SmtpYield},
         message::*,

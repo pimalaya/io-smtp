@@ -13,11 +13,11 @@
 //!     rfc5321::greeting::smtp_greeting_get,
 //! };
 //! use io_free::{
-//!     buffer::ReadBuffer,
+//!     buffer::{Handle, ReadBuffer},
 //!     io::Io,
-//!     net::{Handle, NetYield},
 //!     pump::{Pump, PumpState},
 //! };
+//! use io_net::{NetAnswer, NetYield};
 //!
 //! // A connected stream, TLS done if implicit
 //! let mut stream = TcpStream::connect("localhost:25").unwrap();
@@ -52,7 +52,7 @@ use alloc::{borrow::Cow, string::String};
 
 use bounded_static::IntoBoundedStatic;
 use bounded_static_derive::ToStatic;
-use io_free::{io::Io, net::Handle};
+use io_free::{buffer::Handle, io::Io};
 use log::{debug, trace};
 
 use crate::{

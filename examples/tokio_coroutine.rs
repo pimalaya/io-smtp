@@ -7,7 +7,8 @@
 
 use std::{env, error::Error, pin::pin, sync::Arc};
 
-use io_free::{buffer::*, io::*, net::*, pump::*};
+use io_free::{buffer::*, io::*, pump::*};
+use io_net::*;
 use io_smtp::{coroutine::*, rfc5321::greeting::smtp_greeting_get};
 use rustls::{ClientConfig, crypto::ring, pki_types::ServerName};
 use rustls_platform_verifier::ConfigVerifierExt;

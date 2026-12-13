@@ -1,7 +1,7 @@
 //! # Std session
 //!
 //! Opens an authenticated session from a URL and an EHLO domain on an
-//! `app!` catalogue over io-free-hosts' blocking net module, prints the
+//! `app!` catalogue over io-net-std's blocking net module, prints the
 //! capabilities of the last EHLO, then quits.
 //!
 //! The net module owns the sockets, TLS (rustls here) and the proxy, read
@@ -11,7 +11,9 @@
 
 use std::{env, error::Error, sync::Arc};
 
-use io_free_hosts::net::view::NetView;
+use io_free::run::Run;
+use io_net::NetAsk;
+use io_net_std::view::NetView;
 use io_smtp::{
     client::SmtpRun,
     rfc5321::ehlo_domain::SmtpEhloDomain,
@@ -20,9 +22,9 @@ use io_smtp::{
 use url::Url;
 
 io_free::app! {
-    net: io_free_hosts::net::std;
-    env: io_free_hosts::env::std;
-    random: io_free_hosts::random;
+    net: io_net_std;
+    env: io_env_std;
+    random: io_random_std;
 }
 
 /// The application's configuration: the net view alone, shared with the
@@ -54,7 +56,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 
     app.smtp_quit(&mut session)?;
-    app.close(session.handle)?;
+    app.run(|io| io.close(session.handle))?;
 
     Ok(())
 }

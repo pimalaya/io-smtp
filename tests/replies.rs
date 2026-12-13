@@ -121,7 +121,8 @@ fn greeting_and_ehlo_failures_give_the_exchange_as_source() {
 mod send {
     use core::{error::Error, fmt};
 
-    use io_free::{io::Io, net::NetError};
+    use io_free::io::Io;
+    use io_net::NetError;
     use io_smtp::{coroutine::Smtp, send::*};
 
     use crate::scripted::{HANDLE, Step::*, script};

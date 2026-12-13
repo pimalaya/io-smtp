@@ -19,7 +19,7 @@ This repository follows [Cairn](https://github.com/pimalaya/cairn): a living spe
 
 The crate splits by side and is no_std in every shape: the wire-format types build alone, `client` gates the client coroutines and their commands (`SmtpRun`, `SmtpRunAsync`), `server` the server side, `url` the transport read from a URL, and `pim` the io-pim backend. The default is `client` and `scram`. On top of the standard layered checks, io-smtp gates the SCRAM-SHA-256 mechanism behind the scram feature (it pulls the hmac, pbkdf2 and sha2 crates through io-sasl), so build both sides of that gate too. The feature pulls no randomness: the coroutine takes the client nonce with the credentials.
 
-The crate ships no host and picks no TLS provider: an application runs the commands on its `app!` catalogue, whose net module owns the sockets and TLS. The tests run them on scripted modules, the live suites and examples on io-free-hosts' blocking net module with `rustls-ring`.
+The crate ships no host and picks no TLS provider: an application runs the commands on its `app!` catalogue, whose net module owns the sockets and TLS. The tests run them on scripted modules, the live suites and examples on io-net-std's blocking net module with `rustls-ring`.
 
 ```sh
 cargo build --no-default-features                           # types only
@@ -37,7 +37,7 @@ tests/nesting.rs drives whole sessions through relays and ciphers stacked up to 
 
 ## Provider tests
 
-The tests folder ships ignored end-to-end tests against real servers, on an `app!` catalogue over io-free-hosts' blocking net module: fastmail, gmail and outlook read credentials from environment variables (documented in each file's header), gmail and outlook minting their tokens through io-oauth's commands on the same catalogue, stalwart expects a local instance started with tests/stalwart.sh. Run one with cargo test --test followed by its name and -- --ignored.
+The tests folder ships ignored end-to-end tests against real servers, on an `app!` catalogue over io-net-std's blocking net module: fastmail, gmail and outlook read credentials from environment variables (documented in each file's header), gmail and outlook minting their tokens through io-oauth's commands on the same catalogue, stalwart expects a local instance started with tests/stalwart.sh. Run one with cargo test --test followed by its name and -- --ignored.
 
 ## Fuzzing
 

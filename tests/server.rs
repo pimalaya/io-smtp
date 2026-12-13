@@ -11,11 +11,11 @@ extern crate alloc;
 use std::{io, panic, pin::pin};
 
 use io_free::{
-    buffer::{HostBuffers, ReadBuffer},
+    buffer::{Handle, HostBuffers, ReadBuffer},
     io::Io,
-    net::{Handle, NetError, NetWrite, tls::NetTlsAccept},
     pump::{Pump, PumpState},
 };
+use io_net::{NetAnswer, NetError, NetWrite, tls::NetTlsAccept};
 use io_sasl::server::SaslServerMechanism;
 use io_smtp::{
     rfc3461::parameter::{SmtpDsnNotify, SmtpDsnRet},
@@ -899,7 +899,8 @@ fn the_session_future_is_send() {
 mod client {
     use std::pin::pin;
 
-    use io_free::{buffer::*, io::*, net::*, pump::*};
+    use io_free::{buffer::*, io::*, pump::*};
+    use io_net::*;
     use io_sasl::rfc4616::plain::SaslPlainCreds;
     use io_smtp::{
         coroutine::*,
@@ -1056,7 +1057,7 @@ mod client {
 
         let mut message = b"Subject: big\r\n\r\n".to_vec();
         let mut line = 0;
-        while message.len() < 3 * WRITE_CHUNK {
+        while message.len() < 3 * NET_WRITE_CHUNK {
             let lead = if line % 3 == 0 { "." } else { "" };
             message.extend(format!("{lead}line {line} {}\r\n", "y".repeat(line % 97)).bytes());
             line += 1;

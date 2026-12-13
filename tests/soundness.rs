@@ -15,14 +15,14 @@ use std::{
 };
 
 use io_free::{
-    buffer::ReadBuffer,
+    buffer::{Handle, ReadBuffer},
     forward::Forward,
     io::Io,
-    net::*,
     pump::{Pump, PumpState},
-    random::RandomBytes,
     vocab,
 };
+use io_net::*;
+use io_random::RandomBytes;
 use io_sasl::mechanism::Sasl;
 use io_smtp::{
     coroutine::{Smtp, SmtpSessionIo, SmtpYield},
@@ -38,7 +38,7 @@ use io_smtp::{
 
 vocab! {
     Wire, WireYield, WireOutput {
-        Net(group io_free::net_group),
+        Net(group io_net::net_group),
         Random(RandomBytes),
     }
 }

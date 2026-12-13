@@ -7,6 +7,7 @@ use core::{error::Error, fmt};
 
 use alloc::{string::String, vec::Vec};
 
+use io_net::NetAsk;
 use io_pim::{
     error::PimError,
     mail::submit::{PimMailSubmitOutput, PimMailSubmitParams},
