@@ -226,11 +226,11 @@ pub(crate) fn smtp_pim_auth_refused(err: &SmtpSessionOpenError) -> bool {
     }
 }
 
-#[cfg(all(test, feature = "scram"))]
+#[cfg(test)]
 mod tests {
     use core::pin::pin;
 
-    use alloc::{string::String, vec::Vec};
+    use alloc::{string::String, sync::Arc, vec, vec::Vec};
 
     use io_free::{
         buffer::ReadBufferNone,
@@ -238,54 +238,142 @@ mod tests {
         pump::{Pump, PumpState},
         vocab,
     };
-    use io_pim::secret::raw::PimSecretRaw;
-    use io_random::RandomBytes;
+    use io_net::NetError;
+    use io_pim::{
+        error::PimError,
+        secret::{
+            command::PimSecretCommand,
+            memo::{PimSecretMemo, PimSecretMemoCommand},
+        },
+    };
+    use io_process::ProcessExec;
+    use io_random::{RandomBytes, RandomError};
     use io_sasl::mechanism::Sasl;
+    #[cfg(feature = "scram")]
+    use io_sasl::rfc5802::SaslScramError;
+    use secrecy::SecretString;
 
+    #[cfg(feature = "scram")]
+    use crate::rfc7677::auth_scram_sha_256::SmtpAuthScramSha256Error;
     use crate::{
-        pim::sasl::{SmtpPimSasl, smtp_pim_sasl},
-        session::transport::SmtpSessionTransport,
+        pim::sasl::{SmtpPimSasl, smtp_pim_auth_refused, smtp_pim_sasl},
+        sasl::auth_plain::SmtpAuthPlainError,
+        send::SmtpCommandSendError,
+        session::{error::SmtpSessionOpenError, transport::SmtpSessionTransport},
     };
 
     vocab! {
-        Random, RandomYield, RandomOutput {
-            Bytes(RandomBytes),
+        Host, HostYield, HostOutput {
+            Random(RandomBytes),
+            Exec(ProcessExec),
         }
     }
 
-    /// The client nonce made of `random`, the bytes the host draws.
-    fn nonce(random: [u8; 18]) -> Vec<u8> {
-        let transport = SmtpSessionTransport::Unix(String::from("/dev/null"));
-        let sasl = SmtpPimSasl::ScramSha256 {
-            username: String::from("alice"),
-            password: PimSecretRaw("s3cret".into()),
-        };
+    /// The program printing the password.
+    fn pass() -> Vec<String> {
+        vec![String::from("pass"), String::from("smtp")]
+    }
 
-        let resolve = pin!(smtp_pim_sasl(Io::<Random>::new(), &transport, &sasl));
-        let mut pump = Pump::<Random, _, _>::new(resolve, ReadBufferNone::default());
+    /// The password printed by [`pass`], kept in `memo`.
+    fn password(memo: &Arc<PimSecretMemo>) -> PimSecretMemoCommand {
+        PimSecretMemoCommand {
+            memo: memo.clone(),
+            command: PimSecretCommand { argv: pass() },
+        }
+    }
+
+    /// A memo already holding the password.
+    fn remembered() -> Arc<PimSecretMemo> {
+        let memo = Arc::new(PimSecretMemo::default());
+        memo.insert(pass(), SecretString::from("s3cret"));
+        memo
+    }
+
+    /// Resolves `sasl`, each request of random bytes answered `random`.
+    ///
+    /// Returns the credentials and the lengths of random bytes asked; the
+    /// password program never runs.
+    fn resolve(
+        sasl: &SmtpPimSasl<PimSecretMemoCommand>,
+        random: Result<Vec<u8>, RandomError>,
+    ) -> (Result<Sasl, PimError>, Vec<usize>) {
+        let transport = SmtpSessionTransport::Unix(String::from("/dev/null"));
+        let resolve = pin!(smtp_pim_sasl(Io::<Host>::new(), &transport, sasl));
+        let mut pump = Pump::<Host, _, _>::new(resolve, ReadBufferNone::default());
+        let mut asked = Vec::new();
 
         let output = loop {
             match pump.resume() {
                 PumpState::Yielded {
-                    request: RandomYield::Bytes(_),
+                    request: HostYield::Random(len),
                     answer,
-                } => answer.reply(RandomOutput::Bytes(Ok(random.to_vec()))),
+                } => {
+                    asked.push(len);
+                    answer.reply(HostOutput::Random(random.clone()));
+                }
+                PumpState::Yielded {
+                    request: HostYield::Exec(_),
+                    ..
+                } => panic!("the password program ran"),
                 PumpState::Complete(output) => break output,
             }
         };
 
-        let Ok(Sasl::ScramSha256(creds)) = output else {
-            panic!("expected SCRAM credentials");
+        (output, asked)
+    }
+
+    /// PLAIN credentials ask the host no random bytes.
+    #[test]
+    fn plain_credentials_ask_no_random_bytes() {
+        let memo = remembered();
+        let sasl = SmtpPimSasl::Plain {
+            authzid: None,
+            authcid: String::from("alice"),
+            passwd: password(&memo),
         };
 
-        creds.nonce
+        let (output, asked) = resolve(&sasl, Ok(Vec::new()));
+
+        assert!(matches!(output, Ok(Sasl::Plain(_))), "{output:?}");
+        assert!(asked.is_empty(), "{asked:?}");
+    }
+
+    /// The client nonce is the 18 bytes the host drew, in base64.
+    #[cfg(feature = "scram")]
+    #[test]
+    fn a_scram_nonce_is_the_random_bytes_of_the_host() {
+        let memo = remembered();
+        let sasl = SmtpPimSasl::ScramSha256 {
+            username: String::from("alice"),
+            password: password(&memo),
+        };
+
+        let (output, asked) = resolve(&sasl, Ok((0..18).collect()));
+
+        let Ok(Sasl::ScramSha256(creds)) = output else {
+            panic!("expected SCRAM credentials, got {output:?}");
+        };
+        assert_eq!(creds.nonce, b"AAECAwQFBgcICQoLDA0ODxAR");
+        assert_eq!(asked, [18]);
     }
 
     /// RFC 5802 §5.1: printable characters, no comma.
+    #[cfg(feature = "scram")]
     #[test]
     fn a_scram_nonce_is_printable_without_a_comma() {
+        let memo = remembered();
+        let sasl = SmtpPimSasl::ScramSha256 {
+            username: String::from("alice"),
+            password: password(&memo),
+        };
+
         for random in [[0x00; 18], [0xfb; 18], [0xff; 18]] {
-            let nonce = nonce(random);
+            let (output, _) = resolve(&sasl, Ok(random.to_vec()));
+
+            let Ok(Sasl::ScramSha256(creds)) = output else {
+                panic!("expected SCRAM credentials, got {output:?}");
+            };
+            let nonce = creds.nonce;
 
             assert_eq!(nonce.len(), 24, "{nonce:?}");
             assert!(
@@ -293,5 +381,84 @@ mod tests {
                 "{nonce:?}"
             );
         }
+    }
+
+    /// A host without random bytes fails the SCRAM credentials before the
+    /// password is asked, and the password a memo holds is kept.
+    #[cfg(feature = "scram")]
+    #[test]
+    fn a_scram_nonce_the_host_cannot_draw_asks_no_password() {
+        let memo = Arc::new(PimSecretMemo::default());
+        let sasl = SmtpPimSasl::ScramSha256 {
+            username: String::from("alice"),
+            password: password(&memo),
+        };
+
+        let (output, asked) = resolve(&sasl, Err(RandomError::Unavailable));
+
+        let Err(PimError::Failed(err)) = output else {
+            panic!("expected a failure, got {output:?}");
+        };
+        assert!(matches!(
+            err.downcast_ref::<RandomError>(),
+            Some(RandomError::Unavailable)
+        ));
+        assert_eq!(asked, [18]);
+
+        let memo = remembered();
+        let sasl = SmtpPimSasl::ScramSha256 {
+            username: String::from("alice"),
+            password: password(&memo),
+        };
+
+        let (output, _) = resolve(&sasl, Err(RandomError::Unavailable));
+
+        assert!(matches!(output, Err(PimError::Failed(_))), "{output:?}");
+        assert!(memo.get(&pass()).is_some());
+    }
+
+    /// A refusal reply refuses the credentials.
+    #[test]
+    fn a_refused_authentication_refuses_the_credentials() {
+        let refused = SmtpAuthPlainError::Rejected {
+            code: 535,
+            message: String::from("5.7.8 credentials invalid"),
+        };
+
+        assert!(smtp_pim_auth_refused(&SmtpSessionOpenError::AuthPlain(
+            refused
+        )));
+    }
+
+    /// An authentication the stream cut, by its end or a read timing out,
+    /// says nothing of the credentials.
+    #[test]
+    fn an_authentication_cut_says_nothing_of_the_credentials() {
+        let cuts = [
+            SmtpCommandSendError::Eof,
+            SmtpCommandSendError::Net(NetError::TimedOut),
+        ];
+
+        for cut in cuts {
+            let err = SmtpSessionOpenError::AuthPlain(SmtpAuthPlainError::Send(cut));
+            assert!(!smtp_pim_auth_refused(&err), "{err:?}");
+        }
+    }
+
+    /// `invalid-proof` and `unknown-user` (RFC 5802 §7) refuse the
+    /// credentials, another SCRAM error says nothing of them.
+    #[cfg(feature = "scram")]
+    #[test]
+    fn only_a_scram_error_naming_the_credentials_refuses_them() {
+        let reported = |error: &str| {
+            let error = SaslScramError::ServerError(String::from(error));
+            let error = SmtpAuthScramSha256Error::Mechanism(error);
+            smtp_pim_auth_refused(&SmtpSessionOpenError::AuthScramSha256(error))
+        };
+
+        assert!(reported("invalid-proof"));
+        assert!(reported("unknown-user"));
+        assert!(!reported("other-error"));
+        assert!(!reported("no-resources"));
     }
 }

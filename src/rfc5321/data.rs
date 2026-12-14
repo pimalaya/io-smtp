@@ -306,3 +306,127 @@ fn rewrite_find(message: &[u8], mut at: usize) -> Option<(usize, usize, bool)> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec::Vec;
+
+    use crate::rfc5321::data::SmtpDataPieces;
+
+    #[test]
+    fn dot_stuffs_leading_dot_lines() {
+        let body = prepare_body(b".hello\r\n.\r\nx\r\n");
+        assert_eq!(body, b"..hello\r\n..\r\nx\r\n.\r\n");
+    }
+
+    #[test]
+    fn turns_bare_line_endings_into_crlf() {
+        let body = prepare_body(b"a\nb\rc\r\nd");
+        assert_eq!(body, b"a\r\nb\r\nc\r\nd\r\n.\r\n");
+    }
+
+    /// A dot after a bare CR or LF cannot end the data early.
+    ///
+    /// A server reading bare line endings would take it for the terminator.
+    #[test]
+    fn dot_stuffs_after_bare_line_endings() {
+        let body = prepare_body(b"a\r.\r\nb\n.\nc");
+        assert_eq!(body, b"a\r\n..\r\nb\r\n..\r\nc\r\n.\r\n");
+    }
+
+    #[test]
+    fn ends_an_empty_message() {
+        assert_eq!(prepare_body(b""), b"\r\n.\r\n");
+    }
+
+    #[test]
+    fn matches_a_byte_by_byte_rewrite() {
+        let alphabet = *b"a.\r\n";
+        let mut message = Vec::new();
+
+        for len in 0..=8u32 {
+            for mut n in 0..4usize.pow(len) {
+                message.clear();
+
+                for _ in 0..len {
+                    message.push(alphabet[n % 4]);
+                    n /= 4;
+                }
+
+                let expected = byte_by_byte(&message);
+                assert_eq!(prepare_body(&message), expected);
+            }
+        }
+    }
+
+    /// Seeded messages of CRLF lines, bare endings and leading dots.
+    ///
+    /// Longer than the vector blocks of `memchr2`, so line endings fall
+    /// anywhere in its blocks and across them.
+    #[test]
+    fn matches_a_byte_by_byte_rewrite_on_long_messages() {
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut message = Vec::new();
+
+        for _ in 0..20_000 {
+            message.clear();
+
+            for _ in 0..next() % 300 {
+                let piece: &[u8] = match next() % 40 {
+                    0 => b"\r",
+                    1 => b"\n",
+                    2..=5 => b".",
+                    6..=9 => b"\r\n",
+                    _ => b"a",
+                };
+                message.extend_from_slice(piece);
+            }
+
+            let expected = byte_by_byte(&message);
+            assert_eq!(prepare_body(&message), expected, "message {message:?}");
+        }
+    }
+
+    /// The DATA body of `message`, its pieces joined.
+    fn prepare_body(message: &[u8]) -> Vec<u8> {
+        SmtpDataPieces::new(message).flatten().copied().collect()
+    }
+
+    /// The rewrite of RFC 5321 sections 2.3.8 and 4.5.2, one byte at a time.
+    fn byte_by_byte(message: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut line_start = true;
+        let mut bytes = message.iter().peekable();
+
+        while let Some(&byte) = bytes.next() {
+            if line_start && byte == b'.' {
+                out.push(b'.');
+            }
+
+            line_start = byte == b'\r' || byte == b'\n';
+
+            if line_start {
+                out.extend_from_slice(b"\r\n");
+
+                if byte == b'\r' && bytes.peek() == Some(&&b'\n') {
+                    bytes.next();
+                }
+            } else {
+                out.push(byte);
+            }
+        }
+
+        if !line_start || out.is_empty() {
+            out.extend_from_slice(b"\r\n");
+        }
+
+        out.extend_from_slice(b".\r\n");
+        out
+    }
+}

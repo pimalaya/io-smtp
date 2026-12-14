@@ -22,8 +22,8 @@ io-smtp SHALL ship no host, no pump of its own and no TLS cargo feature. The soc
 
 ### Scenario: Each command on a task of its own
 - GIVEN an `app_async!` catalogue and an opened session
-- WHEN the catalogue and the session move onto a spawned task for each command of a send
-- THEN every command future is `Send` and the server receives `MAIL FROM`, `RCPT TO`, `DATA` and `QUIT`
+- WHEN a command is lent the session
+- THEN its future is `Send`, the trait spelling it `impl Future + Send`, so the catalogue and the session move onto a spawned task for each command
 
 ## Requirement: Opening a session
 

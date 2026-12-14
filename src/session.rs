@@ -258,3 +258,36 @@ fn starttls_host<'a>(
         _ => Ok(None),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use alloc::string::String;
+
+    use io_free::io::Io;
+    use io_sasl::mechanism::Sasl;
+
+    use crate::{
+        coroutine::Smtp,
+        rfc5321::ehlo_domain::SmtpEhloDomain,
+        session::{SmtpSessionOpenOptions, smtp_session_open, transport::SmtpSessionTransport},
+    };
+
+    /// A session opens on a multi-thread runtime: its future is `Send`.
+    #[test]
+    fn a_session_opening_is_send() {
+        fn send<T: Send>(_: &T) {}
+
+        let transport = SmtpSessionTransport::Unix(String::from("/run/smtp.sock"));
+        let domain = SmtpEhloDomain::try_from("localhost").unwrap();
+        let opts = SmtpSessionOpenOptions::default();
+        let sasl: Option<Sasl> = None;
+
+        send(&smtp_session_open(
+            Io::<Smtp>::new(),
+            &transport,
+            &domain,
+            sasl,
+            &opts,
+        ));
+    }
+}

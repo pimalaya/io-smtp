@@ -78,3 +78,30 @@ impl SmtpSizeCapability {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::rfc1870::size::{SmtpSizeCapability, SmtpSizeCapabilityError};
+
+    /// The SIZE capability: its limit, none when bare or zero, an error otherwise.
+    #[test]
+    fn size_capability_reads_the_server_limit() {
+        assert_eq!(
+            SmtpSizeCapability::parse("SIZE 52428800").unwrap().0,
+            52428800
+        );
+        assert_eq!(SmtpSizeCapability::parse("size").unwrap().0, 0);
+        assert!(matches!(
+            SmtpSizeCapability::parse("AUTH PLAIN"),
+            Err(SmtpSizeCapabilityError::InvalidKey(key)) if key == "AUTH"
+        ));
+        assert!(matches!(
+            SmtpSizeCapability::parse(""),
+            Err(SmtpSizeCapabilityError::InvalidKey(_))
+        ));
+        assert!(matches!(
+            SmtpSizeCapability::parse("SIZE -1"),
+            Err(SmtpSizeCapabilityError::InvalidValue(_, value)) if value == "-1"
+        ));
+    }
+}

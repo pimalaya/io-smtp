@@ -12,11 +12,11 @@
 //! `app.run(|io| io.close(session.handle))` ends the stream.
 //!
 //! ```rust,ignore
-//! use io_free::run::Run;
+//! use io_free::{app, run::Run};
 //! use io_net::NetAsk;
 //! use io_smtp::client::SmtpRun;
 //!
-//! io_free::app! {
+//! app! {
 //!     net: io_net_std;
 //!     env: io_env_std;
 //!     random: io_random_std;
@@ -35,7 +35,7 @@ use core::future::Future;
 
 use alloc::{borrow::Cow, string::String, vec::Vec};
 
-use io_free::buffer::Handle;
+use io_free::{buffer::Handle, run_traits};
 use io_net::{NetAsk, NetIo};
 use io_random::RandomIo;
 use io_sasl::mechanism::Sasl;
@@ -115,7 +115,7 @@ pub trait SmtpRunIo: NetIo + RandomIo {}
 
 impl<V: NetIo + RandomIo> SmtpRunIo for V {}
 
-io_free::run_traits! {
+run_traits! {
     /// The SMTP commands, run blocking on a catalogue.
     ///
     /// Each command but the opening runs on the [`SmtpSession`] it is lent.
@@ -299,5 +299,125 @@ io_free::run_traits! {
 
             session.run(send).await
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::{
+        future::{Future, poll_fn, ready},
+        pin::pin,
+        task::{Context, Poll, Waker},
+    };
+
+    use alloc::string::String;
+
+    use io_free::{buffer::Handle, io::Io};
+    use io_net::{NetError, NetOutOfStep};
+
+    use crate::{
+        client::{SmtpSession, error::SmtpClientError},
+        coroutine::Smtp,
+        rfc5321::noop::smtp_noop,
+        send::{SmtpCommandError, SmtpCommandFailure, SmtpCommandSendError},
+    };
+
+    /// A fresh session.
+    fn session() -> SmtpSession {
+        SmtpSession {
+            handle: Handle(0),
+            lost: false,
+        }
+    }
+
+    /// Polls `future` once, ready by construction.
+    fn now<F: Future>(future: F) -> F::Output {
+        let mut cx = Context::from_waker(Waker::noop());
+
+        match pin!(future).poll(&mut cx) {
+            Poll::Ready(output) => output,
+            Poll::Pending => panic!("a ready future is pending"),
+        }
+    }
+
+    /// A NOOP failing with `failure`.
+    fn noop(failure: SmtpCommandFailure) -> Result<(), SmtpCommandError> {
+        Err(SmtpCommandError {
+            command: "NOOP",
+            failure,
+        })
+    }
+
+    /// Runs `failed` on `session`, then a command that must not start.
+    fn fail_then_run(session: &mut SmtpSession, failed: Result<(), SmtpCommandError>) {
+        let err = now(session.run(ready(failed))).unwrap_err();
+        assert!(err.is_connection_lost(), "{err:?}");
+        assert!(session.lost);
+
+        let unwritten = poll_fn(|_| -> Poll<Result<(), SmtpCommandError>> {
+            panic!("a command ran on a lost session")
+        });
+        let again = now(session.run(unwritten));
+        assert!(
+            matches!(again, Err(SmtpClientError::ConnectionLost)),
+            "{again:?}"
+        );
+    }
+
+    /// A server silent past the read deadline fails the command and loses
+    /// the session: the next command is refused unwritten, though a late
+    /// reply would have answered it.
+    #[test]
+    fn a_command_after_a_lost_connection_is_refused_unwritten() {
+        let timeout = SmtpCommandSendError::Net(NetError::TimedOut);
+        fail_then_run(&mut session(), noop(SmtpCommandFailure::Send(timeout)));
+    }
+
+    /// A 421 means the server is closing the connection: the next command
+    /// is refused unwritten, not sent to a dead stream.
+    #[test]
+    fn a_command_after_a_421_reply_is_refused_unwritten() {
+        let closing = SmtpCommandFailure::Rejected {
+            code: 421,
+            message: String::from("4.3.2 closing"),
+        };
+
+        fail_then_run(&mut session(), noop(closing));
+    }
+
+    /// A run dropped mid-command leaves its stream out of step: io-net
+    /// refuses the next command, which loses the session, and the one after
+    /// is refused as lost.
+    #[test]
+    fn a_command_after_a_dropped_run_is_refused_and_loses_the_session() {
+        let refused = SmtpCommandSendError::Net(NetError::failed(NetOutOfStep));
+        fail_then_run(&mut session(), noop(SmtpCommandFailure::Send(refused)));
+    }
+
+    /// A refusal read whole keeps the session for the next command.
+    #[test]
+    fn a_refused_command_keeps_the_session() {
+        let mut session = session();
+        let refused = SmtpCommandFailure::Rejected {
+            code: 550,
+            message: String::from("no"),
+        };
+
+        let err = now(session.run(ready(noop(refused)))).unwrap_err();
+        assert!(!err.is_connection_lost(), "{err:?}");
+        assert!(!session.lost);
+
+        let ok: Result<(), SmtpCommandError> = Ok(());
+        now(session.run(ready(ok))).unwrap();
+    }
+
+    /// Each command moves onto a task of its own: its future is `Send`.
+    #[test]
+    fn a_command_on_a_session_is_send() {
+        fn send<T: Send>(_: &T) {}
+
+        let mut session = session();
+        let handle = session.handle;
+        send(&session.run(smtp_noop(Io::<Smtp>::new(), handle)));
     }
 }

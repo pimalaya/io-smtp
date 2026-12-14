@@ -46,3 +46,38 @@ impl AsRef<str> for SmtpString<'_> {
         self.0.as_ref()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::rfc5321::{string::SmtpString, syntax_error::SmtpSyntaxError};
+
+    #[test]
+    fn atom_and_quoted_string_are_accepted() {
+        for s in [
+            "keep-alive",
+            "a+b",
+            r#""""#,
+            r#""still here.""#,
+            r#""a\"b""#,
+        ] {
+            assert_eq!(SmtpString::try_from(s).unwrap().as_ref(), s);
+        }
+    }
+
+    #[test]
+    fn other_strings_are_refused() {
+        for s in [
+            "",
+            "a.b",
+            "a b",
+            "a\r\nb",
+            "a\nb",
+            "a\0b",
+            r#""a"#,
+            "\"a\r\nb\"",
+        ] {
+            let err = SmtpString::try_from(s).unwrap_err();
+            assert_eq!(err, SmtpSyntaxError::String, "{s:?}");
+        }
+    }
+}

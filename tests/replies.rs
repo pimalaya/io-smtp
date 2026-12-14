@@ -8,34 +8,18 @@ mod scripted;
 
 use std::error::Error;
 
+use io_free::io::Io;
 use io_smtp::{
-    client::{SmtpRun, SmtpSession},
-    rfc5321::ehlo_domain::SmtpEhloDomain,
+    client::error::SmtpClientError,
+    coroutine::Smtp,
+    rfc5321::{
+        ehlo::smtp_ehlo, ehlo_domain::SmtpEhloDomain, greeting::smtp_greeting_get, noop::smtp_noop,
+    },
 };
 
-use crate::{replying::App, scripted::HANDLE};
+use crate::scripted::{HANDLE, Step, Step::*, replying, script};
 
-mod replying {
-    io_free::app! {
-        net: crate::scripted::replies;
-        random: crate::scripted::random;
-    }
-}
-
-/// A catalogue answering each read with the next of `replies`.
-fn replying<'a>(replies: impl IntoIterator<Item = &'a [u8]>) -> App<'static> {
-    let mut app = App::new(&());
-    app.modules.net.reply(replies);
-    app
-}
-
-/// A fresh session on [`HANDLE`].
-fn session() -> SmtpSession {
-    SmtpSession {
-        handle: HANDLE,
-        lost: false,
-    }
-}
+const IO: Io<Smtp> = Io::new();
 
 /// Every message of the chain, outermost first.
 fn chain(err: &(dyn Error + 'static)) -> Vec<String> {
@@ -51,23 +35,29 @@ fn chain(err: &(dyn Error + 'static)) -> Vec<String> {
 }
 
 /// Reads the greeting then sends NOOP, returning how each ended.
-fn greeting_then_noop(chunks: Vec<&'static [u8]>) -> (Result<String, String>, Result<(), String>) {
-    let mut app = replying(chunks);
-    let mut session = session();
-    let greeting = app.smtp_greeting_get(&mut session);
-    let greeting = greeting.map(|greeting| greeting.domain.to_string());
-    let noop = app.smtp_noop(&mut session);
-    (
-        greeting.map_err(|e| e.to_string()),
-        noop.map_err(|e| e.to_string()),
-    )
+fn greeting_then_noop(steps: &[Step<'_>]) -> (Result<String, String>, Result<(), String>) {
+    let commands = async {
+        let greeting = smtp_greeting_get(IO, HANDLE).await;
+        let greeting = greeting.map(|greeting| greeting.domain.to_string());
+        let noop = smtp_noop(IO, HANDLE).await;
+        (
+            greeting.map_err(|e| e.to_string()),
+            noop.map_err(|e| e.to_string()),
+        )
+    };
+
+    script(commands, steps)
 }
 
 /// The NOOP reply comes before NOOP, in the greeting's read or in its own.
 #[test]
 fn a_reply_ends_the_same_whatever_the_reads() {
-    let whole = greeting_then_noop(vec![b"220 mx\r\n250 early\r\n"]);
-    let split = greeting_then_noop(vec![b"220 mx\r\n", b"250 early\r\n"]);
+    let whole = greeting_then_noop(&[Read(b"220 mx\r\n250 early\r\n"), Write(b"NOOP\r\n")]);
+    let split = greeting_then_noop(&[
+        Read(b"220 mx\r\n"),
+        Write(b"NOOP\r\n"),
+        Read(b"250 early\r\n"),
+    ]);
 
     assert_eq!(whole, split);
     assert_eq!(whole, (Ok(String::from("mx")), Ok(())));
@@ -76,8 +66,8 @@ fn a_reply_ends_the_same_whatever_the_reads() {
 /// The parse error comes last and names where the reply breaks.
 #[test]
 fn a_malformed_reply_reads_link_by_link() {
-    let mut app = replying([&b"250x a\r\n250 b\r\n"[..]]);
-    let err = app.smtp_noop(&mut session()).unwrap_err();
+    let err = replying(smtp_noop(IO, HANDLE), &[b"250x a\r\n250 b\r\n"]).unwrap_err();
+    let err = SmtpClientError::from(err);
 
     let expected = [
         "SMTP NOOP failed",
@@ -91,11 +81,13 @@ fn a_malformed_reply_reads_link_by_link() {
 /// Each failure prints its own level only.
 #[test]
 fn greeting_and_ehlo_failures_give_the_exchange_as_source() {
-    let mut app = replying([&b"220 mx\r\n"[..], b"250-a\r\n25x b\r\n"]);
-    let mut opened = session();
-    app.smtp_greeting_get(&mut opened).unwrap();
     let domain = SmtpEhloDomain::try_from("localhost").unwrap();
-    let err = app.smtp_ehlo(&mut opened, domain).unwrap_err();
+    let commands = async {
+        smtp_greeting_get(IO, HANDLE).await.unwrap();
+        smtp_ehlo(IO, HANDLE, &domain).await.unwrap_err()
+    };
+    let err = replying(commands, &[b"220 mx\r\n", b"250-a\r\n25x b\r\n"]);
+    let err = SmtpClientError::from(err);
 
     let expected = [
         "SMTP EHLO failed",
@@ -105,8 +97,8 @@ fn greeting_and_ehlo_failures_give_the_exchange_as_source() {
 
     assert_eq!(chain(&err), expected);
 
-    let mut app = replying([]);
-    let err = app.smtp_greeting_get(&mut session()).unwrap_err();
+    let err = replying(smtp_greeting_get(IO, HANDLE), &[]).unwrap_err();
+    let err = SmtpClientError::from(err);
 
     let expected = [
         "SMTP greeting failed",
@@ -127,7 +119,7 @@ mod send {
 
     use crate::scripted::{HANDLE, Step::*, script};
 
-    /// Lines of 64 bytes, the most the scripted host's first read takes.
+    /// Lines of 64 bytes, the most the hand driver's first read takes.
     #[test]
     fn endless_reply_returns_too_large() {
         let line = [b"250-".as_slice(), &[b'x'; 58], b"\r\n"].concat();

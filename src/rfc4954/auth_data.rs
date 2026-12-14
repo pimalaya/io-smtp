@@ -116,3 +116,54 @@ pub fn parse_challenge(text: &str) -> Result<Vec<u8>, SmtpAuthChallengeError> {
         false => Err(SmtpAuthChallengeError::Base64),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec::Vec;
+
+    use crate::rfc4954::auth_data::*;
+    use secrecy::ExposeSecret;
+
+    #[test]
+    fn challenge_decodes_leniently() {
+        assert_eq!(parse_challenge("").unwrap(), b"");
+        assert_eq!(parse_challenge("VXNlcm5hbWU6").unwrap(), b"Username:");
+        assert_eq!(parse_challenge(" VXNlcm5hbWU ").unwrap(), b"Username");
+
+        assert!(matches!(
+            parse_challenge("dTo=dTpw"),
+            Err(SmtpAuthChallengeError::Base64)
+        ));
+    }
+
+    #[test]
+    fn data_round_trips() {
+        let bytes: Vec<u8> = SmtpAuthData::r#continue(*b"\0alice\0secret").into();
+        assert_eq!(bytes, b"AGFsaWNlAHNlY3JldA==\r\n");
+
+        let SmtpAuthData::Continue(data) = SmtpAuthData::parse(&bytes).unwrap() else {
+            panic!("expected SmtpAuthData::Continue");
+        };
+        assert_eq!(data.expose_secret(), b"\0alice\0secret");
+
+        let cancel: Vec<u8> = SmtpAuthData::Cancel.into();
+        assert!(matches!(
+            SmtpAuthData::parse(&cancel),
+            Ok(SmtpAuthData::Cancel)
+        ));
+    }
+
+    #[test]
+    fn data_without_its_line_end_or_not_base64_is_refused() {
+        assert!(!SmtpAuthData::is_complete(b"AGFs"));
+        assert!(SmtpAuthData::is_complete(b"AGFs\r\n"));
+        assert!(matches!(
+            SmtpAuthData::parse(b"AGFs"),
+            Err(SmtpAuthDataError::Incomplete)
+        ));
+        assert!(matches!(
+            SmtpAuthData::parse(b"!!\r\n"),
+            Err(SmtpAuthDataError::Base64)
+        ));
+    }
+}

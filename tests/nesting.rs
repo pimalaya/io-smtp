@@ -411,14 +411,3 @@ fn no_split_reads_plaintext_as_tls() {
 
     assert!(clean > 500, "{clean} clean sessions only");
 }
-
-/// Layers keep a session `Send`, so a multi-thread runtime can move it.
-#[test]
-fn a_session_through_layers_stays_send() {
-    fn send<T: Send>(_: &T) {}
-
-    let inner = pin!(session(IO));
-    let ciphered = pin!(xor(inner, 7));
-    let deep = relay(ciphered, ReadBuffer::new(64, 1024));
-    send(&deep);
-}

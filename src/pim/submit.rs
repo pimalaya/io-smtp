@@ -85,3 +85,68 @@ fn smtp_pim_mailbox(address: &str) -> Result<SmtpMailbox<'_>, PimError> {
         })
     })
 }
+
+#[cfg(all(test, feature = "scram"))]
+mod tests {
+    use core::pin::pin;
+
+    use alloc::{string::String, vec};
+
+    use io_free::{
+        buffer::ReadBuffer,
+        pump::{Pump, PumpState},
+    };
+    use io_pim::{error::PimError, mail::submit::PimMailSubmitParams, secret::raw::PimSecretRaw};
+    use io_random::RandomError;
+
+    use crate::{
+        coroutine::{Smtp, SmtpOutput, SmtpYield},
+        pim::{SmtpPimBackend, SmtpPimConfig, sasl::SmtpPimSasl, submit::smtp_pim_submit},
+        rfc5321::ehlo_domain::SmtpEhloDomain,
+        session::{SmtpSessionOpenOptions, transport::SmtpSessionTransport},
+    };
+
+    /// A host without random bytes fails a SCRAM submission before any
+    /// connection.
+    #[test]
+    fn a_scram_submission_fails_on_a_host_without_random_bytes() {
+        let mut backend = SmtpPimBackend::<PimSecretRaw, Smtp>::new(SmtpPimConfig {
+            transport: SmtpSessionTransport::Tcp {
+                host: String::from("localhost"),
+                port: 25,
+            },
+            domain: SmtpEhloDomain::try_from("localhost").unwrap(),
+            session: SmtpSessionOpenOptions::default(),
+            sasl: Some(SmtpPimSasl::ScramSha256 {
+                username: String::from("alice"),
+                password: PimSecretRaw("s3cret".into()),
+            }),
+        });
+        let params = PimMailSubmitParams {
+            from: String::from("alice@localhost"),
+            rcpts: vec![String::from("bob@localhost")],
+            message: b"Subject: hi\r\n\r\nHello.\r\n",
+            copy: None,
+        };
+
+        let mut buffer = ReadBuffer::new(4096, 4096);
+        let submit = pin!(smtp_pim_submit(&mut backend, &params));
+        let mut pump = Pump::<Smtp, _, _>::new(submit, &mut buffer);
+
+        let output = loop {
+            match pump.resume() {
+                PumpState::Yielded {
+                    request: SmtpYield::Random(_),
+                    answer,
+                } => answer.reply(SmtpOutput::Random(Err(RandomError::Unavailable))),
+                PumpState::Yielded {
+                    request: SmtpYield::Net(_),
+                    ..
+                } => panic!("a submission without a nonce reached the network"),
+                PumpState::Complete(output) => break output,
+            }
+        };
+
+        assert!(matches!(output, Err(PimError::Failed(_))), "{output:?}");
+    }
+}

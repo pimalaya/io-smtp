@@ -48,3 +48,65 @@ impl fmt::Display for SmtpMailbox<'_> {
         write!(f, "{}@{}", self.local_part, self.domain)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use alloc::string::ToString;
+
+    use crate::rfc5321::{
+        ehlo_domain::SmtpEhloDomain, mailbox::SmtpMailbox, syntax_error::SmtpSyntaxError,
+    };
+
+    #[test]
+    fn address_is_parsed() {
+        let cases = [
+            ("alice@example.org", "alice", "example.org"),
+            ("john.doe+tag@example.org", "john.doe+tag", "example.org"),
+            (r#""john doe"@example.org"#, r#""john doe""#, "example.org"),
+            (r#""a@b"@example.org"#, r#""a@b""#, "example.org"),
+            ("jörg@bücher.example", "jörg", "bücher.example"),
+            ("a@[192.0.2.1]", "a", "[192.0.2.1]"),
+            ("a@[tag:b@c]", "a", "[tag:b@c]"),
+        ];
+
+        for (address, local_part, domain) in cases {
+            let mailbox = SmtpMailbox::try_from(address).unwrap();
+            assert_eq!(mailbox.local_part.as_ref(), local_part);
+            assert_eq!(mailbox.domain.to_string(), domain);
+            assert_eq!(mailbox.to_string(), address);
+        }
+    }
+
+    #[test]
+    fn address_literal_is_told_from_a_domain() {
+        let mailbox = SmtpMailbox::try_from("a@[IPv6:::1]").unwrap();
+        assert!(matches!(
+            mailbox.domain,
+            SmtpEhloDomain::SmtpAddressLiteral(_)
+        ));
+    }
+
+    #[test]
+    fn other_strings_are_refused() {
+        let cases = [
+            ("", SmtpSyntaxError::LocalPart),
+            ("@example.org", SmtpSyntaxError::LocalPart),
+            ("john doe@example.org", SmtpSyntaxError::LocalPart),
+            ("a@b@example.org", SmtpSyntaxError::Domain),
+            ("a\r\n@example.org", SmtpSyntaxError::LocalPart),
+            ("alice", SmtpSyntaxError::Mailbox),
+            (r#""a@b""#, SmtpSyntaxError::Mailbox),
+            ("a@", SmtpSyntaxError::Domain),
+            ("a@example.org>", SmtpSyntaxError::Domain),
+            ("<a@example.org>", SmtpSyntaxError::LocalPart),
+            ("a@example.org\r\n", SmtpSyntaxError::Domain),
+            ("a@x>\r\nRCPT TO:<eve@evil.example", SmtpSyntaxError::Domain),
+            ("a@[192.0.2.1", SmtpSyntaxError::AddressLiteral),
+        ];
+
+        for (address, expected) in cases {
+            let err = SmtpMailbox::try_from(address).unwrap_err();
+            assert_eq!(err, expected, "{address:?}");
+        }
+    }
+}

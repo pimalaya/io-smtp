@@ -1216,3 +1216,24 @@ fn verdict_reply(verdict: SmtpServerVerdict) -> Option<SmtpServerReply> {
         SmtpServerVerdict::Reply(reply) => Some(reply),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use io_free::{buffer::Handle, io::Io};
+
+    use crate::server::session::{SmtpServer, SmtpServerConfig, SmtpServerMode, SmtpServerSession};
+
+    /// A multi-thread runtime moves a session between threads while it waits.
+    #[test]
+    fn the_session_future_is_send() {
+        fn send<T: Send>(_: T) {}
+
+        let config = SmtpServerConfig {
+            hostname: "foo.com".into(),
+            auth_requires_tls: false,
+            ..Default::default()
+        };
+        let mut session = SmtpServerSession::new(SmtpServerMode::Smtp, config);
+        send(session.serve(Io::<SmtpServer>::new(), Handle(0)));
+    }
+}

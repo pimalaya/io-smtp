@@ -298,3 +298,106 @@ fn session_open_lost(err: &SmtpSessionOpenError) -> bool {
         Session::AuthScramSha256(err) => err.lost(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use alloc::{string::String, vec::Vec};
+
+    use io_net::NetError;
+    #[cfg(feature = "scram")]
+    use io_random::RandomError;
+
+    #[cfg(feature = "scram")]
+    use crate::rfc7677::auth_scram_sha_256::SmtpAuthScramSha256Error;
+    use crate::{
+        client::error::SmtpClientError,
+        message::SmtpMessageSendError,
+        rfc3207::starttls::SmtpStartTlsError,
+        rfc4954::{auth_data::SmtpAuthChallengeError, authenticate::SmtpAuthenticateError},
+        rfc5321::{data::SmtpDataError, greeting::SmtpGreetingGetError},
+        sasl::auth_login::SmtpAuthLoginError,
+        send::{SmtpCommandError, SmtpCommandFailure, SmtpCommandSendError},
+        session::error::SmtpSessionOpenError,
+    };
+
+    fn noop(failure: SmtpCommandFailure) -> SmtpClientError {
+        SmtpClientError::from(SmtpCommandError {
+            command: "NOOP",
+            failure,
+        })
+    }
+
+    fn refused() -> SmtpCommandFailure {
+        SmtpCommandFailure::Rejected {
+            code: 550,
+            message: String::from("no"),
+        }
+    }
+
+    /// Only a failure that may leave a reply on the stream loses the
+    /// connection.
+    ///
+    /// A refusal read whole does not, a reply half read does.
+    #[test]
+    fn the_connection_is_lost_mid_reply_only() {
+        let lost = [
+            noop(SmtpCommandFailure::Send(SmtpCommandSendError::Eof)),
+            noop(SmtpCommandFailure::Send(SmtpCommandSendError::Net(
+                NetError::TimedOut,
+            ))),
+            SmtpClientError::Data(SmtpDataError::Unconfirmed(SmtpCommandSendError::Eof)),
+            SmtpClientError::MessageSend(SmtpMessageSendError::Data(SmtpDataError::Send(
+                SmtpCommandSendError::TooLarge(1),
+            ))),
+            SmtpClientError::SessionOpen(SmtpSessionOpenError::Greeting(
+                SmtpGreetingGetError::Send(SmtpCommandSendError::Net(NetError::TimedOut)),
+            )),
+            SmtpClientError::SessionOpen(SmtpSessionOpenError::StartTlsInjection),
+            SmtpClientError::StartTls(SmtpStartTlsError::Injection),
+            SmtpClientError::Authenticate(SmtpAuthenticateError::Login(
+                SmtpAuthLoginError::Challenge(SmtpAuthChallengeError::Base64),
+            )),
+            SmtpClientError::ConnectionLost,
+        ];
+
+        for err in lost {
+            assert!(err.is_connection_lost(), "{err:?}");
+        }
+
+        let kept = [
+            noop(refused()),
+            SmtpClientError::Data(SmtpDataError::BodyRejected {
+                code: 554,
+                message: String::from("no"),
+            }),
+            SmtpClientError::MessageSend(SmtpMessageSendError::NoRecipient(Vec::new())),
+            SmtpClientError::SessionOpen(SmtpSessionOpenError::Greeting(
+                SmtpGreetingGetError::Rejected {
+                    code: 554,
+                    message: String::from("no"),
+                },
+            )),
+            SmtpClientError::SessionOpen(SmtpSessionOpenError::StartTlsOverTls),
+            SmtpClientError::Authenticate(SmtpAuthenticateError::Login(
+                SmtpAuthLoginError::Rejected {
+                    code: 535,
+                    message: String::from("no"),
+                },
+            )),
+        ];
+
+        for err in kept {
+            assert!(!err.is_connection_lost(), "{err:?}");
+        }
+    }
+
+    /// A host without random bytes fails SCRAM before AUTH is written: the
+    /// connection stays in step.
+    #[cfg(feature = "scram")]
+    #[test]
+    fn a_scram_nonce_the_host_cannot_draw_loses_nothing() {
+        let unavailable = SmtpAuthScramSha256Error::Random(RandomError::Unavailable);
+        let err = SmtpClientError::SessionOpen(SmtpSessionOpenError::AuthScramSha256(unavailable));
+        assert!(!err.is_connection_lost(), "{err:?}");
+    }
+}

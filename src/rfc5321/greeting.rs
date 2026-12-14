@@ -167,3 +167,135 @@ pub async fn smtp_greeting_get<V: SmtpIo>(
     trace!("{greeting:?}");
     Ok(greeting)
 }
+
+#[cfg(test)]
+mod tests {
+    use alloc::{
+        format,
+        string::{String, ToString},
+        vec::Vec,
+    };
+
+    use crate::rfc5321::{
+        greeting::SmtpGreeting, reply_code::SmtpReplyCode, response::SmtpResponse, text::SmtpText,
+    };
+
+    /// Parses `buf` as a reply, then reads it as a greeting.
+    fn greeting(buf: &[u8]) -> SmtpGreeting<'_> {
+        SmtpGreeting::from_response(SmtpResponse::parse(buf).unwrap())
+    }
+
+    #[test]
+    fn greeting_is_complete_single() {
+        assert!(SmtpGreeting::is_complete(b"220 smtp.example.com ESMTP\r\n"));
+        assert!(!SmtpGreeting::is_complete(b"220 smtp.example.com ESMTP"));
+        assert!(!SmtpGreeting::is_complete(b"220-smtp.example.com\r\n"));
+    }
+
+    #[test]
+    fn greeting_is_complete_multiline() {
+        let buf = b"220-smtp.example.com Hello\r\n220 Ready\r\n";
+        assert!(SmtpGreeting::is_complete(buf));
+    }
+
+    #[test]
+    fn greeting_parse_single_line() {
+        let g = greeting(b"220 smtp.example.com ESMTP Postfix\r\n");
+        assert_eq!(g.domain.as_ref(), "smtp.example.com");
+        assert!(g.text.is_some());
+        assert_eq!(g.text.as_ref().unwrap().as_ref(), "ESMTP Postfix");
+    }
+
+    #[test]
+    fn greeting_parse_single_line_no_text() {
+        let g = greeting(b"220 mail.example.org\r\n");
+        assert_eq!(g.domain.as_ref(), "mail.example.org");
+        assert!(g.text.is_none());
+    }
+
+    #[test]
+    fn greeting_parse_multiline() {
+        let buf = b"220-smtp.example.com ESMTP Sendmail\r\n\
+                    220-We do not relay\r\n\
+                    220 smtp.example.com\r\n";
+        let g = greeting(buf);
+        assert_eq!(g.domain.as_ref(), "smtp.example.com");
+        assert!(g.text.is_some());
+        assert_eq!(g.text.as_ref().unwrap().as_ref(), "ESMTP Sendmail");
+    }
+
+    #[test]
+    fn greeting_parse_multiline_no_continuation_text() {
+        let buf = b"220-smtp.example.com\r\n220 smtp.example.com\r\n";
+        let g = greeting(buf);
+        assert_eq!(g.domain.as_ref(), "smtp.example.com");
+        assert!(g.text.is_none());
+    }
+
+    #[test]
+    fn greeting_parse_multiline_bare_last_code() {
+        let buf = b"220-smtp.example.com ESMTP\r\n220\r\n";
+        assert!(SmtpGreeting::is_complete(buf));
+
+        let g = greeting(buf);
+        assert_eq!(g.domain.as_ref(), "smtp.example.com");
+    }
+
+    /// Any server name: an address literal (RFC 5321 §4.2), `_`, a final dot.
+    #[test]
+    fn greeting_parse_any_server_name() {
+        for name in ["[192.0.2.1]", "mail_gw.corp.local", "mail.example.org."] {
+            let buf = format!("220-{name} ESMTP\r\n220 ready\r\n");
+            let g = greeting(buf.as_bytes());
+            assert_eq!(g.domain.as_ref(), name);
+            assert_eq!(g.text.unwrap().as_ref(), "ESMTP");
+        }
+    }
+
+    /// Multi-line 220 greeting as sent by some Sendmail/Postfix configurations.
+    #[test]
+    fn real_world_multiline_greeting() {
+        let buf = b"220-mail.example.org ESMTP Sendmail 8.17/8.17\r\n\
+                    220-Ready to receive messages\r\n\
+                    220 mail.example.org\r\n";
+        assert!(SmtpGreeting::is_complete(buf));
+        let g = greeting(buf);
+        assert_eq!(g.domain.as_ref(), "mail.example.org");
+    }
+
+    /// Stalwart SMTP greeting (real-world sample).
+    #[test]
+    fn real_world_stalwart_greeting() {
+        let g = greeting(b"220 localhost ESMTP Stalwart Mail Server\r\n");
+        assert_eq!(g.domain.as_ref(), "localhost");
+        assert_eq!(
+            g.text.as_ref().unwrap().as_ref(),
+            "ESMTP Stalwart Mail Server"
+        );
+    }
+
+    /// Hand-built greetings and replies print and classify as parsed ones.
+    #[test]
+    fn built_greetings_and_replies_match_parsed_ones() {
+        let domain = SmtpText::try_from("mx.example").unwrap();
+        let text = SmtpText::try_from("ESMTP ready").unwrap();
+        let built = SmtpGreeting::new(domain.clone(), Some(text));
+        assert_eq!(built.to_string(), "220 mx.example ESMTP ready");
+        assert_eq!(greeting(b"220 mx.example ESMTP ready\r\n"), built);
+        assert_eq!(
+            SmtpGreeting::new(domain.clone(), None).to_string(),
+            "220 mx.example"
+        );
+
+        let ok = SmtpResponse::new(SmtpReplyCode::OK, domain.clone());
+        assert!(ok.is_success() && !ok.is_error());
+        assert_eq!(SmtpResponse::parse(b"250 mx.example\r\n").unwrap(), ok);
+
+        let refused = SmtpResponse::new(SmtpReplyCode::SYNTAX_ERROR, domain.clone());
+        assert!(refused.is_error() && !refused.is_success());
+
+        let lines = SmtpResponse::parse(b"250-a\r\n250 b\r\n").unwrap().lines;
+        let lines: Vec<String> = lines.into_inner().iter().map(ToString::to_string).collect();
+        assert_eq!(lines, ["a", "b"]);
+    }
+}

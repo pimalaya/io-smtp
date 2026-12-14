@@ -113,3 +113,45 @@ pub async fn smtp_rcpt<V: SmtpIo>(
     debug!("rcpt to accepted");
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use alloc::{vec, vec::Vec};
+
+    use crate::rfc5321::{
+        ehlo_domain::SmtpEhloDomain, local_part::SmtpLocalPart, mailbox::SmtpMailbox,
+        parameter::SmtpParameter, path::SmtpForwardPath, rcpt::SmtpRcptCommand,
+        syntax_error::SmtpSyntaxError,
+    };
+
+    #[test]
+    fn rcpt_to_orcpt_plus() {
+        let mailbox = SmtpMailbox::try_from("a@x").unwrap();
+        let orcpt = SmtpParameter::orcpt_rfc822("a+b@x").unwrap();
+        let wire = rcpt(mailbox, vec![orcpt]);
+
+        assert_eq!(wire, b"RCPT TO:<a@x> ORCPT=rfc822;a+2Bb@x\r\n");
+    }
+
+    #[test]
+    fn rcpt_to_local_part_space() {
+        let err = SmtpMailbox::try_from("john doe@x").unwrap_err();
+        assert_eq!(err, SmtpSyntaxError::LocalPart);
+
+        let mailbox = SmtpMailbox {
+            local_part: SmtpLocalPart::quote("john doe").unwrap(),
+            domain: SmtpEhloDomain::try_from("x").unwrap(),
+        };
+
+        assert_eq!(rcpt(mailbox, Vec::new()), b"RCPT TO:<\"john doe\"@x>\r\n");
+    }
+
+    fn rcpt(mailbox: SmtpMailbox<'_>, parameters: Vec<SmtpParameter<'_>>) -> Vec<u8> {
+        let command = SmtpRcptCommand {
+            forward_path: SmtpForwardPath(mailbox),
+            parameters,
+        };
+
+        command.into()
+    }
+}

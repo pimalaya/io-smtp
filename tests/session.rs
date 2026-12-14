@@ -1,7 +1,7 @@
 //! # Opening a session
 //!
-//! The session-opening coroutine and the STARTTLS upgrade run on the
-//! scripted host: transport, greeting, EHLO, TLS and SASL in order.
+//! The session-opening coroutine and the STARTTLS upgrade, driven by hand:
+//! transport, greeting, EHLO, TLS and SASL in order.
 
 #![cfg(feature = "client")]
 
@@ -32,8 +32,6 @@ mod session {
         },
         session::{error::*, transport::*, *},
     };
-    #[cfg(feature = "url")]
-    use url::Url;
 
     use crate::scripted::{Step, Step::*, script};
 
@@ -188,82 +186,6 @@ mod session {
 
         let err = starttls_open(&steps).unwrap_err();
         assert!(matches!(err, SmtpSessionOpenError::StartTlsInjection));
-    }
-
-    #[cfg(feature = "url")]
-    #[test]
-    fn urls_map_onto_transports() {
-        let url = Url::parse("smtp://example.org").unwrap();
-        let expected = SmtpSessionTransport::Tcp {
-            host: "example.org".to_string(),
-            port: 25,
-        };
-        assert_eq!(SmtpSessionTransport::from_url(&url).unwrap(), expected);
-
-        let url = Url::parse("smtps://example.org:1465").unwrap();
-        let expected = SmtpSessionTransport::Tls {
-            host: "example.org".to_string(),
-            port: 1465,
-        };
-        assert_eq!(SmtpSessionTransport::from_url(&url).unwrap(), expected);
-
-        let url = Url::parse("unix:///run/sirup.sock").unwrap();
-        let expected = SmtpSessionTransport::Unix("/run/sirup.sock".to_string());
-        assert_eq!(SmtpSessionTransport::from_url(&url).unwrap(), expected);
-
-        let url = Url::parse("http://example.org").unwrap();
-        let err = SmtpSessionTransport::from_url(&url).unwrap_err();
-        assert!(matches!(
-            err,
-            SmtpSessionOpenError::UrlUnsupportedScheme(_, _)
-        ));
-    }
-
-    /// A URL error shows scheme, host and port, never userinfo, path or query.
-    ///
-    /// Nor a username parsed as a scheme.
-    #[cfg(feature = "url")]
-    #[test]
-    fn url_errors_show_no_credential() {
-        for url in [
-            "http://alice:hunter2@example.org:8080/p?token=hunter2",
-            "alice:hunter2@example.org",
-            "smtp:alice:hunter2@example.org",
-        ] {
-            let url = Url::parse(url).unwrap();
-            let err = SmtpSessionTransport::from_url(&url).unwrap_err();
-            let shown = format!("{err} {err:?}");
-            assert!(!shown.contains("hunter2"), "{shown}");
-            assert!(!shown.contains("alice"), "{shown}");
-        }
-    }
-
-    #[cfg(feature = "url")]
-    #[test]
-    fn an_ipv6_url_host_loses_its_brackets() {
-        let url = Url::parse("smtp://[2001:db8::25]:587").unwrap();
-        let expected = SmtpSessionTransport::Tcp {
-            host: "2001:db8::25".to_string(),
-            port: 587,
-        };
-        assert_eq!(SmtpSessionTransport::from_url(&url).unwrap(), expected);
-
-        let url = Url::parse("smtps://192.0.2.25").unwrap();
-        let expected = SmtpSessionTransport::Tls {
-            host: "192.0.2.25".to_string(),
-            port: 465,
-        };
-        assert_eq!(SmtpSessionTransport::from_url(&url).unwrap(), expected);
-    }
-
-    /// The ALPN token of RFC 7595 and each scheme's default port, in any case.
-    #[test]
-    fn defaults_follow_the_scheme() {
-        assert_eq!(default_alpn(), ["smtp"]);
-        assert_eq!(default_port("smtps"), 465);
-        assert_eq!(default_port("SMTPS"), 465);
-        assert_eq!(default_port("smtp"), 25);
-        assert_eq!(default_port("unix"), 25);
     }
 
     /// The challenge outgrows the 64 bytes of the host's first read: two reads.
@@ -525,27 +447,6 @@ mod session {
         let err = rejected(external, &[]);
         assert!(
             matches!(err, SmtpSessionOpenError::UnsupportedMechanism(_)),
-            "{err:?}"
-        );
-    }
-
-    /// A URL without a host, or a non-SMTP scheme with IPv4 hosts, opens none.
-    ///
-    /// The error keeps the scheme, never the path.
-    #[cfg(feature = "url")]
-    #[test]
-    fn urls_without_an_smtp_host_are_refused() {
-        let url = Url::parse("smtp:relay").unwrap();
-        let err = SmtpSessionTransport::from_url(&url).unwrap_err();
-        assert!(
-            matches!(&err, SmtpSessionOpenError::UrlMissingHost(url) if url == "smtp:"),
-            "{err:?}"
-        );
-
-        let url = Url::parse("http://192.0.2.25").unwrap();
-        let err = SmtpSessionTransport::from_url(&url).unwrap_err();
-        assert!(
-            matches!(&err, SmtpSessionOpenError::UrlUnsupportedScheme(_, s) if s == "http"),
             "{err:?}"
         );
     }

@@ -1,20 +1,16 @@
-//! # Scripted hosts
+//! # Hand driver
 //!
-//! Hosts running coroutines with no socket: [`Scripted`] pumps a coroutine
-//! over [`Smtp`], checking each network request against the next step of a
-//! script and giving random bytes 0, 1, 2 and so on; [`net`] and [`replies`]
-//! are net modules for test catalogues, the first following a script the
-//! same way, the second answering each read with the next reply, then
-//! failing it as a reset connection; [`random`] is their random module.
+//! The crate's one hand driver: each request a coroutine over [`Smtp`]
+//! yields is answered in process, with no socket, peer or module.
+//! [`Scripted`] checks each network request against the next step of a
+//! script and gives random bytes 0, 1, 2 and so on, or none when told to;
+//! [`replying`] accepts every write and answers each read with the next
+//! reply, then fails it as a reset connection.
 //!
 //! A canned read larger than the free space of the buffer is handed over in as
 //! many reads as it takes.
 
 #![allow(dead_code)]
-
-pub mod net;
-pub mod random;
-pub mod replies;
 
 use core::{future::Future, pin::pin};
 
@@ -30,6 +26,7 @@ use io_net::{
     connect::{NetConnect, NetConnectTo, NetEndpoint, NetProfile},
     tls::NetTlsUpgrade,
 };
+use io_random::RandomError;
 use io_smtp::coroutine::{Smtp, SmtpOutput, SmtpYield};
 
 /// The handle every scripted connection gets.
@@ -181,6 +178,8 @@ impl<'a> Script<'a> {
 pub struct Scripted<'a> {
     buffer: ReadBuffer,
     script: Script<'a>,
+    /// Whether every request of random bytes fails, unavailable.
+    pub unavailable: bool,
 }
 
 impl<'a> Scripted<'a> {
@@ -189,12 +188,17 @@ impl<'a> Scripted<'a> {
         Self {
             buffer: ReadBuffer::new(256 * 1024, 1024 * 1024),
             script: Script::new(steps),
+            unavailable: false,
         }
     }
 
     /// Runs `coroutine` to completion against the next steps.
     pub fn pump<F: Future>(&mut self, coroutine: F) -> F::Output {
-        let Self { buffer, script } = self;
+        let Self {
+            buffer,
+            script,
+            unavailable,
+        } = self;
 
         let coroutine = pin!(coroutine);
         let mut pump = Pump::<Smtp, _, _>::new(coroutine, buffer);
@@ -208,7 +212,10 @@ impl<'a> Scripted<'a> {
                 PumpState::Yielded {
                     request: SmtpYield::Random(len),
                     answer,
-                } => answer.reply(SmtpOutput::Random(Ok(counting(len)))),
+                } => answer.reply(SmtpOutput::Random(match unavailable {
+                    true => Err(RandomError::Unavailable),
+                    false => Ok(counting(len)),
+                })),
                 PumpState::Complete(output) => break output,
             }
         }
@@ -224,6 +231,66 @@ impl<'a> Scripted<'a> {
 /// Runs `coroutine` against `steps`, then checks every step was asked.
 pub fn script<F: Future>(coroutine: F, steps: &[Step<'_>]) -> F::Output {
     run(coroutine, steps).output
+}
+
+/// [`script`], every request of random bytes failing, unavailable.
+pub fn script_without_random<F: Future>(coroutine: F, steps: &[Step<'_>]) -> F::Output {
+    let mut scripted = Scripted::new(steps);
+    scripted.unavailable = true;
+    let output = scripted.pump(coroutine);
+    scripted.finish();
+    output
+}
+
+/// Runs `coroutine` against a server reading every write and answering
+/// each read with the next of `replies`, then resetting the connection.
+///
+/// Random bytes are 0, 1, 2 and so on; a connect, an upgrade or a close
+/// panics.
+pub fn replying<F: Future>(coroutine: F, replies: &[&[u8]]) -> F::Output {
+    let mut replies: VecDeque<&[u8]> = replies.iter().copied().collect();
+    let mut buffer = ReadBuffer::new(256 * 1024, 1024 * 1024);
+
+    let coroutine = pin!(coroutine);
+    let mut pump = Pump::<Smtp, _, _>::new(coroutine, &mut buffer);
+
+    loop {
+        match pump.resume() {
+            PumpState::Yielded {
+                request: SmtpYield::Net(NetYield::Write(_)),
+                answer,
+            } => answer.reply(<Smtp as Yields<NetWrite>>::reply(Ok(()))),
+            PumpState::Yielded {
+                request: SmtpYield::Net(NetYield::Read(params)),
+                mut answer,
+            } => {
+                let Some(reply) = replies.pop_front() else {
+                    let reset = io::Error::new(io::ErrorKind::ConnectionReset, "peer reset");
+                    answer.fail::<NetRead>(NetError::failed(reset));
+                    continue;
+                };
+
+                let spare = answer.spare(params.handle).expect("read buffer full");
+                let n = reply.len().min(spare.len());
+                spare[..n].copy_from_slice(&reply[..n]);
+
+                if n < reply.len() {
+                    replies.push_front(&reply[n..]);
+                }
+
+                answer.filled(params.handle, n);
+            }
+            PumpState::Yielded {
+                request: SmtpYield::Net(ask),
+                ..
+            } => panic!("unexpected {}", describe(ask)),
+            PumpState::Yielded {
+                request: SmtpYield::Random(len),
+                answer,
+            } => answer.reply(SmtpOutput::Random(Ok(counting(len)))),
+            PumpState::Complete(output) => break output,
+        }
+    }
 }
 
 /// [`script`], returning the bytes left unread too.
@@ -253,13 +320,7 @@ fn escape(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-/// The random bytes [`Scripted`] gives: 0, 1, 2 and so on, as [`random`]
-/// does.
+/// The random bytes the driver gives: 0, 1, 2 and so on.
 pub fn counting(len: usize) -> Vec<u8> {
     (0..len).map(|n| n as u8).collect()
-}
-
-/// The error of a request a script has no transport for.
-pub fn no_transport() -> NetError {
-    NetError::failed(io::Error::other("A script has no transport to open"))
 }

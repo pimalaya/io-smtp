@@ -29,11 +29,12 @@
 //!     pump::{Pump, PumpState},
 //!     vocab,
 //! };
+//! use io_net::net_group;
 //! use io_random::RandomBytes;
 //!
 //! vocab! {
 //!     App, AppYield, AppOutput {
-//!         Net(group io_net::net_group),
+//!         Net(group net_group),
 //!         Random(RandomBytes),
 //!     }
 //! }
@@ -78,7 +79,7 @@
 //! the layer adds a pump and copies each read into its buffer.
 
 use io_free::{vocab, vocab::Yields};
-use io_net::{NetRead, NetWrite, connect::NetConnect, tls::NetTlsUpgrade};
+use io_net::{NetRead, NetWrite, connect::NetConnect, net_group, tls::NetTlsUpgrade};
 use io_random::{RandomBytes, RandomIo};
 
 /// What every SMTP command consumes.
@@ -100,7 +101,7 @@ impl<V: SmtpAuthenticateIo + Yields<NetConnect> + Yields<NetTlsUpgrade>> SmtpSes
 
 vocab! {
     Smtp, SmtpYield, SmtpOutput {
-        Net(group io_net::net_group),
+        Net(group net_group),
         Random(RandomBytes),
     }
 }

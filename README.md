@@ -68,11 +68,11 @@ The LOGIN and XOAUTH2 mechanisms have no RFC: they follow the historical draft a
 An application declares its catalogue once with io-free's `app!`, a net and a random module among its modules ([io-net-std](https://github.com/pimalaya/io-net-std) and [io-random-std](https://github.com/pimalaya/io-random-std) ship them, the net one with TLS and proxies, the random one drawing a SCRAM client nonce left empty), opens a session, then lends it to each command of `SmtpRun`:
 
 ```rust,ignore
-use io_free::run::Run;
+use io_free::{app, run::Run};
 use io_net::NetAsk;
 use io_smtp::client::SmtpRun;
 
-io_free::app! {
+app! {
     net: io_net_std;
     env: io_env_std;
     random: io_random_std;

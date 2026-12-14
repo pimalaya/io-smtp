@@ -11,7 +11,7 @@
 
 use std::{env, error::Error, sync::Arc};
 
-use io_free::run::Run;
+use io_free::{app, run::Run};
 use io_net::NetAsk;
 use io_net_std::view::NetView;
 use io_smtp::{
@@ -21,7 +21,7 @@ use io_smtp::{
 };
 use url::Url;
 
-io_free::app! {
+app! {
     net: io_net_std;
     env: io_env_std;
     random: io_random_std;

@@ -322,11 +322,16 @@ fn strip_enhanced_status(text: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use crate::rfc7677::auth_scram_sha_256::strip_enhanced_status;
+    use crate::rfc7677::auth_scram_sha_256::{SmtpAuthScramSha256Options, strip_enhanced_status};
 
     #[test]
     fn enhanced_status_code_is_stripped() {
         assert_eq!(strip_enhanced_status("2.7.0 dj1wYXlsb2Fk"), "dj1wYXlsb2Fk");
         assert_eq!(strip_enhanced_status("dj1wYXlsb2Fk"), "dj1wYXlsb2Fk");
+    }
+
+    #[test]
+    fn capabilities_are_not_refreshed_by_default() {
+        assert!(!SmtpAuthScramSha256Options::default().ensure_capabilities);
     }
 }

@@ -16,7 +16,7 @@
 
 use std::{env, error::Error, sync::Arc};
 
-use io_free::run::RunAsync;
+use io_free::{app_async, run::RunAsync};
 use io_net::NetAsk;
 use io_sasl::{mechanism::Sasl, rfc4616::plain::SaslPlainCreds};
 use io_smtp::{
@@ -34,7 +34,7 @@ use url::Url;
 
 use crate::net_tokio::NetTokioView;
 
-io_free::app_async! {
+app_async! {
     net: crate::net_tokio;
     random: crate::random;
 }

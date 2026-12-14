@@ -218,3 +218,69 @@ fn xtext(s: &str, out: &mut String) -> Result<(), SmtpSyntaxError> {
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use alloc::string::ToString;
+
+    use crate::{
+        rfc3461::parameter::{SmtpDsnNotify, SmtpDsnRet, xtext_decode},
+        rfc5321::{parameter::SmtpParameter, syntax_error::SmtpSyntaxError},
+    };
+
+    /// DSN parameters print as RFC 3461 spells them.
+    #[test]
+    fn dsn_parameters_print_as_rfc3461_spells_them() {
+        assert_eq!(SmtpDsnRet::Full.into_parameter().to_string(), "RET=FULL");
+        assert_eq!(
+            SmtpDsnNotify::NEVER.into_parameter().to_string(),
+            "NOTIFY=NEVER"
+        );
+        let all = SmtpDsnNotify::DELAY.or(SmtpDsnNotify::SUCCESS);
+        assert_eq!(
+            all.or(SmtpDsnNotify::FAILURE).into_parameter().to_string(),
+            "NOTIFY=SUCCESS,FAILURE,DELAY"
+        );
+        assert!(all.contains(SmtpDsnNotify::DELAY) && !all.contains(SmtpDsnNotify::FAILURE));
+    }
+
+    #[test]
+    fn envid_is_xtext_encoded() {
+        let cases = [
+            ("abc123", "ENVID=abc123"),
+            ("a b", "ENVID=a+20b"),
+            ("a+b=c", "ENVID=a+2Bb+3Dc"),
+        ];
+
+        for (id, wire) in cases {
+            assert_eq!(SmtpParameter::envid(id).unwrap().to_string(), wire);
+        }
+    }
+
+    #[test]
+    fn orcpt_is_xtext_encoded() {
+        let parameter = SmtpParameter::orcpt_rfc822("a+b@example.org").unwrap();
+        assert_eq!(parameter.to_string(), "ORCPT=rfc822;a+2Bb@example.org");
+    }
+
+    #[test]
+    fn xtext_is_decoded() {
+        assert_eq!(xtext_decode("a+2Bb+3Dc+20d").as_deref(), Some("a+b=c d"));
+        assert_eq!(xtext_decode("QQ314159").as_deref(), Some("QQ314159"));
+
+        for s in ["a+2", "a+2b", "a=b", "a b", "+C3+28"] {
+            assert_eq!(xtext_decode(s), None, "{s:?}");
+        }
+    }
+
+    #[test]
+    fn unprintable_value_is_refused() {
+        for s in ["", "a\rb", "a\nb", "a\0b", "a\tb", "a\x7fb", "é"] {
+            let err = SmtpParameter::envid(s).unwrap_err();
+            assert_eq!(err, SmtpSyntaxError::ParameterValue, "{s:?}");
+
+            let err = SmtpParameter::orcpt_rfc822(s).unwrap_err();
+            assert_eq!(err, SmtpSyntaxError::ParameterValue, "{s:?}");
+        }
+    }
+}

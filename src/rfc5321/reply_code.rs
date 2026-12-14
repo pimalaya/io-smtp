@@ -286,3 +286,59 @@ impl TryFrom<u16> for SmtpReplyCode {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use alloc::string::ToString;
+
+    use crate::rfc5321::{reply_code::SmtpReplyCode, syntax_error::SmtpSyntaxError};
+
+    #[test]
+    fn reply_code_250() {
+        let code = SmtpReplyCode::try_from(250).unwrap();
+        assert_eq!(code, SmtpReplyCode::OK);
+        assert!(code.is_positive_completion());
+        assert!(!code.is_error());
+    }
+
+    #[test]
+    fn reply_code_354() {
+        let code = SmtpReplyCode::try_from(354).unwrap();
+        assert_eq!(code, SmtpReplyCode::START_MAIL_INPUT);
+        assert!(code.is_positive_intermediate());
+    }
+
+    #[test]
+    fn reply_code_421() {
+        let code = SmtpReplyCode::try_from(421).unwrap();
+        assert_eq!(code, SmtpReplyCode::SERVICE_NOT_AVAILABLE);
+        assert!(code.is_transient_negative());
+    }
+
+    #[test]
+    fn reply_code_535() {
+        let code = SmtpReplyCode::try_from(535).unwrap();
+        assert_eq!(code, SmtpReplyCode::AUTH_INVALID);
+        assert!(code.is_permanent_negative());
+    }
+
+    #[test]
+    fn reply_code_235() {
+        let code = SmtpReplyCode::try_from(235).unwrap();
+        assert_eq!(code, SmtpReplyCode::AUTH_SUCCESSFUL);
+        assert_eq!(code.code(), 235);
+    }
+
+    #[test]
+    fn reply_code_invalid_class() {
+        for code in [150, 650, 99, 1000] {
+            let err = SmtpReplyCode::try_from(code).unwrap_err();
+            assert_eq!(err, SmtpSyntaxError::ReplyCode, "{code}");
+        }
+
+        assert_eq!(
+            SmtpSyntaxError::ReplyCode.to_string(),
+            "Invalid SMTP reply code"
+        );
+    }
+}

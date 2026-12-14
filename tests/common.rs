@@ -53,7 +53,9 @@ use url::Url;
 
 /// The catalogue of the live suites, the clock for the token exchanges.
 mod live {
-    io_free::app! {
+    use io_free::app;
+
+    app! {
         net: io_net_std;
         env: io_env_std;
         random: io_random_std;

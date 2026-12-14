@@ -71,3 +71,51 @@ impl fmt::Display for SmtpParameter<'_> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use alloc::string::ToString;
+
+    use crate::rfc5321::{parameter::SmtpParameter, syntax_error::SmtpSyntaxError};
+
+    #[test]
+    fn parameter_is_accepted() {
+        let cases = [
+            ("SMTPUTF8", None, "SMTPUTF8"),
+            ("SIZE", Some("1024"), "SIZE=1024"),
+            ("BODY", Some("8BITMIME"), "BODY=8BITMIME"),
+            ("AUTH", Some("<>"), "AUTH=<>"),
+            ("X-A1", Some("é"), "X-A1=é"),
+        ];
+
+        for (keyword, value, wire) in cases {
+            let parameter = SmtpParameter::new(keyword, value).unwrap();
+            assert_eq!(parameter.keyword(), keyword);
+            assert_eq!(parameter.value(), value);
+            assert_eq!(parameter.to_string(), wire);
+        }
+    }
+
+    #[test]
+    fn keyword_outside_the_production_is_refused() {
+        for keyword in ["", "-A", "A=B", "A B", "A_B", "A\r\nB", "É"] {
+            let err = SmtpParameter::new(keyword, None).unwrap_err();
+            assert_eq!(err, SmtpSyntaxError::ParameterKeyword, "{keyword:?}");
+        }
+    }
+
+    #[test]
+    fn value_outside_the_production_is_refused() {
+        for value in ["", "a b", "a=b", "a\tb", "a\rb", "a\nb", "a\0b", "a\x7fb"] {
+            let err = SmtpParameter::new("SIZE", Some(value)).unwrap_err();
+            assert_eq!(err, SmtpSyntaxError::ParameterValue, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn mail_from_parameter_value_crlf() {
+        let value = "1\r\nRCPT TO:<eve@evil.example>";
+        let err = SmtpParameter::new("SIZE", Some(value)).unwrap_err();
+        assert_eq!(err, SmtpSyntaxError::ParameterValue);
+    }
+}

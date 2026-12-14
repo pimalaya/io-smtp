@@ -91,3 +91,26 @@ pub async fn smtp_noop<V: SmtpIo>(io: Io<V>, handle: Handle) -> Result<(), SmtpC
     debug!("noop accepted");
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec::Vec;
+
+    use crate::rfc5321::{
+        noop::SmtpNoopCommand, string::SmtpString, syntax_error::SmtpSyntaxError,
+    };
+
+    #[test]
+    fn noop_string_crlf() {
+        let err = SmtpString::try_from("x\r\nMAIL FROM:<>").unwrap_err();
+        assert_eq!(err, SmtpSyntaxError::String);
+
+        let string = SmtpString::try_from("\"still here\"").unwrap();
+        let wire: Vec<u8> = SmtpNoopCommand {
+            string: Some(string),
+        }
+        .into();
+
+        assert_eq!(wire, b"NOOP \"still here\"\r\n");
+    }
+}

@@ -77,3 +77,27 @@ impl AsRef<str> for SmtpText<'_> {
         self.0.as_ref()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use alloc::string::ToString;
+
+    use crate::rfc5321::{syntax_error::SmtpSyntaxError, text::SmtpText};
+
+    /// Reply text never holds a line break, so it cannot smuggle a reply line.
+    #[test]
+    fn text_refuses_line_breaks() {
+        for text in ["ok\r\n250 smuggled", "ok\n", "ok\r", "", "ok\x00", "ok\x7f"] {
+            assert_eq!(
+                SmtpText::try_from(text),
+                Err(SmtpSyntaxError::Text),
+                "{text:?}"
+            );
+        }
+
+        let text = SmtpText::try_from("mail.example ready\tagain").unwrap();
+        assert_eq!(text.to_string(), "mail.example ready\tagain");
+        let text = SmtpText::try_from("Größe überschritten").unwrap();
+        assert_eq!(text.to_string(), "Größe überschritten");
+    }
+}

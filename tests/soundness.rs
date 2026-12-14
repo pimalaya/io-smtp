@@ -38,7 +38,7 @@ use io_smtp::{
 
 vocab! {
     Wire, WireYield, WireOutput {
-        Net(group io_net::net_group),
+        Net(group net_group),
         Random(RandomBytes),
     }
 }

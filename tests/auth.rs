@@ -1,7 +1,7 @@
 //! # AUTH and the SASL mechanisms
 //!
-//! The AUTH command (RFC 4954) and each SASL mechanism run on the
-//! scripted host: what each writes, how each reads the server's replies.
+//! The AUTH command (RFC 4954) and each SASL mechanism driven by hand: what
+//! each writes, how each reads the server's replies.
 
 #![cfg(feature = "client")]
 
@@ -44,6 +44,29 @@ mod authenticate {
         script(smtp_authenticate(IO, HANDLE, sasl, &domain, &opts), &steps).unwrap();
     }
 
+    /// Its options reach the mechanism: the EHLO refreshing them follows.
+    #[test]
+    fn authenticate_runs_the_mechanism_of_the_credentials() {
+        let domain = SmtpEhloDomain::try_from("example.com").unwrap();
+        let sasl = Sasl::Plain(SaslPlainCreds {
+            authzid: None,
+            authcid: String::from("alice"),
+            passwd: String::from("secret").into(),
+        });
+        let opts = SmtpAuthenticateOptions {
+            ensure_capabilities: true,
+            ..Default::default()
+        };
+        let steps = [
+            Write(b"AUTH PLAIN AGFsaWNlAHNlY3JldA==\r\n"),
+            Read(b"235 2.7.0 Authentication successful\r\n"),
+            Write(b"EHLO example.com\r\n"),
+            Read(b"250 example.com\r\n"),
+        ];
+
+        script(smtp_authenticate(IO, HANDLE, sasl, &domain, &opts), &steps).unwrap();
+    }
+
     /// A mechanism this crate does not frame is named, nothing written.
     #[test]
     fn an_unsupported_mechanism_fails_unwritten() {
@@ -60,93 +83,6 @@ mod authenticate {
             err.to_string(),
             "EXTERNAL SASL mechanism is not supported by this crate"
         );
-    }
-}
-
-mod auth_data {
-    use alloc::vec::Vec;
-
-    use io_smtp::rfc4954::auth_data::*;
-    use secrecy::ExposeSecret;
-
-    #[test]
-    fn challenge_decodes_leniently() {
-        assert_eq!(parse_challenge("").unwrap(), b"");
-        assert_eq!(parse_challenge("VXNlcm5hbWU6").unwrap(), b"Username:");
-        assert_eq!(parse_challenge(" VXNlcm5hbWU ").unwrap(), b"Username");
-
-        assert!(matches!(
-            parse_challenge("dTo=dTpw"),
-            Err(SmtpAuthChallengeError::Base64)
-        ));
-    }
-
-    #[test]
-    fn data_round_trips() {
-        let bytes: Vec<u8> = SmtpAuthData::r#continue(*b"\0alice\0secret").into();
-        assert_eq!(bytes, b"AGFsaWNlAHNlY3JldA==\r\n");
-
-        let SmtpAuthData::Continue(data) = SmtpAuthData::parse(&bytes).unwrap() else {
-            panic!("expected SmtpAuthData::Continue");
-        };
-        assert_eq!(data.expose_secret(), b"\0alice\0secret");
-
-        let cancel: Vec<u8> = SmtpAuthData::Cancel.into();
-        assert!(matches!(
-            SmtpAuthData::parse(&cancel),
-            Ok(SmtpAuthData::Cancel)
-        ));
-    }
-
-    #[test]
-    fn data_without_its_line_end_or_not_base64_is_refused() {
-        assert!(!SmtpAuthData::is_complete(b"AGFs"));
-        assert!(SmtpAuthData::is_complete(b"AGFs\r\n"));
-        assert!(matches!(
-            SmtpAuthData::parse(b"AGFs"),
-            Err(SmtpAuthDataError::Incomplete)
-        ));
-        assert!(matches!(
-            SmtpAuthData::parse(b"!!\r\n"),
-            Err(SmtpAuthDataError::Base64)
-        ));
-    }
-}
-
-mod capability {
-    use alloc::vec;
-
-    use io_sasl::mechanism::SaslMechanism;
-    use io_smtp::rfc4954::capability::*;
-
-    #[test]
-    fn available_mechanisms_are_ordered_and_framed_only() {
-        let line = "AUTH LOGIN xoauth2 CRAM-MD5 PLAIN SCRAM-SHA-256 OAUTHBEARER GSSAPI";
-        let cap = SmtpAuthCapability::parse(line).unwrap();
-
-        let expected = vec![
-            #[cfg(feature = "scram")]
-            SaslMechanism::ScramSha256,
-            SaslMechanism::Plain,
-            SaslMechanism::OAuthBearer,
-            SaslMechanism::XOAuth2,
-            SaslMechanism::Login,
-        ];
-
-        assert_eq!(cap.available_mechanisms(), expected);
-        assert_eq!(cap.mechanisms().count(), 7);
-    }
-
-    #[test]
-    fn an_empty_auth_line_offers_nothing() {
-        let cap = SmtpAuthCapability::parse("AUTH").unwrap();
-        assert!(cap.available_mechanisms().is_empty());
-    }
-
-    #[test]
-    fn another_capability_line_is_refused() {
-        assert!(SmtpAuthCapability::parse("SIZE 1000").is_err());
-        assert!(SmtpAuthCapability::parse("").is_err());
     }
 }
 
@@ -908,6 +844,7 @@ mod auth_scram_sha_256 {
     use base64_codec::codec::Base64Codec;
     use hmac::{Hmac, KeyInit, Mac};
     use io_free::io::Io;
+    use io_random::RandomError;
     use io_sasl::{
         rfc5801::SaslGs2ChannelBinding,
         rfc5802::{SaslScramCreds, SaslScramError, SaslScramOptions},
@@ -919,7 +856,7 @@ mod auth_scram_sha_256 {
     use secrecy::SecretString;
     use sha2::{Digest, Sha256};
 
-    use crate::scripted::{HANDLE, Step, Step::*, script};
+    use crate::scripted::{HANDLE, Step, Step::*, script, script_without_random};
 
     type HmacSha256 = Hmac<Sha256>;
 
@@ -978,11 +915,6 @@ mod auth_scram_sha_256 {
         )
     }
 
-    #[test]
-    fn capabilities_are_not_refreshed_by_default() {
-        assert!(!SmtpAuthScramSha256Options::default().ensure_capabilities);
-    }
-
     /// RFC 5802 reads an empty nonce as none, so the coroutine draws one
     /// from the host's random bytes before any write: 18 of them in base64,
     /// which the client-first-message carries.
@@ -1009,6 +941,32 @@ mod auth_scram_sha_256 {
         let err = script(auth, &steps).unwrap_err();
         assert!(
             matches!(err, SmtpAuthScramSha256Error::Rejected { code: 535, .. }),
+            "{err:?}"
+        );
+    }
+
+    /// A host without random bytes fails the exchange before AUTH is
+    /// written.
+    #[test]
+    fn an_empty_nonce_the_host_cannot_draw_writes_no_auth() {
+        let creds = SaslScramCreds {
+            username: "user".to_string(),
+            password: SecretString::from("pencil".to_string()),
+            nonce: Vec::new(),
+            channel_binding: SaslGs2ChannelBinding::Unsupported,
+        };
+
+        let domain = SmtpEhloDomain::try_from("example.com").unwrap();
+        let opts = SmtpAuthScramSha256Options::default();
+        let io = Io::<Smtp>::new();
+        let auth = smtp_auth_scram_sha256(io, HANDLE, creds, &domain, &opts);
+
+        let err = script_without_random(auth, &[]).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                SmtpAuthScramSha256Error::Random(RandomError::Unavailable)
+            ),
             "{err:?}"
         );
     }
@@ -1190,7 +1148,7 @@ mod auth_scram_sha_256 {
         ));
     }
 
-    /// Splits a reply in reads the scripted host's buffer can hold.
+    /// Splits a reply in reads the hand driver's buffer can hold.
     fn read(bytes: &[u8]) -> impl Iterator<Item = Step<'_>> {
         bytes.chunks(64).map(Read)
     }

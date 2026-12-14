@@ -52,3 +52,29 @@ impl fmt::Display for SmtpEnhancedStatusCode {
         write!(f, "{}.{}.{}", self.class, self.subject, self.detail)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::rfc3463::enhanced_status_code::SmtpEnhancedStatusCode;
+
+    /// Enhanced status codes classify by their class digit.
+    #[test]
+    fn enhanced_status_codes_classify_by_class() {
+        let classes = [2, 4, 5].map(|class| {
+            let code = SmtpEnhancedStatusCode::new(class, 1, 0).unwrap();
+            [
+                code.is_success(),
+                code.is_temporary_failure(),
+                code.is_permanent_failure(),
+            ]
+        });
+        assert_eq!(
+            classes,
+            [
+                [true, false, false],
+                [false, true, false],
+                [false, false, true]
+            ]
+        );
+    }
+}

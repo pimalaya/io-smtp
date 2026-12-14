@@ -134,3 +134,100 @@ fn is_atext(byte: u8) -> bool {
         b => !b.is_ascii(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use alloc::string::ToString;
+
+    use crate::rfc5321::{
+        local_part::SmtpLocalPart, mailbox::SmtpMailbox, syntax_error::SmtpSyntaxError,
+    };
+
+    #[test]
+    fn dot_string_is_accepted() {
+        for s in ["a", "john.doe", "a+b", "!#$%&'*+-/=?^_`{|}~", "jörg"] {
+            assert_eq!(SmtpLocalPart::try_from(s).unwrap().as_ref(), s);
+        }
+    }
+
+    #[test]
+    fn quoted_string_is_accepted() {
+        for s in [r#""""#, r#""john doe""#, r#""a@b>""#, r#""a\"b\\c""#] {
+            assert_eq!(SmtpLocalPart::try_from(s).unwrap().as_ref(), s);
+        }
+    }
+
+    #[test]
+    fn neither_production_is_refused() {
+        let cases = [
+            "",
+            ".a",
+            "a.",
+            "a..b",
+            "john doe",
+            "a@b",
+            "a<b",
+            "a>b",
+            "a\rb",
+            "a\nb",
+            "a\0b",
+            r#"""#,
+            r#""a"#,
+            r#""a"b"#,
+            r#""a\""#,
+            "\"a\rb\"",
+            "\"a\nb\"",
+            "\"a\\\nb\"",
+            "\"a\\é\"",
+            "\"a\tb\"",
+            "\"a\x7fb\"",
+        ];
+
+        for s in cases {
+            let err = SmtpLocalPart::try_from(s).unwrap_err();
+            assert_eq!(err, SmtpSyntaxError::LocalPart, "{s:?}");
+        }
+    }
+
+    #[test]
+    fn quote_keeps_a_dot_string() {
+        let local_part = SmtpLocalPart::quote("john.doe").unwrap();
+        assert_eq!(local_part.as_ref(), "john.doe");
+    }
+
+    #[test]
+    fn quote_wraps_and_escapes() {
+        let cases = [
+            ("", r#""""#),
+            ("john doe", r#""john doe""#),
+            ("a@b>", r#""a@b>""#),
+            (r#"a"b\c"#, r#""a\"b\\c""#),
+            (r#""a""#, r#""\"a\"""#),
+            ("jörg müller", r#""jörg müller""#),
+        ];
+
+        for (content, wire) in cases {
+            let local_part = SmtpLocalPart::quote(content).unwrap();
+            assert_eq!(local_part.to_string(), wire);
+            assert_eq!(SmtpLocalPart::try_from(wire).unwrap(), local_part);
+        }
+    }
+
+    #[test]
+    fn quote_refuses_control_characters() {
+        for content in ["a\rb", "a\nb", "a\0b", "a\tb", "a\x7fb"] {
+            let err = SmtpLocalPart::quote(content).unwrap_err();
+            assert_eq!(err, SmtpSyntaxError::LocalPart, "{content:?}");
+        }
+    }
+
+    #[test]
+    fn mail_from_local_part_crlf() {
+        let local_part = "a@x>\r\nRCPT TO:<eve@evil.example>\r\nNOOP <a";
+        let err = SmtpLocalPart::try_from(local_part).unwrap_err();
+        assert_eq!(err, SmtpSyntaxError::LocalPart);
+
+        let mailbox = "a@x>\r\nRCPT TO:<eve@evil.example>\r\nNOOP <a@example.com";
+        assert!(SmtpMailbox::try_from(mailbox).is_err());
+    }
+}

@@ -85,3 +85,30 @@ pub struct SmtpPimConfig<S> {
     /// How to authenticate, if at all; a unix socket never does.
     pub sasl: Option<SmtpPimSasl<S>>,
 }
+
+#[cfg(test)]
+mod tests {
+    use alloc::string::String;
+
+    use io_pim::{capability::MAIL_SUBMIT, pim::Pim, secret::raw::PimSecretRaw};
+
+    use crate::{
+        coroutine::Smtp,
+        pim::{SmtpPimBackend, SmtpPimConfig},
+        rfc5321::ehlo_domain::SmtpEhloDomain,
+        session::{SmtpSessionOpenOptions, transport::SmtpSessionTransport},
+    };
+
+    /// The backend submits mail and serves nothing else.
+    #[test]
+    fn the_backend_states_submission_only() {
+        let backend = SmtpPimBackend::<PimSecretRaw, Smtp>::new(SmtpPimConfig {
+            transport: SmtpSessionTransport::Unix(String::from("/run/smtp.sock")),
+            domain: SmtpEhloDomain::try_from("localhost").unwrap(),
+            session: SmtpSessionOpenOptions::default(),
+            sasl: None,
+        });
+
+        assert_eq!(backend.capabilities(), [MAIL_SUBMIT]);
+    }
+}
