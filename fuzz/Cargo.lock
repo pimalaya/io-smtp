@@ -157,7 +157,23 @@ dependencies = [
 [[package]]
 name = "io-free"
 version = "0.1.0"
-source = "git+https://github.com/pimalaya/io-free?branch=master#15e338afe70df6271f0eeb95139e24cfd3bb385b"
+source = "git+https://github.com/pimalaya/io-free?branch=master#7a2e402a7fb061aa4d5c6fe41de114f6428fc1e4"
+
+[[package]]
+name = "io-net"
+version = "0.1.0"
+source = "git+https://github.com/pimalaya/io-net?branch=master#478f0348fdca4d44699015c83bf4549cf0183a31"
+dependencies = [
+ "io-free",
+]
+
+[[package]]
+name = "io-random"
+version = "0.1.0"
+source = "git+https://github.com/pimalaya/io-random?branch=master#e6f1517b12880ddd86a48f1e0eec59d71cce6c7b"
+dependencies = [
+ "io-free",
+]
 
 [[package]]
 name = "io-sasl"
@@ -183,6 +199,8 @@ dependencies = [
  "bounded-static",
  "bounded-static-derive",
  "io-free",
+ "io-net",
+ "io-random",
  "io-sasl",
  "log",
  "memchr",
@@ -195,6 +213,7 @@ version = "0.0.0"
 dependencies = [
  "arbitrary",
  "io-free",
+ "io-net",
  "io-sasl",
  "io-smtp",
  "libfuzzer-sys",
