@@ -207,3 +207,185 @@ fn sent(err: SmtpMessageSendError) -> PimError {
     let text = format!("SMTP server refused recipient {forward_path}: {code} {message}");
     PimError::new(PimErrorCode::RecipientRefused, text)
 }
+
+#[cfg(test)]
+mod tests {
+    use core::pin::pin;
+
+    use alloc::{collections::VecDeque, string::String, vec, vec::Vec};
+
+    use io_free::{
+        buffer::{Handle, ReadBuffer},
+        io::Io,
+        pump::{Pump, PumpState},
+        vocab,
+    };
+    use io_net::{NetAnswer, NetOutput, NetYield};
+    use io_pim::{error::PimError, mail::message::PimSubmit};
+    use io_process::ProcessExec;
+    use io_random::RandomBytes;
+
+    use crate::{
+        pim::*,
+        rfc5321::ehlo_domain::SmtpEhloDomain,
+        session::{SmtpSessionOpenOptions, transport::SmtpSessionTransport},
+    };
+
+    vocab! {
+        Hand, HandYield, HandOutput {
+            Net(group io_net::net_group),
+            Random(RandomBytes),
+            Process(ProcessExec),
+        }
+    }
+
+    const IO: Io<Hand> = Io::new();
+
+    /// What a submission did: its output, the lines it wrote and whether
+    /// it closed its stream.
+    struct Run {
+        output: Result<()>,
+        lines: Vec<String>,
+        closed: bool,
+    }
+
+    /// Submits `message` over [`Hand`], each connect answered `Handle(0)`,
+    /// each read the next of `reads`.
+    fn submit(reads: &[&str], message: &[u8]) -> Run {
+        let mut backend = SmtpPimBackend {
+            transport: SmtpSessionTransport::Tcp {
+                host: String::from("localhost"),
+                port: 25,
+            },
+            domain: SmtpEhloDomain::try_from("client.x").unwrap(),
+            session: SmtpSessionOpenOptions::default(),
+            sasl: None,
+        };
+        let coroutine = pin!(backend.submit(IO, message));
+        let mut buffer = ReadBuffer::new(1024, 64 * 1024);
+        let mut pump = Pump::<Hand, _, _>::new(coroutine, &mut buffer);
+        let mut reads = VecDeque::from_iter(reads.iter().map(|read| read.as_bytes()));
+        let (mut written, mut closed) = (Vec::new(), false);
+
+        let output = loop {
+            let (request, mut answer) = match pump.resume() {
+                PumpState::Yielded { request, answer } => (request, answer),
+                PumpState::Complete(output) => break output,
+            };
+
+            match request {
+                HandYield::Net(NetYield::Connect(_)) => {
+                    answer.reply(HandOutput::Net(NetOutput::Connect(Ok(Handle(0)))));
+                }
+                HandYield::Net(NetYield::Write(params)) => {
+                    written.extend_from_slice(&params.bytes);
+                    answer.reply(HandOutput::Net(NetOutput::Write(Ok(()))));
+                }
+                HandYield::Net(NetYield::Read(params)) => {
+                    let chunk = reads.pop_front().unwrap_or_default();
+                    let spare = answer.spare(params.handle).expect("read buffer full");
+                    spare[..chunk.len()].copy_from_slice(chunk);
+                    answer.filled(params.handle, chunk.len());
+                }
+                HandYield::Net(NetYield::Close(_)) => {
+                    closed = true;
+                    answer.reply(HandOutput::Net(NetOutput::Close(Ok(()))));
+                }
+                _ => panic!("a submission without SASL asks no other request"),
+            }
+        };
+
+        assert!(reads.is_empty(), "{} reads never asked", reads.len());
+        let written = String::from_utf8(written).unwrap();
+        let lines = written.split_terminator("\r\n").map(String::from).collect();
+        Run {
+            output,
+            lines,
+            closed,
+        }
+    }
+
+    fn refused(message: &[u8]) -> (&'static str, String) {
+        let run = submit(&[], message);
+        assert!(run.lines.is_empty() && !run.closed, "refused after I/O");
+        let err: PimError = run.output.unwrap_err();
+        (err.code.name(), err.text)
+    }
+
+    #[test]
+    fn an_envelope_smtp_cannot_carry_is_refused_before_any_io() {
+        let text = String::from("No `From:` header found in raw message");
+        assert_eq!(("message-invalid", text), refused(b"To: b@x\r\n\r\nhi\r\n"));
+        let text = String::from("No `To:` / `Cc:` / `Bcc:` recipients found in raw message");
+        assert_eq!(
+            ("message-invalid", text),
+            refused(b"From: a@x\r\n\r\nhi\r\n")
+        );
+        let text = String::from("Invalid email address `a@` in envelope: Invalid SMTP domain");
+        assert_eq!(
+            ("message-invalid", text),
+            refused(b"From: a@x\r\nTo: a@\r\n\r\nhi\r\n")
+        );
+    }
+
+    /// As v3: a control character is refused first, with its own text,
+    /// even where SMTP would carry it quoted.
+    #[test]
+    fn an_address_holding_a_control_character_is_refused_first() {
+        let message = b"From: a@x\r\nTo: b@x, \"a\tb\"@x\r\n\r\nhi\r\n";
+        let text = "Invalid email address `\\\"a\\tb\\\"@x` in envelope: it holds a control \
+            character";
+        assert_eq!(("message-invalid", String::from(text)), refused(message));
+    }
+
+    const OPENED: [&str; 3] = [
+        "220 server.x ESMTP\r\n",
+        "250 server.x\r\n",
+        "250 2.1.0 Ok\r\n",
+    ];
+
+    /// The `Bcc:` recipient gets an envelope, not a header field.
+    #[test]
+    fn a_submission_sends_every_recipient_without_the_bcc_field() {
+        let mut reads = Vec::from(OPENED);
+        reads.extend([
+            "250 2.1.5 Ok\r\n",
+            "250 2.1.5 Ok\r\n",
+            "354 go\r\n",
+            "250 2.0.0 queued\r\n",
+            "221 bye\r\n",
+        ]);
+        let message = b"From: A <a@x>\r\nTo: b@x\r\nBcc: c@x\r\n\r\nhi\r\n";
+        let run = submit(&reads, message);
+        run.output.unwrap();
+        assert!(run.closed);
+        let expected = [
+            "EHLO client.x",
+            "MAIL FROM:<a@x>",
+            "RCPT TO:<b@x>",
+            "RCPT TO:<c@x>",
+            "DATA",
+            "From: A <a@x>",
+            "To: b@x",
+            "",
+            "hi",
+            ".",
+            "QUIT",
+        ];
+        assert_eq!(expected.as_slice(), run.lines);
+    }
+
+    /// The reply text is made safe to print on a terminal.
+    #[test]
+    fn a_refused_recipient_is_coded_and_its_text_sanitized() {
+        let mut reads = Vec::from(OPENED);
+        reads.extend(["550 5.1.1 user\u{202e} \tunknown\r\n", "250 2.0.0 Ok\r\n"]);
+        let run = submit(&reads, b"From: a@x\r\nTo: b@x\r\n\r\nhi\r\n");
+        assert!(run.closed);
+        assert_eq!(vec!["RCPT TO:<b@x>", "RSET"], run.lines[2..]);
+        let err = run.output.unwrap_err();
+        assert_eq!("recipient-refused", err.code.name());
+        let text = "SMTP server refused recipient <b@x>: 550 5.1.1 user\u{fffd} \u{fffd}unknown";
+        assert_eq!(text, err.text);
+    }
+}
