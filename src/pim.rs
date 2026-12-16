@@ -1,114 +1,199 @@
-//! # io-pim backend
+//! # PIM
 //!
-//! SMTP as an io-pim backend serving `mail.submit`. [`SmtpPimBackend`] keeps
-//! its session between submissions and resolves its credentials through an
-//! io-pim secret source when it opens one.
-//!
-//! [`sasl`] holds the credentials, [`submit`] sends, the private session module
-//! opens and closes. The vocabulary carries every request: the network, the
-//! SCRAM nonce and what the secret source asks.
+//! SMTP as a backend of io-pim's contract: [`SmtpPimBackend`] submits a
+//! message, opening a session of its own each time, its credentials
+//! resolved through io-pim's secret when the session opens.
 
-pub mod sasl;
-mod session;
-pub mod submit;
+use alloc::{format, string::String, vec::Vec};
 
-use core::fmt;
-
-use io_free::{
-    io::Io,
-    vocab::{Vocab, Yields},
+use io_free::{buffer::Handle, io::Io, vocab::Yields};
+use io_net::NetAsk;
+use io_pim::{
+    error::{PimError, PimErrorCode, Result},
+    mail::message::PimSubmit,
+    sasl::PimSasl,
 };
-use io_net::NetClose;
-use io_pim::{pim_impl, secret::PimSecret};
-use io_random::RandomIo;
+use io_process::ProcessExec;
+use mime::{
+    header::marker::{BCC, CC, FROM, TO},
+    tree::cst::MimeCst,
+    value::address::MimeAddressList,
+};
 
 use crate::{
-    coroutine::SmtpSessionIo,
-    pim::{
-        sasl::SmtpPimSasl,
-        session::{SmtpPimSession, smtp_pim_close},
-        submit::smtp_pim_submit,
+    client::SmtpRunIo,
+    message::{SmtpMessageSendError, smtp_message_send},
+    rfc5321::{
+        ehlo_domain::SmtpEhloDomain,
+        mailbox::SmtpMailbox,
+        path::{SmtpForwardPath, SmtpReversePath},
+        quit::smtp_quit,
     },
-    rfc5321::ehlo_domain::SmtpEhloDomain,
-    session::{SmtpSessionOpenOptions, transport::SmtpSessionTransport},
+    rfc7628::auth_oauthbearer::SmtpAuthOauthbearerError,
+    rfc7677::auth_scram_sha_256::SmtpAuthScramSha256Error,
+    sasl::{
+        auth_login::SmtpAuthLoginError, auth_plain::SmtpAuthPlainError,
+        auth_xoauth2::SmtpAuthXoauth2Error,
+    },
+    send::{SmtpCommandError, SmtpCommandFailure},
+    session::{
+        SmtpSessionOpenOptions, error::SmtpSessionOpenError, smtp_session_connect,
+        smtp_session_start, transport::SmtpSessionTransport,
+    },
 };
 
-/// What the backend asks: a session, its close, the bytes of a SCRAM nonce.
-pub trait SmtpPimVocab: SmtpSessionIo + Yields<NetClose> + RandomIo {}
-
-impl<V: SmtpSessionIo + Yields<NetClose> + RandomIo> SmtpPimVocab for V {}
-
-/// An SMTP server as an io-pim backend, its secrets resolved through `S`.
-pub struct SmtpPimBackend<S, V> {
-    /// How to reach and authenticate to the server.
-    pub config: SmtpPimConfig<S>,
-    session: Option<SmtpPimSession>,
-    io: Io<V>,
-}
-
-impl<S, V: Vocab> SmtpPimBackend<S, V> {
-    /// A backend opening its session when it first submits.
-    pub fn new(config: SmtpPimConfig<S>) -> Self {
-        Self {
-            config,
-            session: None,
-            io: Io::new(),
-        }
-    }
-}
-
-impl<S, V> fmt::Debug for SmtpPimBackend<S, V> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SmtpPimBackend")
-            .field("transport", &self.config.transport)
-            .field("session", &self.session.is_some())
-            .finish_non_exhaustive()
-    }
-}
-
-pim_impl! {
-    impl[S, V] for SmtpPimBackend<S, V> where [S: PimSecret<V>, V: SmtpPimVocab] {
-        mail_submit => smtp_pim_submit,
-    }
-    close => smtp_pim_close
-}
-
-/// How to reach and authenticate to an SMTP server.
-#[derive(Clone, Debug)]
-pub struct SmtpPimConfig<S> {
-    /// Where the server listens.
+/// The SMTP account: where to connect, the domain the client greets
+/// with, the session options (STARTTLS, ALPN, the network profile) and
+/// the SASL mechanism, skipped over a local socket. It keeps no session:
+/// each submission opens its own.
+pub struct SmtpPimBackend {
+    /// Where to connect.
     pub transport: SmtpSessionTransport,
     /// The domain the client greets with.
     pub domain: SmtpEhloDomain<'static>,
-    /// The STARTTLS and ALPN options of the session.
+    /// How the session opens.
     pub session: SmtpSessionOpenOptions,
-    /// How to authenticate, if at all; a unix socket never does.
-    pub sasl: Option<SmtpPimSasl<S>>,
+    /// How the session authenticates.
+    pub sasl: Option<PimSasl>,
 }
 
-#[cfg(test)]
-mod tests {
-    use alloc::string::String;
+impl SmtpPimBackend {
+    /// A session opened and authenticated. A start failing closes its
+    /// stream, and forgets the secret the server refused.
+    async fn open<V: SmtpRunIo + Yields<ProcessExec>>(&self, io: Io<V>) -> Result<Handle> {
+        let sasl = match (&self.transport, &self.sasl) {
+            (SmtpSessionTransport::Unix(_), _) | (_, None) => None,
+            (
+                SmtpSessionTransport::Tcp { host, port } | SmtpSessionTransport::Tls { host, port },
+                Some(sasl),
+            ) => Some(sasl.creds(io, host, *port).await?),
+        };
 
-    use io_pim::{capability::MAIL_SUBMIT, pim::Pim, secret::raw::PimSecretRaw};
+        let session = |err: SmtpSessionOpenError| PimError::caused(PimErrorCode::Session, &err);
+        let handle = smtp_session_connect(io, &self.transport, &self.session)
+            .await
+            .map_err(session)?;
+        let (transport, domain) = (&self.transport, &self.domain);
+        let started = smtp_session_start(io, handle, transport, domain, sasl, &self.session).await;
 
-    use crate::{
-        coroutine::Smtp,
-        pim::{SmtpPimBackend, SmtpPimConfig},
-        rfc5321::ehlo_domain::SmtpEhloDomain,
-        session::{SmtpSessionOpenOptions, transport::SmtpSessionTransport},
+        let Err(err) = started else {
+            return Ok(handle);
+        };
+
+        let _ = io.close(handle).await;
+
+        let refused = matches!(
+            &err,
+            SmtpSessionOpenError::AuthLogin(SmtpAuthLoginError::Rejected { .. })
+                | SmtpSessionOpenError::AuthPlain(SmtpAuthPlainError::Rejected { .. })
+                | SmtpSessionOpenError::AuthOauthbearer(
+                    SmtpAuthOauthbearerError::Rejected { .. }
+                        | SmtpAuthOauthbearerError::RejectedWithError { .. }
+                )
+                | SmtpSessionOpenError::AuthXoauth2(
+                    SmtpAuthXoauth2Error::Rejected { .. }
+                        | SmtpAuthXoauth2Error::RejectedWithError { .. }
+                )
+                | SmtpSessionOpenError::AuthScramSha256(SmtpAuthScramSha256Error::Rejected { .. })
+        );
+
+        if refused && let Some(user) = self.sasl.as_ref().and_then(PimSasl::user) {
+            user.secret.forget();
+        }
+
+        Err(session(err))
+    }
+}
+
+impl<V: SmtpRunIo + Yields<ProcessExec>> PimSubmit<V> for SmtpPimBackend {
+    /// The envelope read off the header, refused before any I/O when SMTP
+    /// cannot carry it; then a session opened, the message sent without
+    /// its `Bcc:` field, `QUIT` and the stream closed. A failed send
+    /// closes the stream at once; a refused recipient is coded.
+    async fn submit(&mut self, io: Io<V>, message: &[u8]) -> Result<()> {
+        let (from, rcpts) = envelope(message)?;
+        let from = SmtpReversePath::SmtpMailbox(mailbox(&from)?);
+        let mut to = Vec::with_capacity(rcpts.len());
+        for rcpt in &rcpts {
+            to.push(SmtpForwardPath::from(mailbox(rcpt)?));
+        }
+
+        let handle = self.open(io).await?;
+        let opts = Default::default();
+
+        if let Err(err) = smtp_message_send(io, handle, &from, &to, message, &opts).await {
+            let _ = io.close(handle).await;
+            return Err(sent(err));
+        }
+
+        let _ = smtp_quit(io, handle).await;
+        let _ = io.close(handle).await;
+        Ok(())
+    }
+}
+
+/// The envelope of a message: its first `From:` address, and every `To:`,
+/// `Cc:` and `Bcc:` one in header order, bare; a message lacking either
+/// is refused.
+fn envelope(message: &[u8]) -> Result<(String, Vec<String>)> {
+    let message = MimeCst::parse(message);
+    let root = &message.root;
+    let invalid = |text| PimError::new(PimErrorCode::MessageInvalid, text);
+    let addresses = |list: MimeAddressList| {
+        let addresses = list
+            .mailboxes()
+            .filter_map(|mailbox| mailbox.address.clone());
+        Vec::from_iter(addresses.filter(|address| !address.is_empty()))
     };
 
-    /// The backend submits mail and serves nothing else.
-    #[test]
-    fn the_backend_states_submission_only() {
-        let backend = SmtpPimBackend::<PimSecretRaw, Smtp>::new(SmtpPimConfig {
-            transport: SmtpSessionTransport::Unix(String::from("/run/smtp.sock")),
-            domain: SmtpEhloDomain::try_from("localhost").unwrap(),
-            session: SmtpSessionOpenOptions::default(),
-            sasl: None,
-        });
+    let from = root.header::<FROM>().map(addresses).unwrap_or_default();
+    let from = from.into_iter().next();
+    let from = from.ok_or_else(|| invalid("No `From:` header found in raw message"))?;
 
-        assert_eq!(backend.capabilities(), [MAIL_SUBMIT]);
+    let lists = [
+        root.header::<TO>(),
+        root.header::<CC>(),
+        root.header::<BCC>(),
+    ];
+    let rcpts = Vec::from_iter(lists.into_iter().flatten().flat_map(addresses));
+
+    match rcpts.is_empty() {
+        true => Err(invalid(
+            "No `To:` / `Cc:` / `Bcc:` recipients found in raw message",
+        )),
+        false => Ok((from, rcpts)),
     }
+}
+
+/// An envelope address as an SMTP mailbox (RFC 5321 section 4.1.2),
+/// refused when SMTP cannot carry it.
+fn mailbox(address: &str) -> Result<SmtpMailbox<'_>> {
+    SmtpMailbox::try_from(address).map_err(|err| {
+        let address = address.escape_debug();
+        let text = format!("Invalid email address `{address}` in envelope: {err}");
+        PimError::new(PimErrorCode::MessageInvalid, text)
+    })
+}
+
+/// The failure of a send: a recipient the server refused under
+/// `recipient-refused`, its reply text made safe to print (each control
+/// or bidi character replaced); any other under `backend`.
+fn sent(err: SmtpMessageSendError) -> PimError {
+    let SmtpMessageSendError::RcptTo {
+        forward_path,
+        error:
+            SmtpCommandError {
+                failure: SmtpCommandFailure::Rejected { code, message },
+                ..
+            },
+    } = &err
+    else {
+        return PimError::caused(PimErrorCode::Backend, &err);
+    };
+
+    let unsafe_char =
+        |c: char| c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    let message = message.trim_end().replace(unsafe_char, "\u{fffd}");
+    let text = format!("SMTP server refused recipient {forward_path}: {code} {message}");
+    PimError::new(PimErrorCode::RecipientRefused, text)
 }
