@@ -2,13 +2,14 @@
 //!
 //! SMTP as a backend of io-pim's contract: [`SmtpPimBackend`] submits a
 //! message, opening a session of its own each time, its credentials
-//! resolved through io-pim's secret when the session opens.
+//! resolved through io-pim's secret when the session opens. A caller may
+//! open one to run SMTP commands on.
 
 use core::iter;
 
 use alloc::{format, string::String, vec::Vec};
 
-use io_free::{buffer::Handle, io::Io, vocab::Yields};
+use io_free::{io::Io, vocab::Yields};
 use io_net::NetAsk;
 use io_pim::{
     error::{PimError, PimErrorCode, Result},
@@ -23,7 +24,7 @@ use mime::{
 };
 
 use crate::{
-    client::SmtpRunIo,
+    client::{SmtpRunIo, SmtpSession},
     message::{SmtpMessageSendError, smtp_message_send},
     rfc5321::{
         ehlo_domain::SmtpEhloDomain,
@@ -39,8 +40,8 @@ use crate::{
     },
     send::{SmtpCommandError, SmtpCommandFailure},
     session::{
-        SmtpSessionOpenOptions, error::SmtpSessionOpenError, smtp_session_connect,
-        smtp_session_start, transport::SmtpSessionTransport,
+        SmtpSessionOpenData, SmtpSessionOpenOptions, error::SmtpSessionOpenError,
+        smtp_session_connect, smtp_session_start, transport::SmtpSessionTransport,
     },
 };
 
@@ -60,9 +61,15 @@ pub struct SmtpPimBackend {
 }
 
 impl SmtpPimBackend {
-    /// A session opened and authenticated. A start failing closes its
-    /// stream, and forgets the secret the server refused.
-    async fn open<V: SmtpRunIo + Yields<ProcessExec>>(&self, io: Io<V>) -> Result<Handle> {
+    /// A session opened and authenticated, on which a caller may also run
+    /// any SMTP command, and the capabilities of its last EHLO.
+    ///
+    /// A start failing closes its stream, and forgets the secret the
+    /// server refused.
+    pub async fn session<V: SmtpRunIo + Yields<ProcessExec>>(
+        &self,
+        io: Io<V>,
+    ) -> Result<(SmtpSession, SmtpSessionOpenData)> {
         let sasl = match (&self.transport, &self.sasl) {
             (SmtpSessionTransport::Unix(_), _) | (_, None) => None,
             (
@@ -78,8 +85,17 @@ impl SmtpPimBackend {
         let (transport, domain) = (&self.transport, &self.domain);
         let started = smtp_session_start(io, handle, transport, domain, sasl, &self.session).await;
 
-        let Err(err) = started else {
-            return Ok(handle);
+        let err = match started {
+            Ok(data) => {
+                return Ok((
+                    SmtpSession {
+                        handle,
+                        lost: false,
+                    },
+                    data,
+                ));
+            }
+            Err(err) => err,
         };
 
         let _ = io.close(handle).await;
@@ -120,7 +136,7 @@ impl<V: SmtpRunIo + Yields<ProcessExec>> PimSubmit<V> for SmtpPimBackend {
             to.push(SmtpForwardPath::from(mailbox(rcpt)?));
         }
 
-        let handle = self.open(io).await?;
+        let (SmtpSession { handle, .. }, _) = self.session(io).await?;
         let opts = Default::default();
 
         if let Err(err) = smtp_message_send(io, handle, &from, &to, message, &opts).await {
@@ -210,9 +226,9 @@ fn sent(err: SmtpMessageSendError) -> PimError {
 
 #[cfg(test)]
 mod tests {
-    use core::pin::pin;
+    use core::{future::Future, pin::pin};
 
-    use alloc::{collections::VecDeque, string::String, vec, vec::Vec};
+    use alloc::{borrow::Cow, collections::VecDeque, string::String, vec, vec::Vec};
 
     use io_free::{
         buffer::{Handle, ReadBuffer},
@@ -241,18 +257,17 @@ mod tests {
 
     const IO: Io<Hand> = Io::new();
 
-    /// What a submission did: its output, the lines it wrote and whether
-    /// it closed its stream.
-    struct Run {
-        output: Result<()>,
+    /// What a coroutine did: its output, the lines it wrote and whether it
+    /// closed its stream.
+    struct Run<T> {
+        output: T,
         lines: Vec<String>,
         closed: bool,
     }
 
-    /// Submits `message` over [`Hand`], each connect answered `Handle(0)`,
-    /// each read the next of `reads`.
-    fn submit(reads: &[&str], message: &[u8]) -> Run {
-        let mut backend = SmtpPimBackend {
+    /// A backend greeting as `client.x`, without SASL.
+    fn backend() -> SmtpPimBackend {
+        SmtpPimBackend {
             transport: SmtpSessionTransport::Tcp {
                 host: String::from("localhost"),
                 port: 25,
@@ -260,8 +275,18 @@ mod tests {
             domain: SmtpEhloDomain::try_from("client.x").unwrap(),
             session: SmtpSessionOpenOptions::default(),
             sasl: None,
-        };
-        let coroutine = pin!(backend.submit(IO, message));
+        }
+    }
+
+    /// Submits `message` as [`hand`] runs it.
+    fn submit(reads: &[&str], message: &[u8]) -> Run<Result<()>> {
+        hand(reads, backend().submit(IO, message))
+    }
+
+    /// Runs `coroutine` over [`Hand`], each connect answered `Handle(0)`,
+    /// each read the next of `reads`.
+    fn hand<F: Future>(reads: &[&str], coroutine: F) -> Run<F::Output> {
+        let coroutine = pin!(coroutine);
         let mut buffer = ReadBuffer::new(1024, 64 * 1024);
         let mut pump = Pump::<Hand, _, _>::new(coroutine, &mut buffer);
         let mut reads = VecDeque::from_iter(reads.iter().map(|read| read.as_bytes()));
@@ -291,7 +316,7 @@ mod tests {
                     closed = true;
                     answer.reply(HandOutput::Net(NetOutput::Close(Ok(()))));
                 }
-                _ => panic!("a submission without SASL asks no other request"),
+                _ => panic!("a run without SASL asks no other request"),
             }
         };
 
@@ -343,6 +368,19 @@ mod tests {
         "250 server.x\r\n",
         "250 2.1.0 Ok\r\n",
     ];
+
+    /// A caller's session stays open, with the capabilities of its EHLO.
+    #[test]
+    fn a_session_opened_for_a_caller_keeps_its_stream_and_capabilities() {
+        let reads = ["220 server.x ESMTP\r\n", "250-server.x\r\n250 DSN\r\n"];
+        let backend = backend();
+        let run = hand(&reads, backend.session(IO));
+        let (session, data) = run.output.unwrap();
+        assert!(!run.closed && !session.lost);
+        assert_eq!(Handle(0), session.handle);
+        assert_eq!(vec![Cow::Borrowed("DSN")], data.capabilities);
+        assert_eq!(vec!["EHLO client.x"], run.lines);
+    }
 
     /// The `Bcc:` recipient gets an envelope, not a header field.
     #[test]
