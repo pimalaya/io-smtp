@@ -4,6 +4,8 @@
 //! message, opening a session of its own each time, its credentials
 //! resolved through io-pim's secret when the session opens.
 
+use core::iter;
+
 use alloc::{format, string::String, vec::Vec};
 
 use io_free::{buffer::Handle, io::Io, vocab::Yields};
@@ -157,12 +159,20 @@ fn envelope(message: &[u8]) -> Result<(String, Vec<String>)> {
     ];
     let rcpts = Vec::from_iter(lists.into_iter().flatten().flat_map(addresses));
 
-    match rcpts.is_empty() {
-        true => Err(invalid(
-            "No `To:` / `Cc:` / `Bcc:` recipients found in raw message",
-        )),
-        false => Ok((from, rcpts)),
+    if rcpts.is_empty() {
+        let text = "No `To:` / `Cc:` / `Bcc:` recipients found in raw message";
+        return Err(invalid(text));
     }
+
+    let mut all = iter::once(&from).chain(&rcpts);
+    if let Some(address) = all.find(|address| address.contains(char::is_control)) {
+        let address = address.escape_debug();
+        let text =
+            format!("Invalid email address `{address}` in envelope: it holds a control character");
+        return Err(PimError::new(PimErrorCode::MessageInvalid, text));
+    }
+
+    Ok((from, rcpts))
 }
 
 /// An envelope address as an SMTP mailbox (RFC 5321 section 4.1.2),
