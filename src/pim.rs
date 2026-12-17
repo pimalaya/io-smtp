@@ -4,6 +4,9 @@
 //! message, opening a session of its own each time, its secret asked of
 //! the host when the session opens. A caller may open one to run SMTP
 //! commands on.
+//!
+//! It declares what it serves, each capability with its level and its
+//! note (io-pim's `PimCapabilities`), the others answered `Unsupported`.
 
 use core::iter;
 
@@ -12,10 +15,25 @@ use alloc::{format, string::String, vec::Vec};
 use io_free::io::Io;
 use io_net::NetAsk;
 use io_pim::{
+    capability::{
+        PimCapabilities, PimCapability,
+        PimSupport::{self, Full, Partial},
+    },
     error::{PimError, PimErrorCode, Result},
-    mail::message::PimSubmit,
+    mail::{
+        envelope::PimEnvelopeList,
+        flag::PimFlagWrite,
+        mailbox::{PimMailboxCreate, PimMailboxDelete, PimMailboxList, PimMailboxRename},
+        message::{
+            PimMessageAdd, PimMessageCopy, PimMessageGet, PimMessageMove, PimMessageTrash,
+            PimSubmit,
+        },
+        search::PimEnvelopeSearch,
+        vacation::{PimVacationGet, PimVacationSet},
+    },
     sasl::PimSasl,
     secret::{PimSecretForget, PimSecretIo},
+    session::PimSession,
 };
 use mime::{
     header::marker::{BCC, CC, FROM, TO},
@@ -124,6 +142,50 @@ impl SmtpPimBackend {
         Err(session(err))
     }
 }
+
+/// Sending only (RFC 5321).
+impl PimCapabilities for SmtpPimBackend {
+    const CAPABILITIES: &'static [(PimCapability, PimSupport)] = &[
+        (PimCapability::Submit, Full),
+        (
+            PimCapability::SubmitCopy,
+            Partial(
+                "himalaya files the copy into the storage backend after the send, two operations",
+            ),
+        ),
+    ];
+}
+
+/// Stateless: each submission opens and closes its own session.
+impl<V> PimSession<V> for SmtpPimBackend {}
+
+impl<V> PimMailboxList<V> for SmtpPimBackend {}
+
+impl<V> PimMailboxCreate<V> for SmtpPimBackend {}
+
+impl<V> PimMailboxRename<V> for SmtpPimBackend {}
+
+impl<V> PimMailboxDelete<V> for SmtpPimBackend {}
+
+impl<V> PimEnvelopeList<V> for SmtpPimBackend {}
+
+impl<V> PimEnvelopeSearch<V> for SmtpPimBackend {}
+
+impl<V> PimMessageGet<V> for SmtpPimBackend {}
+
+impl<V> PimMessageAdd<V> for SmtpPimBackend {}
+
+impl<V> PimMessageCopy<V> for SmtpPimBackend {}
+
+impl<V> PimMessageMove<V> for SmtpPimBackend {}
+
+impl<V> PimMessageTrash<V> for SmtpPimBackend {}
+
+impl<V> PimFlagWrite<V> for SmtpPimBackend {}
+
+impl<V> PimVacationGet<V> for SmtpPimBackend {}
+
+impl<V> PimVacationSet<V> for SmtpPimBackend {}
 
 impl<V: SmtpRunIo + PimSecretIo> PimSubmit<V> for SmtpPimBackend {
     /// The envelope read off the header, refused before any I/O when SMTP

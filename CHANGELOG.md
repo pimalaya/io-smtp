@@ -36,6 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added `SmtpGreeting::from_response` and `SmtpEhloResponse::from_response`, reading a parsed reply whatever its code.
 - Added `TryFrom<&str>` for `SmtpText` and `TryFrom<u16>` for `SmtpReplyCode`.
 - **BREAKING**: Added `SmtpSyntaxError::Text` and `SmtpSyntaxError::ReplyCode`, the failures of those two. A caller matching the enum exhaustively adds the arms.
+- Added to the `pim` feature the declarations of io-pim's `apps-only-declare`: `SmtpPimBackend` implements `PimCapabilities` (`submit` in full, `submit.copy` in part), a stateless `PimSession`, and every other capability trait of the contract with its `Unsupported` default (`PimMessageTrash` for the deletion), so that io-pim's `pim_backends!` delegates every capability to it.
 
 ### Changed
 
