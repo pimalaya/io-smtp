@@ -1,22 +1,22 @@
 //! # PIM
 //!
 //! SMTP as a backend of io-pim's contract: [`SmtpPimBackend`] submits a
-//! message, opening a session of its own each time, its credentials
-//! resolved through io-pim's secret when the session opens. A caller may
-//! open one to run SMTP commands on.
+//! message, opening a session of its own each time, its secret asked of
+//! the host when the session opens. A caller may open one to run SMTP
+//! commands on.
 
 use core::iter;
 
 use alloc::{format, string::String, vec::Vec};
 
-use io_free::{io::Io, vocab::Yields};
+use io_free::io::Io;
 use io_net::NetAsk;
 use io_pim::{
     error::{PimError, PimErrorCode, Result},
     mail::message::PimSubmit,
     sasl::PimSasl,
+    secret::{PimSecretForget, PimSecretIo},
 };
-use io_process::ProcessExec;
 use mime::{
     header::marker::{BCC, CC, FROM, TO},
     tree::cst::MimeCst,
@@ -64,9 +64,10 @@ impl SmtpPimBackend {
     /// A session opened and authenticated, on which a caller may also run
     /// any SMTP command, and the capabilities of its last EHLO.
     ///
-    /// A start failing closes its stream, and forgets the secret the
-    /// server refused.
-    pub async fn session<V: SmtpRunIo + Yields<ProcessExec>>(
+    /// Its secret is asked of the host before connecting. A start failing
+    /// closes its stream, and tells the host of the secret the server
+    /// refused.
+    pub async fn session<V: SmtpRunIo + PimSecretIo>(
         &self,
         io: Io<V>,
     ) -> Result<(SmtpSession, SmtpSessionOpenData)> {
@@ -116,14 +117,15 @@ impl SmtpPimBackend {
         );
 
         if refused && let Some(user) = self.sasl.as_ref().and_then(PimSasl::user) {
-            user.secret.forget();
+            io.r#yield::<PimSecretForget, _, _>(user.secret, |()| ())
+                .await;
         }
 
         Err(session(err))
     }
 }
 
-impl<V: SmtpRunIo + Yields<ProcessExec>> PimSubmit<V> for SmtpPimBackend {
+impl<V: SmtpRunIo + PimSecretIo> PimSubmit<V> for SmtpPimBackend {
     /// The envelope read off the header, refused before any I/O when SMTP
     /// cannot carry it; then a session opened, the message sent without
     /// its `Bcc:` field, `QUIT` and the stream closed. A failed send
@@ -228,7 +230,7 @@ fn sent(err: SmtpMessageSendError) -> PimError {
 mod tests {
     use core::{future::Future, pin::pin};
 
-    use alloc::{borrow::Cow, collections::VecDeque, string::String, vec, vec::Vec};
+    use alloc::{borrow::Cow, collections::VecDeque, format, string::String, vec, vec::Vec};
 
     use io_free::{
         buffer::{Handle, ReadBuffer},
@@ -237,9 +239,14 @@ mod tests {
         vocab,
     };
     use io_net::{NetAnswer, NetOutput, NetYield};
-    use io_pim::{error::PimError, mail::message::PimSubmit};
-    use io_process::ProcessExec;
+    use io_pim::{
+        error::PimError,
+        mail::message::PimSubmit,
+        sasl::{PimSasl, PimSaslUser},
+        secret::{PimSecretForget, PimSecretGet, PimSecretKey},
+    };
     use io_random::RandomBytes;
+    use secrecy::SecretString;
 
     use crate::{
         pim::*,
@@ -251,7 +258,8 @@ mod tests {
         Hand, HandYield, HandOutput {
             Net(group io_net::net_group),
             Random(RandomBytes),
-            Process(ProcessExec),
+            SecretGet(PimSecretGet),
+            SecretForget(PimSecretForget),
         }
     }
 
@@ -284,7 +292,8 @@ mod tests {
     }
 
     /// Runs `coroutine` over [`Hand`], each connect answered `Handle(0)`,
-    /// each read the next of `reads`.
+    /// each read the next of `reads`, each secret asked `pass`, a line in
+    /// angle brackets written for each secret request.
     fn hand<F: Future>(reads: &[&str], coroutine: F) -> Run<F::Output> {
         let coroutine = pin!(coroutine);
         let mut buffer = ReadBuffer::new(1024, 64 * 1024);
@@ -316,7 +325,16 @@ mod tests {
                     closed = true;
                     answer.reply(HandOutput::Net(NetOutput::Close(Ok(()))));
                 }
-                _ => panic!("a run without SASL asks no other request"),
+                HandYield::SecretGet(PimSecretKey(key)) => {
+                    written.extend_from_slice(format!("<get {key}>\r\n").as_bytes());
+                    let secret = SecretString::from("pass");
+                    answer.reply(HandOutput::SecretGet(Ok(secret)));
+                }
+                HandYield::SecretForget(PimSecretKey(key)) => {
+                    written.extend_from_slice(format!("<forget {key}>\r\n").as_bytes());
+                    answer.reply(HandOutput::SecretForget(()));
+                }
+                _ => panic!("a binding asks no other request"),
             }
         };
 
@@ -425,5 +443,49 @@ mod tests {
         assert_eq!("recipient-refused", err.code.name());
         let text = "SMTP server refused recipient <b@x>: 550 5.1.1 user\u{fffd} \u{fffd}unknown";
         assert_eq!(text, err.text);
+    }
+
+    /// A backend authenticating with PLAIN under the secret of key 1.
+    fn plain() -> SmtpPimBackend {
+        let user = PimSaslUser {
+            username: String::from("me"),
+            secret: PimSecretKey(1),
+        };
+        let sasl = Some(PimSasl::Plain {
+            authzid: None,
+            user,
+        });
+        SmtpPimBackend { sasl, ..backend() }
+    }
+
+    const GREETED: [&str; 2] = [
+        "220 server.x ESMTP\r\n",
+        "250-server.x\r\n250 AUTH PLAIN\r\n",
+    ];
+
+    /// The secret is asked before connecting, and kept when accepted.
+    #[test]
+    fn a_session_asks_its_secret_before_connecting() {
+        let mut reads = Vec::from(GREETED);
+        reads.push("235 2.7.0 accepted\r\n");
+        let run = hand(&reads, plain().session(IO));
+        assert!(run.output.is_ok() && !run.closed);
+        assert_eq!("<get 1>", run.lines[0]);
+        assert!(!run.lines.iter().any(|line| line.starts_with("<forget")));
+    }
+
+    /// The host is told of a refused secret once the stream is closed.
+    #[test]
+    fn a_refused_authentication_tells_the_host_of_its_secret() {
+        let mut reads = Vec::from(GREETED);
+        reads.push("535 5.7.8 refused\r\n");
+        let run = hand(&reads, plain().session(IO));
+        let Err(err) = run.output else {
+            panic!("a refused authentication opened a session");
+        };
+        assert_eq!("session", err.code.name());
+        assert!(run.closed);
+        assert_eq!("<get 1>", run.lines[0]);
+        assert_eq!(Some("<forget 1>"), run.lines.last().map(String::as_str));
     }
 }

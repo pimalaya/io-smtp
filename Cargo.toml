@@ -20,7 +20,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 default = ["client", "scram"]
 client = ["dep:io-free", "dep:io-net", "dep:io-random", "dep:memchr", "io-sasl/client"]
 server = ["dep:io-free", "dep:io-net", "dep:memchr", "io-sasl/server"]
-pim = ["client", "dep:io-pim", "dep:io-process", "dep:mime-rs"]
+pim = ["client", "dep:io-pim", "dep:mime-rs"]
 scram = ["io-sasl/scram"]
 url = ["dep:url"]
 
@@ -71,7 +71,6 @@ bounded-static-derive = { version = "0.8", default-features = false }
 io-free = { version = "0.1", default-features = false, optional = true }
 io-net = { version = "0.1", default-features = false, optional = true }
 io-pim = { version = "0.1", optional = true, default-features = false }
-io-process = { version = "0.1", default-features = false, optional = true }
 io-random = { version = "0.1", default-features = false, optional = true }
 io-sasl = { version = "0.3", default-features = false }
 log = { version = "0.4", default-features = false }
@@ -88,8 +87,7 @@ io-http = { git = "https://github.com/pimalaya/io-http", branch = "coroutine-v2"
 io-net = { git = "https://github.com/pimalaya/io-net", branch = "master" }
 io-net-std = { git = "https://github.com/pimalaya/io-net-std", branch = "master" }
 io-oauth = { git = "https://github.com/pimalaya/io-oauth", branch = "coroutine-v2" }
-io-pim.git = "https://github.com/pimalaya/io-pim"
-io-process = { git = "https://github.com/pimalaya/io-process", branch = "master" }
+io-pim = { path = "../io-pim" }
 io-random = { git = "https://github.com/pimalaya/io-random", branch = "master" }
 io-random-std = { git = "https://github.com/pimalaya/io-random-std", branch = "master" }
 io-socks = { git = "https://github.com/pimalaya/io-socks", branch = "master" }
