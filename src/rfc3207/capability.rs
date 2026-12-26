@@ -1,7 +1,6 @@
-//! STARTTLS EHLO capability (RFC 3207 §2).
+//! # STARTTLS capability
+//!
+//! The EHLO keyword of STARTTLS (RFC 3207 §2).
 
-/// EHLO capability keyword for STARTTLS.
-///
-/// Use with `SmtpEhloResponse::has_capability(STARTTLS)` to check whether the
-/// server supports upgrading the connection to TLS.
+/// The EHLO keyword allowing the upgrade of the connection to TLS.
 pub const STARTTLS: &str = "STARTTLS";

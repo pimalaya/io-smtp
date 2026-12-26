@@ -9,7 +9,9 @@ cargo-fuzz = true
 
 [dependencies]
 arbitrary = { version = "1", features = ["derive"] }
-io-sasl = { version = "0.2", default-features = false, features = ["scram"] }
+io-free = { version = "0.1", default-features = false }
+io-net = { version = "0.1", default-features = false }
+io-sasl = { version = "0.3", default-features = false, features = ["scram"] }
 io-smtp = { path = "..", default-features = false, features = ["client", "scram", "server"] }
 libfuzzer-sys = "0.4"
 secrecy = "0.10"
@@ -32,4 +34,7 @@ bench = false
 [workspace]
 
 [patch.crates-io]
-io-sasl = { path = "../../io-sasl" }
+io-free = { git = "https://github.com/pimalaya/io-free", branch = "master" }
+io-net = { git = "https://github.com/pimalaya/io-net", branch = "master" }
+io-random = { git = "https://github.com/pimalaya/io-random", branch = "master" }
+io-sasl = { git = "https://github.com/pimalaya/io-sasl", branch = "master" }

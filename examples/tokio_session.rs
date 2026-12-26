@@ -1,286 +1,352 @@
-//! Full tokio session: answer every [`SmtpSessionOpen`] transport
-//! request with tokio sockets and tokio-rustls, then implement
-//! [`SmtpClientAsync`] over the same socket so every command comes with
-//! it.
+//! # Tokio session
 //!
-//! This is the "any other runtime" case. No io-smtp TLS feature is
-//! involved: the runtime, the sockets and the TLS stack belong to the
-//! consumer. What stays in io-smtp is the protocol thinking, and the
-//! coroutine hands it over as a checklist: which socket the URL scheme
-//! implies, that the greeting precedes the first EHLO, that STARTTLS is
-//! only offered on a cleartext transport, that EHLO is re-issued once
-//! the connection is encrypted, and which SASL exchange the credentials
-//! call for. The loop below answers requests, it decides nothing.
+//! Opens a session and sends NOOP through [`SmtpRunAsync`], on an
+//! `app_async!` catalogue whose net module answers with tokio sockets and
+//! tokio-rustls, its random module with rustls' secure source.
 //!
-//! Run with: `URL=smtps://smtp.example.org DOMAIN=client.example.org LOGIN=alice PASSWORD=secret cargo run --example tokio_session`
+//! The runtime, sockets and TLS stack are the application's net module; the
+//! protocol decisions (the socket a scheme implies, greeting before EHLO, a
+//! second EHLO after STARTTLS, the SASL exchange) stay in io-smtp. The
+//! module answers requests, it decides nothing.
 //!
-//! `smtp://` opens plain TCP, `smtps://` implicit TLS and `unix://` a
-//! local socket. Setting `STARTTLS=1` on an `smtp://` URL takes the
-//! upgrade path. Omitting the credentials stops after the EHLO
-//! exchange, which is what a pre-authenticated socket proxy wants.
+//! Run `cargo run --example tokio_session` with `URL`, `DOMAIN`, `LOGIN` and
+//! `PASSWORD`. `STARTTLS=1` upgrades an `smtp://` URL (`smtps://` and
+//! `unix://` work too). Without credentials it stops after EHLO, as a
+//! pre-authenticated socket proxy wants.
 
-use std::{borrow::Cow, env, error::Error, io, sync::Arc};
+use std::{env, error::Error, sync::Arc};
 
+use io_free::{app_async, run::RunAsync};
+use io_net::NetAsk;
 use io_sasl::{mechanism::Sasl, rfc4616::plain::SaslPlainCreds};
 use io_smtp::{
-    client::{SmtpClientAsync, SmtpClientError},
-    coroutine::*,
-    rfc5321::SmtpEhloDomain,
-    session::*,
+    client::SmtpRunAsync,
+    rfc5321::ehlo_domain::SmtpEhloDomain,
+    session::{
+        SmtpSessionOpenOptions,
+        transport::{SmtpSessionTransport, default_alpn},
+    },
 };
-use rustls::{ClientConfig, pki_types::ServerName};
+use rustls::{ClientConfig, crypto::ring};
 use rustls_platform_verifier::ConfigVerifierExt;
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpStream, UnixStream},
-};
-use tokio_rustls::{TlsConnector, client::TlsStream};
+use tokio::spawn;
 use url::Url;
 
-/// Read buffer, sized for line-oriented protocol traffic.
-const READ_BUFFER_SIZE: usize = 16 * 1024;
+use crate::net_tokio::NetTokioView;
+
+app_async! {
+    net: crate::net_tokio;
+    random: crate::random;
+}
+
+/// The application's configuration, projected onto each module's view:
+/// the net one shared, so the catalogue borrows nothing of it.
+struct Config {
+    net: Arc<NetTokioView>,
+}
+
+impl AsRef<Arc<NetTokioView>> for Config {
+    fn as_ref(&self) -> &Arc<NetTokioView> {
+        &self.net
+    }
+}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     env_logger::init();
 
     let url = Url::parse(&env::var("URL")?)?;
+    let transport = SmtpSessionTransport::from_url(&url)?;
     let starttls = env::var("STARTTLS").is_ok();
 
     let domain = env::var("DOMAIN").unwrap_or_else(|_| "localhost".to_string());
     let domain = SmtpEhloDomain::try_from(domain.as_str())?;
 
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .ok();
-
-    let config = ClientConfig::with_platform_verifier()?;
-    let connector = TlsConnector::from(Arc::new(config));
+    ring::default_provider().install_default().ok();
 
     let sasl = env::var("LOGIN")
         .ok()
         .zip(env::var("PASSWORD").ok())
-        .map(|(authcid, passwd)| SaslPlainCreds {
-            authzid: None,
-            authcid,
-            passwd: passwd.into(),
+        .map(|(authcid, passwd)| {
+            Sasl::Plain(SaslPlainCreds {
+                authzid: None,
+                authcid,
+                passwd: passwd.into(),
+            })
         });
 
     let opts = SmtpSessionOpenOptions {
         starttls,
+        alpn: default_alpn(),
         ..Default::default()
     };
 
-    let (mut client, capabilities) =
-        SmtpClientTokio::connect(&url, &connector, domain, sasl, opts).await?;
+    let tls = ClientConfig::with_platform_verifier()?;
+    let config = Config {
+        net: Arc::new(NetTokioView { tls }),
+    };
 
-    for capability in &capabilities {
+    let mut app = App::new(&config);
+    let opened = app.smtp_session_open(&transport, domain, sasl, &opts).await;
+    let (mut session, data) = opened?;
+
+    for capability in &data.capabilities {
         println!("{capability}");
     }
 
-    // NOTE: `noop` is one of the trait's default bodies, and the future
-    // it returns is Send, so a command can move onto another task. That
-    // is why `run` is declared as `impl Future<..> + Send` rather than
-    // written as an `async fn`: an `async fn` in a trait cannot promise
-    // Send, and this spawn would stop compiling.
-    tokio::spawn(async move { client.noop().await }).await??;
+    let (mut app, mut session) = spawn(async move {
+        let noop = app.smtp_noop(&mut session).await;
+        noop.map(|()| (app, session))
+    })
+    .await??;
+
+    app.smtp_quit(&mut session).await?;
+    app.run(|io| io.close(session.handle)).await?;
 
     Ok(())
 }
 
-/// A tokio SMTP client: a socket, and nothing else. Every command comes
-/// from [`SmtpClientAsync`].
-struct SmtpClientTokio {
-    stream: TokioStream,
-}
+/// A net module over tokio sockets and tokio-rustls.
+mod net_tokio {
+    use std::{io, sync::Arc};
 
-impl SmtpClientTokio {
-    /// Opens an authenticated session at `url` by answering the
-    /// coroutine's transport requests with tokio sockets.
-    ///
-    /// The four transport requests are the whole difference between
-    /// this and a command pump: connect a TCP socket, connect a TLS
-    /// one, connect a unix socket, upgrade the open one. Ordering is
-    /// the coroutine's business, so a caller that gets it wrong is
-    /// never asked for the next step.
-    async fn connect(
-        url: &Url,
-        connector: &TlsConnector,
-        domain: SmtpEhloDomain<'_>,
-        sasl: Option<impl Into<Sasl>>,
-        opts: SmtpSessionOpenOptions,
-    ) -> Result<(Self, Vec<Cow<'static, str>>), Box<dyn Error>> {
-        let transport = SmtpSessionTransport::from_url(url)?;
-        let mut session = SmtpSessionOpen::new(transport, domain, sasl, opts);
-        let mut stream: Option<TokioStream> = None;
-        let mut buf = [0u8; READ_BUFFER_SIZE];
-        let mut arg: Option<&[u8]> = None;
+    use io_free::{
+        app::{self, ServeAsync},
+        buffer::{Handle, HostBuffers},
+        pump::Answer,
+        vocab::Yields,
+    };
+    use io_net::{
+        Net, NetAnswer, NetClose, NetError, NetIo, NetRead, NetSlot, NetWrite, NetYield,
+        connect::{NetConnect, NetEndpoint},
+        tls::NetTlsUpgrade,
+    };
+    use rustls::{ClientConfig, pki_types::ServerName};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpStream, UnixStream},
+    };
+    use tokio_rustls::{TlsConnector, client::TlsStream};
 
-        // NOTE: WantsTlsUpgrade carries no payload, so the host name of
-        // the plaintext connect is kept for the certificate check the
-        // upgrade performs later.
-        let mut tls_host = String::new();
+    /// The settings the module is built from.
+    pub struct NetTokioView {
+        /// The TLS settings, ALPN aside: each stream offers its own.
+        pub tls: ClientConfig,
+    }
 
-        // NOTE: the state machine always asks for a connect before any
-        // read, write or upgrade, so the socket is open by the time
-        // those arrive.
-        let missing = || String::from("SMTP session yielded I/O before connecting");
+    /// The streams, each at the index of its handle.
+    pub struct NetTokio {
+        view: Arc<NetTokioView>,
+        streams: Vec<Option<TokioStream>>,
+    }
 
-        loop {
-            match session.resume(arg.take()) {
-                SmtpCoroutineState::Complete(Err(err)) => return Err(err.into()),
-                SmtpCoroutineState::Complete(Ok(data)) => {
-                    let client = Self {
-                        stream: stream.ok_or_else(missing)?,
+    impl NetTokio {
+        /// A connector offering `alpn`.
+        fn connector(&self, alpn: Vec<String>) -> TlsConnector {
+            let mut config = self.view.tls.clone();
+            config.alpn_protocols = alpn.into_iter().map(String::into_bytes).collect();
+            TlsConnector::from(Arc::new(config))
+        }
+
+        /// Opens a stream to `endpoint`.
+        async fn connect(&self, endpoint: NetEndpoint) -> io::Result<TokioStream> {
+            match endpoint {
+                NetEndpoint::Tcp { host, port } => {
+                    let sock = TcpStream::connect((host.as_str(), port)).await?;
+                    Ok(TokioStream::Tcp(sock))
+                }
+                NetEndpoint::Tls { host, port, alpn } => {
+                    let connector = self.connector(alpn);
+                    let sock = TcpStream::connect((host.as_str(), port)).await?;
+                    let name = ServerName::try_from(host).map_err(io::Error::other)?;
+                    let tls = connector.connect(name, sock).await?;
+                    Ok(TokioStream::Tls(Box::new(tls)))
+                }
+                NetEndpoint::Unix(path) => {
+                    let sock = UnixStream::connect(path).await?;
+                    Ok(TokioStream::Unix(sock))
+                }
+            }
+        }
+
+        /// The open stream of `handle`.
+        fn stream(&mut self, handle: Handle) -> io::Result<&mut TokioStream> {
+            let stream = self.streams.get_mut(handle.0 as usize);
+            let stream = stream.and_then(Option::as_mut);
+            stream.ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected))
+        }
+    }
+
+    impl app::Module<'_> for NetTokio {
+        type Vocab = Net;
+        type View = Arc<NetTokioView>;
+
+        fn new(view: Arc<NetTokioView>) -> Self {
+            Self {
+                view,
+                streams: Vec::new(),
+            }
+        }
+    }
+
+    impl<V: NetIo> ServeAsync<Net, V> for NetTokio {
+        async fn serve<B: HostBuffers>(&mut self, ask: NetYield, mut answer: Answer<'_, V, B>) {
+            match ask {
+                NetYield::Connect(to) => match self.connect(to.endpoint).await {
+                    Ok(stream) => {
+                        let handle = Handle(self.streams.len() as u32);
+                        self.streams.push(Some(stream));
+                        answer.reply(<V as Yields<NetConnect>>::reply(Ok(handle)));
+                    }
+                    Err(err) => answer.fail::<NetConnect>(NetError::failed(err)),
+                },
+                NetYield::TlsUpgrade(params) => {
+                    let connector = self.connector(params.alpn);
+                    let index = params.handle.0 as usize;
+                    let plain = self.streams.get_mut(index).and_then(Option::take);
+
+                    match TokioStream::upgrade(plain, &connector, params.host).await {
+                        Ok(tls) => {
+                            self.streams[index] = Some(tls);
+                            answer.reply(<V as Yields<NetTlsUpgrade>>::reply(Ok(())));
+                        }
+                        Err(err) => answer.fail::<NetTlsUpgrade>(NetError::failed(err)),
+                    }
+                }
+                NetYield::Read(params) => {
+                    let handle = params.handle;
+
+                    let spare = match answer.spare(handle) {
+                        Ok(spare) => spare,
+                        Err(full) => return answer.fail::<NetRead>(full.into()),
                     };
 
-                    return Ok((client, data.capabilities));
-                }
-                SmtpCoroutineState::Yielded(SmtpSessionOpenYield::WantsTcpConnect {
-                    host,
-                    port,
-                }) => {
-                    let sock = TcpStream::connect((host.as_str(), port)).await?;
+                    let read = match self.stream(handle) {
+                        Ok(stream) => stream.read(spare).await,
+                        Err(err) => Err(err),
+                    };
 
-                    tls_host = host;
-                    stream = Some(TokioStream::Tcp(sock));
+                    match read {
+                        Ok(n) => answer.filled(handle, n),
+                        Err(err) => answer.fail::<NetRead>(NetError::failed(err)),
+                    }
                 }
-                SmtpCoroutineState::Yielded(SmtpSessionOpenYield::WantsTlsConnect {
-                    host,
-                    port,
-                }) => {
-                    let name = ServerName::try_from(host.as_str())?.to_owned();
-                    let sock = TcpStream::connect((host.as_str(), port)).await?;
+                NetYield::Write(params) => {
+                    let written = match self.stream(params.handle) {
+                        Ok(stream) => stream.write_all(&params.bytes).await,
+                        Err(err) => Err(err),
+                    };
 
-                    stream = Some(TokioStream::Tls(Box::new(
-                        connector.connect(name, sock).await?,
-                    )));
+                    let written = written.map_err(NetError::failed);
+                    answer.reply(<V as Yields<NetWrite>>::reply(written));
                 }
-                SmtpCoroutineState::Yielded(SmtpSessionOpenYield::WantsUnixConnect(path)) => {
-                    let sock = UnixStream::connect(path).await?;
+                NetYield::Close(handle) => {
+                    if let Some(stream) = self.streams.get_mut(handle.0 as usize) {
+                        *stream = None;
+                    }
 
-                    stream = Some(TokioStream::Unix(sock));
+                    answer.reply(<V as Yields<NetClose>>::reply(Ok(())));
                 }
-                SmtpCoroutineState::Yielded(SmtpSessionOpenYield::WantsTlsUpgrade) => {
-                    // NOTE: the STARTTLS exchange already happened and
-                    // came back clean; the coroutine refuses the upgrade
-                    // itself when the server appended bytes to its 220
-                    // reply, so injected commands cannot ride into the
-                    // TLS session.
-                    let plain = stream.take().ok_or_else(missing)?;
-
-                    stream = Some(plain.upgrade_tls(connector, &tls_host).await?);
-                }
-                SmtpCoroutineState::Yielded(SmtpSessionOpenYield::WantsRead) => {
-                    let n = stream.as_mut().ok_or_else(missing)?.read(&mut buf).await?;
-
-                    arg = Some(&buf[..n]);
-                }
-                SmtpCoroutineState::Yielded(SmtpSessionOpenYield::WantsWrite(bytes)) => {
-                    stream
-                        .as_mut()
-                        .ok_or_else(missing)?
-                        .write_all(&bytes)
-                        .await?;
-                }
+                _ => unimplemented!("a request SMTP never asks"),
             }
         }
     }
-}
 
-impl SmtpClientAsync for SmtpClientTokio {
-    // NOTE: clippy asks to collapse this into an `async fn`. Refuse: an
-    // `async fn` in a trait cannot state that its future is Send, and
-    // that Send bound is what lets any command built on this method
-    // move onto a spawned task.
-    #[allow(clippy::manual_async_fn)]
-    fn run<C, T, E>(
-        &mut self,
-        mut coroutine: C,
-    ) -> impl Future<Output = Result<T, SmtpClientError>> + Send
-    where
-        C: SmtpCoroutine<Yield = SmtpYield, Return = Result<T, E>> + Send,
-        T: Send,
-        E: Send,
-        SmtpClientError: From<E>,
-    {
-        async move {
-            let mut buf = [0u8; READ_BUFFER_SIZE];
-            let mut arg: Option<&[u8]> = None;
+    /// The sockets an SMTP session can ask for, STARTTLS included.
+    enum TokioStream {
+        /// Plain TCP, from an `smtp://` URL.
+        Tcp(TcpStream),
+        /// TLS, from an `smtps://` URL or a STARTTLS upgrade.
+        ///
+        /// Boxed: a rustls session is far wider than a bare socket.
+        Tls(Box<TlsStream<TcpStream>>),
+        /// A local unix socket, from a `unix://` URL.
+        Unix(UnixStream),
+    }
 
-            loop {
-                match coroutine.resume(arg.take()) {
-                    SmtpCoroutineState::Complete(Ok(out)) => return Ok(out),
-                    SmtpCoroutineState::Complete(Err(err)) => return Err(err.into()),
-                    SmtpCoroutineState::Yielded(SmtpYield::WantsRead) => {
-                        let n = self.stream.read(&mut buf).await?;
-
-                        // NOTE: the coroutines read a zero-length chunk
-                        // as the end of the connection and report it as
-                        // their own EOF error, so it travels on rather
-                        // than being turned into an io error here.
-                        arg = Some(&buf[..n]);
-                    }
-                    SmtpCoroutineState::Yielded(SmtpYield::WantsWrite(bytes)) => {
-                        self.stream.write_all(&bytes).await?;
-                        arg = None;
-                    }
-                }
+    impl TokioStream {
+        /// Reads whatever the socket has.
+        async fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            match self {
+                Self::Tcp(stream) => stream.read(buf).await,
+                Self::Tls(stream) => stream.read(buf).await,
+                Self::Unix(stream) => stream.read(buf).await,
             }
         }
-    }
-}
 
-/// The sockets [`SmtpSessionOpen`] can ask for, plus the TLS session a
-/// STARTTLS upgrade swaps in.
-enum TokioStream {
-    /// Plain TCP, from an `smtp://` URL.
-    Tcp(TcpStream),
-    /// TLS, either from an `smtps://` URL or from a STARTTLS upgrade.
-    ///
-    /// Boxed because a rustls session is far bigger than a bare socket,
-    /// and an enum is as wide as its widest variant.
-    Tls(Box<TlsStream<TcpStream>>),
-    /// A local unix socket, from a `unix://` URL.
-    Unix(UnixStream),
-}
+        /// Writes the bytes whole and flushes them.
+        ///
+        /// A short write would desynchronise the exchange, and TLS bytes left
+        /// in the session would keep the next reply from ever coming.
+        async fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+            match self {
+                Self::Tcp(stream) => stream.write_all(bytes).await,
+                Self::Tls(stream) => {
+                    stream.write_all(bytes).await?;
+                    stream.flush().await
+                }
+                Self::Unix(stream) => stream.write_all(bytes).await,
+            }
+        }
 
-impl TokioStream {
-    /// Reads whatever the socket has, as the coroutine feeds partial
-    /// reads back through its own buffer.
-    async fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        match self {
-            Self::Tcp(stream) => stream.read(buf).await,
-            Self::Tls(stream) => stream.read(buf).await,
-            Self::Unix(stream) => stream.read(buf).await,
+        /// Hands a plaintext socket to rustls, checking the certificate
+        /// against `host`, the name the session asked.
+        async fn upgrade(
+            plain: Option<Self>,
+            connector: &TlsConnector,
+            host: String,
+        ) -> io::Result<Self> {
+            let Some(Self::Tcp(sock)) = plain else {
+                return Err(io::Error::other("STARTTLS upgrade of no plain TCP stream"));
+            };
+
+            let name = ServerName::try_from(host).map_err(io::Error::other)?;
+            let tls = connector.connect(name, sock).await?;
+
+            Ok(Self::Tls(Box::new(tls)))
         }
     }
 
-    /// Writes a whole command; a short write would desynchronise the
-    /// exchange.
-    async fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
-        match self {
-            Self::Tcp(stream) => stream.write_all(bytes).await,
-            Self::Tls(stream) => stream.write_all(bytes).await,
-            Self::Unix(stream) => stream.write_all(bytes).await,
+    /// The module the catalogue reads.
+    pub type Module<'a> = NetTokio;
+
+    /// Its slot.
+    pub type Slot = NetSlot;
+}
+
+/// The random module: the secure source of the TLS provider, for a SCRAM
+/// client nonce left empty.
+mod random {
+    use io_free::{
+        app::{self, ServeAsync},
+        buffer::HostBuffers,
+        pump::Answer,
+        vocab::Yields,
+    };
+    use io_random::{RandomBytes, RandomError, RandomSlot};
+
+    /// Draws the random bytes the coroutines ask for.
+    pub struct RandomTokio;
+
+    impl app::Module<'_> for RandomTokio {
+        type Vocab = RandomBytes;
+        type View = ();
+
+        fn new((): ()) -> Self {
+            Self
         }
     }
 
-    /// Consumes the plaintext socket and hands it to rustls, the
-    /// STARTTLS half the coroutine cannot perform itself.
-    async fn upgrade_tls(
-        self,
-        connector: &TlsConnector,
-        host: &str,
-    ) -> Result<Self, Box<dyn Error>> {
-        let Self::Tcp(sock) = self else {
-            let err = String::from("SMTP STARTTLS upgrade on an already-encrypted transport");
-            return Err(err.into());
-        };
-
-        let name = ServerName::try_from(host)?.to_owned();
-        let tls = connector.connect(name, sock).await?;
-
-        Ok(Self::Tls(Box::new(tls)))
+    impl<V: Yields<RandomBytes>> ServeAsync<RandomBytes, V> for RandomTokio {
+        async fn serve<B: HostBuffers>(&mut self, len: usize, answer: Answer<'_, V, B>) {
+            let mut bytes = vec![0; len];
+            let random = rustls::crypto::ring::default_provider().secure_random;
+            let drawn = random.fill(&mut bytes).map(|()| bytes);
+            answer.reply(V::reply(drawn.map_err(|_| RandomError::Unavailable)));
+        }
     }
+
+    pub type Module<'a> = RandomTokio;
+
+    pub type Slot = RandomSlot;
 }

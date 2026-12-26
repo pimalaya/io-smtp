@@ -1,6 +1,6 @@
 # A dedicated fuzzing shell: a nightly toolchain (cargo-fuzz needs the `-Z`
-# sanitizer flags stable rustc rejects) plus cargo-fuzz itself, via fenix, so no
-# rustup and no nix-ld shim are needed. It is exposed as the `fuzz` devShell of
+# sanitizer flags stable rustc rejects), carrying miri and rust-src too, plus
+# cargo-fuzz itself, via fenix, so no rustup and no nix-ld shim are needed. It is exposed as the `fuzz` devShell of
 # the repository flake, which pins both nixpkgs and fenix:
 #
 #   nix develop .#fuzz --command cargo fuzz run reply
@@ -22,7 +22,14 @@ let
 in
 pkgs.mkShell {
   packages = [
-    fenix.default.toolchain
+    (fenix.complete.withComponents [
+      "cargo"
+      "clippy"
+      "miri"
+      "rust-src"
+      "rustc"
+      "rustfmt"
+    ])
     cargo-fuzz
   ];
 

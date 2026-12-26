@@ -3,11 +3,11 @@ name = "io-smtp"
 description = "SMTP client and server library for Rust"
 version = "0.10.0"
 authors = ["Clément DOUIN (soywod) <pimalaya.org@posteo.net>"]
-rust-version = "1.89"
+rust-version = "1.92"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 categories = ["email", "no-std"]
-keywords = ["email", "smtp", "client", "std", "io-free"]
+keywords = ["email", "smtp", "client", "no-std", "io-free"]
 homepage = "https://pimalaya.org"
 documentation = "https://docs.rs/io-smtp/latest/io_smtp"
 repository = "https://github.com/pimalaya/io-smtp"
@@ -17,16 +17,12 @@ all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
-default = ["client", "scram", "rustls-ring"]
-client = ["io-sasl/client"]
-server = ["io-sasl/server"]
-std = ["client"]
+default = ["client", "scram"]
+client = ["dep:io-free", "dep:io-net", "dep:io-random", "dep:memchr", "io-sasl/client"]
+server = ["dep:io-free", "dep:io-net", "dep:memchr", "io-sasl/server"]
+pim = ["client", "dep:io-pim", "dep:mime-rs", "scram"]
 scram = ["io-sasl/scram"]
 url = ["dep:url"]
-rustls-ring = ["std", "url", "pimalaya-stream/rustls-ring", "dep:anyhow", "dep:rand"]
-rustls-aws  = ["std", "url", "pimalaya-stream/rustls-aws", "dep:anyhow", "dep:rand"]
-native-tls  = ["std", "url", "pimalaya-stream/native-tls", "dep:anyhow", "dep:rand"]
-vendored = ["pimalaya-stream/vendored"]
 
 [[example]]
 name = "std_coroutine"
@@ -41,24 +37,23 @@ required-features = ["client"]
 [[example]]
 name = "tokio_session"
 path = "examples/tokio_session.rs"
-required-features = ["std", "url"]
+required-features = ["client", "url"]
 
 [[example]]
-name = "std_client_light"
-path = "examples/std_client_light.rs"
-required-features = ["std"]
-
-[[example]]
-name = "std_client_full"
-path = "examples/std_client_full.rs"
-required-features = ["rustls-ring"]
+name = "std_session"
+path = "examples/std_session.rs"
+required-features = ["client", "url"]
 
 [dev-dependencies]
 bounded-static = { version = "0.8", default-features = false, features = ["alloc"] }
 env_logger = "0.11"
 hmac = "0.13"
-io-oauth = { version = "0.7", default-features = false, features = ["jwt-bearer", "rustls-ring"] }
+io-env-std = { version = "0.1", default-features = false }
+io-net-std = { version = "0.1", default-features = false, features = ["rustls-ring"] }
+io-oauth = { version = "0.8", default-features = false, features = ["client", "jwt-bearer", "std"] }
+io-random-std = { version = "0.1", default-features = false }
 io-sasl = { version = "0.3", default-features = false }
+io-time-std = { version = "0.1", default-features = false }
 pbkdf2 = { version = "0.13", features = ["hmac"] }
 rustls = { version = "0.23", features = ["ring"] }
 rustls-platform-verifier = "0.7"
@@ -70,15 +65,36 @@ tokio-rustls = "0.26"
 url = "2"
 
 [dependencies]
-anyhow = { version = "1", optional = true }
 base64-codec = { version = "0.1", default-features = false, features = ["alloc"] }
 bounded-static = { version = "0.8", default-features = false, features = ["alloc"] }
 bounded-static-derive = { version = "0.8", default-features = false }
-chumsky = { version = "0.13", default-features = false }
+io-free = { version = "0.1", default-features = false, optional = true }
+io-net = { version = "0.1", default-features = false, optional = true }
+io-pim = { version = "0.1", optional = true, default-features = false }
+io-random = { version = "0.1", default-features = false, optional = true }
 io-sasl = { version = "0.3", default-features = false }
 log = { version = "0.4", default-features = false }
-pimalaya-stream = { version = "0.4", default-features = false, optional = true }
-rand = { version = "0.10", default-features = false, features = ["thread_rng"], optional = true }
+memchr = { version = "2", default-features = false, optional = true }
+mime-rs = { version = "0.2", default-features = false, features = ["parser"], optional = true }
 secrecy = { version = "0.10", default-features = false }
-thiserror = { version = "2", default-features = false }
 url = { version = "2", default-features = false, optional = true }
+
+[patch.crates-io]
+io-env = { git = "https://github.com/pimalaya/io-env", branch = "master" }
+io-env-std = { git = "https://github.com/pimalaya/io-env-std", branch = "master" }
+io-free = { git = "https://github.com/pimalaya/io-free", branch = "master" }
+io-fs = { git = "https://github.com/pimalaya/io-fs", branch = "master" }
+io-http = { git = "https://github.com/pimalaya/io-http", branch = "master" }
+io-net = { git = "https://github.com/pimalaya/io-net", branch = "master" }
+io-net-std = { git = "https://github.com/pimalaya/io-net-std", branch = "master" }
+io-notify = { git = "https://github.com/pimalaya/io-notify", branch = "master" }
+io-oauth = { git = "https://github.com/pimalaya/io-oauth", branch = "master" }
+io-pim = { git = "https://github.com/pimalaya/io-pim", branch = "master" }
+io-process = { git = "https://github.com/pimalaya/io-process", branch = "master" }
+io-random = { git = "https://github.com/pimalaya/io-random", branch = "master" }
+io-random-std = { git = "https://github.com/pimalaya/io-random-std", branch = "master" }
+io-sasl = { git = "https://github.com/pimalaya/io-sasl", branch = "master" }
+io-socks = { git = "https://github.com/pimalaya/io-socks", branch = "master" }
+io-time = { git = "https://github.com/pimalaya/io-time", branch = "master" }
+io-time-std = { git = "https://github.com/pimalaya/io-time-std", branch = "master" }
+pimalaya-config = { git = "https://github.com/pimalaya/config", branch = "master" }

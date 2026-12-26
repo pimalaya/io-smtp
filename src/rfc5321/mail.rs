@@ -1,58 +1,70 @@
-//! SMTP MAIL FROM coroutine; opens a mail transaction.
+//! # SMTP MAIL FROM (RFC 5321 §4.1.1.2)
 //!
-//! # Example
+//! Opens a mail transaction.
+//!
+//! ## Example
 //!
 //! ```rust,no_run
 //! use std::{
-//!     borrow::Cow,
 //!     io::{Read, Write},
 //!     net::TcpStream,
+//!     pin::pin,
 //! };
 //!
 //! use io_smtp::{
-//!     coroutine::{SmtpCoroutine, SmtpCoroutineState, SmtpYield},
-//!     rfc5321::{SmtpReversePath, mail::SmtpMail},
+//!     coroutine::{Smtp, SmtpOutput, SmtpYield},
+//!     rfc5321::{path::SmtpReversePath, mail::smtp_mail},
 //! };
+//! use io_free::{
+//!     buffer::{Handle, ReadBuffer},
+//!     io::Io,
+//!     pump::{Pump, PumpState},
+//! };
+//! use io_net::{NetAnswer, NetOutput, NetYield};
 //!
-//! // Ready stream needed (TCP-connected, TLS-negociated, EHLO consumed)
+//! // A connected stream, TLS done, EHLO done
 //! let mut stream = TcpStream::connect("localhost:25").unwrap();
 //!
-//! let mut buf = [0u8; 4096];
+//! let reverse_path = SmtpReversePath::Null;
+//! let coroutine = pin!(smtp_mail(Io::<Smtp>::new(), Handle(0), &reverse_path, &[]));
+//! let buffer = ReadBuffer::new(4096, 128 * 1024);
+//! let mut pump = Pump::<Smtp, _, _>::new(coroutine, buffer);
 //!
-//! let mut coroutine = SmtpMail::new(SmtpReversePath::Null, Vec::new());
-//! let mut arg = None;
-//!
-//! loop {
-//!     match coroutine.resume(arg.take()) {
-//!         SmtpCoroutineState::Yielded(SmtpYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
+//! let output = loop {
+//!     match pump.resume() {
+//!         PumpState::Yielded { request: ask, mut answer } => {
+//!             match ask {
+//!                 SmtpYield::Net(NetYield::Write(params)) => {
+//!                     stream.write_all(&params.bytes).unwrap();
+//!                     answer.reply(SmtpOutput::Net(NetOutput::Write(Ok(()))));
+//!                 }
+//!                 SmtpYield::Net(NetYield::Read(params)) => {
+//!                     let spare = answer.spare(params.handle).unwrap();
+//!                     let n = stream.read(spare).unwrap();
+//!                     answer.filled(params.handle, n);
+//!                 }
+//!                 _ => unreachable!("MAIL FROM only reads and writes"),
+//!             }
 //!         }
-//!         SmtpCoroutineState::Yielded(SmtpYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         SmtpCoroutineState::Complete(Ok(())) => break,
-//!         SmtpCoroutineState::Complete(Err(err)) => panic!("{err}"),
+//!         PumpState::Complete(output) => break output,
 //!     }
-//! }
+//! };
+//!
+//! output.unwrap();
 //! ```
-
-use core::fmt;
 
 use alloc::{
     string::{String, ToString},
     vec::Vec,
 };
 
-use bounded_static::IntoBoundedStatic;
+use io_free::{buffer::Handle, io::Io};
 use log::debug;
-use thiserror::Error;
 
 use crate::{
-    coroutine::*,
-    rfc5321::{SmtpParameter, SmtpReplyCode, SmtpReversePath},
-    send::*,
-    smtp_try,
+    coroutine::SmtpIo,
+    rfc5321::{parameter::SmtpParameter, path::SmtpReversePath, reply_code::SmtpReplyCode},
+    send::{SmtpCommandError, smtp_command_reply, smtp_command_send},
 };
 
 /// The MAIL FROM command (RFC 5321 §4.1.1.2).
@@ -76,153 +88,161 @@ impl<'a> From<SmtpMailCommand<'a>> for Vec<u8> {
     }
 }
 
-/// Failure causes during the SMTP MAIL FROM exchange.
-#[derive(Clone, Debug, Error)]
-pub enum SmtpMailError {
-    /// The server rejected the MAIL FROM command.
-    #[error("SMTP MAIL FROM failed: rejected {code} {message}")]
-    Rejected {
-        /// The reply code.
-        code: u16,
-        /// The reply text.
-        message: String,
-    },
-    /// The underlying command exchange failed.
-    #[error("SMTP MAIL FROM failed: {0}")]
-    Send(#[from] SmtpCommandSendError),
-}
-
-/// I/O-free SMTP MAIL FROM coroutine.
-pub struct SmtpMail {
-    state: State,
-}
-
-impl SmtpMail {
-    /// Pass an empty `parameters` vector for the bare `MAIL FROM`
-    /// form; non-empty entries are appended after the reverse path
-    /// (e.g. `SIZE=`, `BODY=`, DSN).
-    pub fn new(reverse_path: SmtpReversePath<'_>, parameters: Vec<SmtpParameter<'_>>) -> Self {
-        let cmd = SmtpMailCommand {
-            reverse_path: reverse_path.into_static(),
-            parameters: parameters.into_iter().map(|p| p.into_static()).collect(),
-        };
-
-        Self {
-            state: State::Send(SmtpCommandSend::new(cmd)),
-        }
+/// Sends `MAIL FROM:<reverse-path>` and its ESMTP parameters, if any.
+pub async fn smtp_mail<V: SmtpIo>(
+    io: Io<V>,
+    handle: Handle,
+    reverse_path: &SmtpReversePath<'_>,
+    parameters: &[SmtpParameter<'_>],
+) -> Result<(), SmtpCommandError> {
+    let command: Vec<u8> = SmtpMailCommand {
+        reverse_path: reverse_path.clone(),
+        parameters: parameters.to_vec(),
     }
-}
+    .into();
 
-impl SmtpCoroutine for SmtpMail {
-    type Yield = SmtpYield;
-    type Return = Result<(), SmtpMailError>;
+    let reply = smtp_command_send(io, handle, command).await;
+    smtp_command_reply("MAIL FROM", reply, &[SmtpReplyCode::OK])?;
 
-    fn resume(&mut self, arg: Option<&[u8]>) -> SmtpCoroutineState<Self::Yield, Self::Return> {
-        match &mut self.state {
-            State::Send(send) => {
-                let out = smtp_try!(send, arg);
-
-                if out.response.code == SmtpReplyCode::OK {
-                    debug!("mail from accepted");
-                    return SmtpCoroutineState::Complete(Ok(()));
-                }
-
-                let code = out.response.code.code();
-                let message = out.response.message();
-                SmtpCoroutineState::Complete(Err(SmtpMailError::Rejected { code, message }))
-            }
-        }
-    }
-}
-
-enum State {
-    Send(SmtpCommandSend<SmtpMailCommand<'static>>),
-}
-
-impl fmt::Display for State {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Send(_) => f.write_str("send mail from"),
-        }
-    }
+    debug!("mail from accepted");
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use alloc::vec::Vec;
+    use alloc::{format, vec, vec::Vec};
 
     use crate::{
-        rfc5321::{SmtpReversePath, mail::*},
-        send::SmtpCommandSendError,
+        rfc4954::auth::{SmtpAuthCommand, SmtpAuthMechanism},
+        rfc5321::{
+            address_literal::SmtpAddressLiteral,
+            domain::SmtpDomain,
+            ehlo::SmtpEhloCommand,
+            ehlo_domain::SmtpEhloDomain,
+            helo::SmtpHeloCommand,
+            local_part::SmtpLocalPart,
+            mail::SmtpMailCommand,
+            mailbox::SmtpMailbox,
+            noop::SmtpNoopCommand,
+            parameter::SmtpParameter,
+            path::{SmtpForwardPath, SmtpReversePath},
+            rcpt::SmtpRcptCommand,
+            string::SmtpString,
+        },
     };
 
-    fn null_path() -> SmtpReversePath<'static> {
-        SmtpReversePath::Null
-    }
-
-    #[test]
-    fn success_returns_ok() {
-        let mut mail = SmtpMail::new(null_path(), Vec::new());
-
-        let bytes = expect_wants_write(&mut mail, None);
-        assert!(bytes.starts_with(b"MAIL FROM:"));
-
-        expect_wants_read(&mut mail);
-        expect_complete_ok(&mut mail, b"250 sender ok\r\n");
-    }
-
-    #[test]
-    fn rejected_returns_rejected_error() {
-        let mut mail = SmtpMail::new(null_path(), Vec::new());
-        let _ = expect_wants_write(&mut mail, None);
-        expect_wants_read(&mut mail);
-
-        let err = expect_complete_err(&mut mail, b"550 mailbox unavailable\r\n");
-        let SmtpMailError::Rejected { code, message } = err else {
-            panic!("expected SmtpMailError::Rejected, got {err:?}");
+    fn mail(reverse_path: SmtpReversePath<'_>, parameters: Vec<SmtpParameter<'_>>) -> Vec<u8> {
+        let command = SmtpMailCommand {
+            reverse_path,
+            parameters,
         };
-        assert_eq!(code, 550);
-        assert_eq!(message, "mailbox unavailable");
+
+        command.into()
+    }
+
+    fn rcpt(mailbox: SmtpMailbox<'_>, parameters: Vec<SmtpParameter<'_>>) -> Vec<u8> {
+        let command = SmtpRcptCommand {
+            forward_path: SmtpForwardPath(mailbox),
+            parameters,
+        };
+
+        command.into()
     }
 
     #[test]
-    fn eof_returns_eof_error() {
-        let mut mail = SmtpMail::new(null_path(), Vec::new());
-        let _ = expect_wants_write(&mut mail, None);
-        expect_wants_read(&mut mail);
+    fn mail_from_envid_space() {
+        let envid = SmtpParameter::envid("a SMTPUTF8").unwrap();
+        let wire = mail(SmtpReversePath::Null, vec![envid]);
 
-        let err = expect_complete_err(&mut mail, b"");
-        assert!(matches!(
-            err,
-            SmtpMailError::Send(SmtpCommandSendError::Eof)
-        ));
+        assert_eq!(wire, b"MAIL FROM:<> ENVID=a+20SMTPUTF8\r\n");
     }
 
-    fn expect_wants_write(cor: &mut SmtpMail, arg: Option<&[u8]>) -> Vec<u8> {
-        match cor.resume(arg) {
-            SmtpCoroutineState::Yielded(SmtpYield::WantsWrite(bytes)) => bytes,
-            state => panic!("expected WantsWrite, got {state:?}"),
-        }
-    }
+    /// Every ASCII character in every argument: refused, or a one-line command.
+    #[test]
+    fn accepted_arguments_serialise_to_one_line() {
+        let one_line = |wire: Vec<u8>| {
+            let (line, crlf) = wire.split_at(wire.len() - 2);
+            crlf == b"\r\n" && !line.iter().any(|b| matches!(b, b'\r' | b'\n' | 0))
+        };
 
-    fn expect_wants_read(cor: &mut SmtpMail) {
-        match cor.resume(None) {
-            SmtpCoroutineState::Yielded(SmtpYield::WantsRead) => {}
-            state => panic!("expected WantsRead, got {state:?}"),
-        }
-    }
+        let x = || SmtpEhloDomain::try_from("x").unwrap();
 
-    fn expect_complete_ok(cor: &mut SmtpMail, reply: &[u8]) {
-        match cor.resume(Some(reply)) {
-            SmtpCoroutineState::Complete(Ok(())) => {}
-            state => panic!("expected Complete(Ok), got {state:?}"),
-        }
-    }
+        for c in (0..=0x7fu8).map(char::from) {
+            let s = format!("a{c}b");
+            let quoted = format!("\"a{c}b\"");
+            let literal = format!("[tag:a{c}b]");
 
-    fn expect_complete_err(cor: &mut SmtpMail, reply: &[u8]) -> SmtpMailError {
-        match cor.resume(Some(reply)) {
-            SmtpCoroutineState::Complete(Err(err)) => err,
-            state => panic!("expected Complete(Err), got {state:?}"),
+            let local_parts = [
+                SmtpLocalPart::try_from(s.as_str()),
+                SmtpLocalPart::try_from(quoted.as_str()),
+                SmtpLocalPart::quote(&s),
+            ];
+
+            for local_part in local_parts.into_iter().flatten() {
+                let domain = x();
+                let wire = rcpt(SmtpMailbox { local_part, domain }, Vec::new());
+                assert!(one_line(wire), "local part with {c:?}");
+            }
+
+            for address in [format!("{s}@x"), format!("x@{s}"), format!("x@{literal}")] {
+                if let Ok(mailbox) = SmtpMailbox::try_from(address.as_str()) {
+                    let wire = mail(SmtpReversePath::SmtpMailbox(mailbox), Vec::new());
+                    assert!(one_line(wire), "mailbox with {c:?}");
+                }
+            }
+
+            if let Ok(domain) = SmtpDomain::try_from(s.as_str()) {
+                let wire: Vec<u8> = SmtpHeloCommand { domain }.into();
+                assert!(one_line(wire), "domain with {c:?}");
+            }
+
+            if let Ok(literal) = SmtpAddressLiteral::try_from(literal.as_str()) {
+                let domain = SmtpEhloDomain::SmtpAddressLiteral(literal);
+                let wire: Vec<u8> = SmtpEhloCommand { domain }.into();
+                assert!(one_line(wire), "address literal with {c:?}");
+            }
+
+            let parameters = [
+                SmtpParameter::new(&s, None),
+                SmtpParameter::new("K", Some(&s)),
+                SmtpParameter::envid(&s),
+                SmtpParameter::orcpt_rfc822(&s),
+            ];
+
+            for parameter in parameters.into_iter().flatten() {
+                let wire = mail(SmtpReversePath::Null, vec![parameter]);
+                assert!(one_line(wire.clone()), "parameter with {c:?}");
+
+                let spaces = wire.iter().filter(|b| **b == b' ').count();
+                assert_eq!(spaces, 2, "parameter with {c:?}");
+            }
+
+            let strings = [
+                SmtpString::try_from(s.as_str()),
+                SmtpString::try_from(quoted.as_str()),
+            ];
+
+            for string in strings.into_iter().flatten() {
+                let string = Some(string);
+                let wire: Vec<u8> = SmtpNoopCommand { string }.into();
+                assert!(one_line(wire), "string with {c:?}");
+            }
+
+            let name = format!("A{c}B");
+
+            if let Ok(mechanism) = SmtpAuthMechanism::try_from(name.as_str()) {
+                let initial_response = None;
+                let command = SmtpAuthCommand {
+                    mechanism,
+                    initial_response,
+                };
+
+                let wire: Vec<u8> = command.into();
+                assert!(one_line(wire.clone()), "mechanism with {c:?}");
+
+                let spaces = wire.iter().filter(|b| **b == b' ').count();
+                assert_eq!(spaces, 1, "mechanism with {c:?}");
+            }
         }
     }
 }

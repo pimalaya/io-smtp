@@ -1,183 +1,346 @@
-//! Base coroutine that every higher-level SMTP coroutine delegates
-//! to: serialises a command, runs the read/write exchange, and feeds
-//! the reply through [`SmtpResponse::is_complete`] / [`SmtpResponse::parse`].
+//! # Command send
+//!
+//! The coroutine every SMTP command goes through: write the command, read its
+//! reply in the host's buffer, parse it.
 
-use core::{fmt, marker::PhantomData, mem};
+use core::{error::Error, fmt, future::Future};
 
-use alloc::{string::String, vec::Vec};
+use alloc::{borrow::Cow, string::String};
 
 use bounded_static::IntoBoundedStatic;
+use io_free::{buffer::Handle, io::Io};
+use io_net::{NetAsk, NetError};
 use log::{debug, trace};
-use thiserror::Error;
 
 use crate::{
-    coroutine::*,
-    rfc5321::SmtpResponse,
-    utils::{escape_byte_string, parsers::format_rich_errors},
+    coroutine::SmtpIo,
+    rfc5321::{
+        reply_code::SmtpReplyCode,
+        response::{SmtpResponse, SmtpResponseParseError, escape_byte_string},
+    },
 };
 
-/// Maximum size in bytes of a reply, all its lines included: 64 KiB.
+/// Most bytes a reply may take, all its lines included: 64 KiB.
 ///
-/// A reply line holds 512 bytes at most (RFC 5321 §4.5.3.1.5), so this
-/// leaves room for the longest EHLO response while a server never ending
-/// its reply cannot exhaust memory.
+/// A line holds 512 bytes at most (RFC 5321 §4.5.3.1.5): room for the longest
+/// EHLO response, while a reply that never ends cannot exhaust memory.
 ///
 /// Refs: <https://datatracker.ietf.org/doc/html/rfc5321#section-4.5.3.1.5>
 pub const SMTP_MAX_REPLY_LEN: usize = 64 * 1024;
 
-/// Failure causes raised by [`SmtpCommandSend`].
-#[derive(Clone, Debug, Error)]
+/// The failure of [`smtp_command_send`].
+#[derive(Clone, Debug)]
 pub enum SmtpCommandSendError {
     /// The stream reached EOF before a complete reply arrived.
-    #[error("Reached unexpected EOF on SMTP stream")]
     Eof,
     /// The reply grew past the given limit before it completed.
-    #[error("SMTP reply exceeds {0} bytes")]
     TooLarge(usize),
     /// The reply could not be parsed as an SMTP response.
-    #[error("Parse SMTP response error: {0}")]
-    ParseResponse(String),
+    ParseResponse(SmtpResponseParseError),
+    /// The host failed a network request.
+    Net(NetError),
 }
 
-/// Successful step output emitted on [`SmtpCommandSend`] completion.
-#[derive(Debug)]
-pub struct SmtpCommandSendOk {
-    /// The parsed reply (possibly multi-line).
-    pub response: SmtpResponse<'static>,
+impl SmtpCommandSendError {
+    /// Turns the failure of a read into an SMTP one, EOF included.
+    pub(crate) fn read(err: NetError) -> Self {
+        match err {
+            NetError::Eof => Self::Eof,
+            err => Self::Net(err),
+        }
+    }
 }
 
-enum State {
-    Write,
-    Read,
-    Parse,
-}
-
-impl fmt::Display for State {
+impl fmt::Display for SmtpCommandSendError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Write => f.write_str("write command"),
-            Self::Read => f.write_str("read response"),
-            Self::Parse => f.write_str("parse response"),
+            Self::Eof => f.write_str("Reached unexpected EOF on SMTP stream"),
+            Self::TooLarge(n) => write!(f, "SMTP reply exceeds {n} bytes"),
+            Self::ParseResponse(_) => f.write_str("Malformed SMTP reply"),
+            Self::Net(_) => f.write_str("SMTP command failed"),
         }
     }
 }
 
-/// I/O-free coroutine sending one SMTP command and parsing its
-/// reply. `Cmd: Into<Vec<u8>>` is satisfied by every `Smtp*Command`
-/// struct in this crate.
-pub struct SmtpCommandSend<Cmd> {
-    bytes: Option<Vec<u8>>,
-    state: State,
-    wants_read: bool,
-    buf: Vec<u8>,
-    _cmd: PhantomData<Cmd>,
-}
-
-impl<Cmd: Into<Vec<u8>>> SmtpCommandSend<Cmd> {
-    /// Creates the coroutine, serialising `cmd` upfront.
-    pub fn new(cmd: Cmd) -> Self {
-        Self {
-            bytes: Some(cmd.into()),
-            state: State::Write,
-            wants_read: false,
-            buf: Vec::new(),
-            _cmd: PhantomData,
+impl Error for SmtpCommandSendError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::ParseResponse(err) => Some(err),
+            Self::Net(err) => Some(err),
+            _ => None,
         }
     }
 }
 
-impl<Cmd> SmtpCoroutine for SmtpCommandSend<Cmd> {
-    type Yield = SmtpYield;
-    type Return = Result<SmtpCommandSendOk, SmtpCommandSendError>;
+impl From<NetError> for SmtpCommandSendError {
+    fn from(err: NetError) -> Self {
+        Self::Net(err)
+    }
+}
 
-    fn resume(&mut self, mut arg: Option<&[u8]>) -> SmtpCoroutineState<Self::Yield, Self::Return> {
-        loop {
-            if mem::take(&mut self.wants_read) {
-                return SmtpCoroutineState::Yielded(SmtpYield::WantsRead);
+/// A failed command: which one, and how.
+///
+/// The error of every command with no failure of its own, and of the MAIL FROM
+/// and RCPT TO steps of a message send.
+#[derive(Clone, Debug)]
+pub struct SmtpCommandError {
+    /// The command as its failure names it (`MAIL FROM`): a label, not a key.
+    pub command: &'static str,
+    /// How the command failed.
+    pub failure: SmtpCommandFailure,
+}
+
+impl fmt::Display for SmtpCommandError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let command = self.command;
+
+        match &self.failure {
+            SmtpCommandFailure::Rejected { code, message } => {
+                write!(f, "SMTP {command} failed: rejected {code} {message}")
             }
-
-            match &mut self.state {
-                State::Write => {
-                    let bytes = self.bytes.take().expect("command bytes taken twice");
-                    self.state = State::Read;
-                    debug!("command sent, awaiting response");
-                    return SmtpCoroutineState::Yielded(SmtpYield::WantsWrite(bytes));
-                }
-                State::Read => match arg.take() {
-                    Some(&[]) => {
-                        return SmtpCoroutineState::Complete(Err(SmtpCommandSendError::Eof));
-                    }
-                    Some(data) => {
-                        trace!("read bytes: {}", escape_byte_string(data));
-                        self.buf.extend_from_slice(data);
-
-                        if self.buf.len() > SMTP_MAX_REPLY_LEN {
-                            let err = SmtpCommandSendError::TooLarge(SMTP_MAX_REPLY_LEN);
-                            return SmtpCoroutineState::Complete(Err(err));
-                        }
-
-                        if !SmtpResponse::is_complete(&self.buf) {
-                            self.wants_read = true;
-                            continue;
-                        }
-
-                        self.state = State::Parse;
-                        debug!("response complete, parsing");
-                    }
-                    None => {
-                        self.wants_read = true;
-                    }
-                },
-                State::Parse => {
-                    return match SmtpResponse::parse(&self.buf) {
-                        Ok(response) => {
-                            let response = response.into_static();
-                            let _ = mem::take(&mut self.buf);
-                            debug!("response parsed");
-                            trace!("{response:?}");
-                            SmtpCoroutineState::Complete(Ok(SmtpCommandSendOk { response }))
-                        }
-                        Err(errors) => {
-                            let reason = format_rich_errors(errors);
-                            let err = SmtpCommandSendError::ParseResponse(reason);
-                            SmtpCoroutineState::Complete(Err(err))
-                        }
-                    };
-                }
-            }
+            SmtpCommandFailure::Send(_) => write!(f, "SMTP {command} failed"),
         }
+    }
+}
+
+impl Error for SmtpCommandError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match &self.failure {
+            SmtpCommandFailure::Rejected { .. } => None,
+            SmtpCommandFailure::Send(err) => Some(err),
+        }
+    }
+}
+
+/// How a command fails.
+#[derive(Clone, Debug)]
+pub enum SmtpCommandFailure {
+    /// The server rejected the command.
+    Rejected {
+        /// The reply code.
+        code: u16,
+        /// The reply text.
+        message: String,
+    },
+    /// The underlying command exchange failed.
+    Send(SmtpCommandSendError),
+}
+
+/// Writes one SMTP command and parses its reply.
+///
+/// A command built in a `Vec` reaches the host without a copy, a borrowed one
+/// (`b"RSET\r\n"`) is copied once.
+pub fn smtp_command_send<'a, V: SmtpIo>(
+    io: Io<V>,
+    handle: Handle,
+    command: impl Into<Cow<'a, [u8]>>,
+) -> impl Future<Output = Result<SmtpResponse<'static>, SmtpCommandSendError>> {
+    command_send(io, handle, command.into())
+}
+
+/// The body of [`smtp_command_send`], one future for every command type.
+async fn command_send<V: SmtpIo>(
+    io: Io<V>,
+    handle: Handle,
+    command: Cow<'_, [u8]>,
+) -> Result<SmtpResponse<'static>, SmtpCommandSendError> {
+    io.write_owned(handle, command.into_owned()).await?;
+    reply_read(io, handle).await
+}
+
+/// The reply when its code is in `accepted`, the command's failure otherwise.
+pub(crate) fn smtp_command_reply(
+    command: &'static str,
+    reply: Result<SmtpResponse<'static>, SmtpCommandSendError>,
+    accepted: &[SmtpReplyCode],
+) -> Result<SmtpResponse<'static>, SmtpCommandError> {
+    let failed = |failure| SmtpCommandError { command, failure };
+
+    let reply = reply.map_err(|err| failed(SmtpCommandFailure::Send(err)))?;
+
+    if accepted.contains(&reply.code) {
+        return Ok(reply);
+    }
+
+    let code = reply.code.code();
+    let message = reply.message();
+    Err(failed(SmtpCommandFailure::Rejected { code, message }))
+}
+
+/// Reads and parses the reply of the command just sent.
+async fn reply_read<V: SmtpIo>(
+    io: Io<V>,
+    handle: Handle,
+) -> Result<SmtpResponse<'static>, SmtpCommandSendError> {
+    debug!("command sent, awaiting response");
+
+    let response = response_read(io, handle).await?;
+    debug!("response parsed");
+    trace!("{response:?}");
+
+    Ok(response)
+}
+
+/// Reads one reply in the host's buffer and parses it.
+///
+/// Consumes the first complete reply only, bounded by [`SMTP_MAX_REPLY_LEN`]:
+/// the bytes past it stay for the next reader, so a reply ends the same
+/// however the server's bytes are split. Each byte is traced and searched once.
+pub(crate) async fn response_read<V: SmtpIo>(
+    io: Io<V>,
+    handle: Handle,
+) -> Result<SmtpResponse<'static>, SmtpCommandSendError> {
+    let mut traced = 0;
+    let mut reply_end = ReplyEnd::default();
+
+    let read = io.read_until(handle, |mut view| {
+        let data = view.data();
+        let fresh = data.get(traced..).unwrap_or_default();
+        trace!("read bytes: {}", escape_byte_string(fresh));
+        traced = data.len();
+
+        let window = &data[..data.len().min(SMTP_MAX_REPLY_LEN)];
+
+        let Some(end) = reply_end.find(window) else {
+            if data.len() > SMTP_MAX_REPLY_LEN {
+                let err = SmtpCommandSendError::TooLarge(SMTP_MAX_REPLY_LEN);
+                return Some(Err(err));
+            }
+
+            return None;
+        };
+
+        view.consume(end);
+        debug!("response complete, parsing");
+
+        Some(match SmtpResponse::parse(&data[..end]) {
+            Ok(response) => Ok(response.into_static()),
+            Err(err) => Err(SmtpCommandSendError::ParseResponse(err)),
+        })
+    });
+
+    read.await.map_err(SmtpCommandSendError::read)?
+}
+
+/// The search for the end of the first reply, resumed across reads.
+///
+/// A reply ends at the first line whose fourth byte is a space, or that is the
+/// code alone (RFC 5321 §4.2.1). Resumed, a reply arriving in k reads costs
+/// its length, not k times it.
+#[derive(Debug, Default)]
+struct ReplyEnd {
+    /// Where the line being searched starts.
+    line: usize,
+    /// How far the search for that line's LF went.
+    searched: usize,
+}
+
+impl ReplyEnd {
+    /// The index past the first reply in `buf`, [`None`] while incomplete.
+    ///
+    /// `buf` starts with every byte of the previous call's.
+    fn find(&mut self, buf: &[u8]) -> Option<usize> {
+        while let Some(rel) = buf[self.searched..].iter().position(|&b| b == b'\n') {
+            let end = self.searched + rel + 1;
+            let line = &buf[self.line..end];
+
+            if matches!(line.get(3..), Some([b' ', ..] | [b'\r', b'\n'])) {
+                return Some(end);
+            }
+
+            self.line = end;
+            self.searched = end;
+        }
+
+        self.searched = buf.len();
+        None
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::send::*;
+    use alloc::vec::Vec;
 
+    use crate::send::ReplyEnd;
+
+    /// The end of the first reply, searched from the start of `buf`.
+    fn fresh_reply_end(buf: &[u8]) -> Option<usize> {
+        let mut start = 0;
+
+        while let Some(rel) = buf[start..].iter().position(|&b| b == b'\n') {
+            let end = start + rel + 1;
+            let line = &buf[start..end];
+
+            if matches!(line.get(3..), Some([b' ', ..] | [b'\r', b'\n'])) {
+                return Some(end);
+            }
+
+            start = end;
+        }
+
+        None
+    }
+
+    /// Seeded streams of reply-like bytes, cut into seeded reads.
     #[test]
-    fn endless_reply_returns_too_large() {
-        let mut send = SmtpCommandSend::new(b"NOOP\r\n".to_vec());
-        let line = [b"250-".as_slice(), &[b'x'; 1018], b"\r\n"].concat();
-
-        let SmtpCoroutineState::Yielded(SmtpYield::WantsWrite(_)) = send.resume(None) else {
-            panic!("expected WantsWrite");
+    fn a_resumed_search_matches_a_fresh_one_over_any_reads() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
         };
+        let mut bytes = Vec::new();
+        let mut found = 0;
 
-        let mut arg = None;
+        for _ in 0..20_000 {
+            bytes.clear();
 
-        let err = (0..100)
-            .find_map(|_| match send.resume(arg.take()) {
-                SmtpCoroutineState::Yielded(SmtpYield::WantsRead) => {
-                    arg = Some(line.as_slice());
-                    None
+            for _ in 0..next() % 40 {
+                let piece: &[u8] = match next() % 12 {
+                    0..=3 => b"250-continued\r\n",
+                    4 => b"250 last\r\n",
+                    5 => b"250\r\n",
+                    6 => b"25\r\n",
+                    7 => b"\n",
+                    8 => b"\r\n",
+                    9 => b"-",
+                    10 => b" ",
+                    _ => b"x",
+                };
+                bytes.extend_from_slice(piece);
+            }
+
+            let mut search = ReplyEnd::default();
+            let mut len = 0;
+
+            loop {
+                let rest = bytes.len() - len;
+                len += if rest == 0 {
+                    0
+                } else {
+                    1 + (next() as usize) % rest.min(24)
+                };
+
+                let resumed = search.find(&bytes[..len]);
+                assert_eq!(
+                    resumed,
+                    fresh_reply_end(&bytes[..len]),
+                    "{bytes:?} at {len}"
+                );
+
+                if resumed.is_some() {
+                    found += 1;
+                    break;
                 }
-                SmtpCoroutineState::Complete(Err(err)) => Some(err),
-                state => panic!("expected WantsRead or Complete(Err), got {state:?}"),
-            })
-            .expect("the reply never hit the limit");
 
-        assert!(matches!(
-            err,
-            SmtpCommandSendError::TooLarge(SMTP_MAX_REPLY_LEN)
-        ));
+                if len == bytes.len() {
+                    break;
+                }
+            }
+        }
+
+        assert!(found > 10_000, "only {found} streams held a reply");
     }
 }

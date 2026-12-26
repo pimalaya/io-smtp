@@ -1,7 +1,7 @@
-//! RFC 3463: Enhanced Mail System Status Codes.
+//! # RFC 3463: enhanced status codes
 //!
-//! The refined class.subject.detail codes some servers attach to
-//! their replies, plus the EHLO capability announcing them.
+//! The class.subject.detail codes some servers attach to their replies, and
+//! the capability announcing them.
 
 pub mod capability;
 pub mod enhanced_status_code;

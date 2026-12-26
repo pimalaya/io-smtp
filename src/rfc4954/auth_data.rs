@@ -1,78 +1,73 @@
-//! SMTP AUTH continuation data (RFC 4954 §4).
+//! # AUTH continuation data
+//!
+//! The base64 lines of an AUTH exchange (RFC 4954 §4): the client's data
+//! lines and the server's challenges.
+
+use core::{error::Error, fmt};
 
 use alloc::{boxed::Box, vec::Vec};
 
 use base64_codec::codec::Base64Codec;
 use secrecy::{ExposeSecret, SecretBox};
-use thiserror::Error;
 
-/// Errors that can occur while parsing auth data.
-#[derive(Debug, Error)]
+/// The failure of [`SmtpAuthData::parse`].
+#[derive(Debug)]
 pub enum SmtpAuthDataError {
     /// The input carries no terminating CRLF yet.
-    #[error("Parse SMTP auth data error: incomplete input")]
     Incomplete,
-    /// The payload holds a byte outside the base64 alphabet, or data after
-    /// its padding.
-    #[error("Parse SMTP auth data error: invalid base64")]
+    /// A byte outside the base64 alphabet, or data after the padding.
     Base64,
 }
 
-/// Errors that can occur while decoding a server challenge.
-#[derive(Clone, Debug, Error)]
-pub enum SmtpAuthChallengeError {
-    /// The payload holds a byte outside the base64 alphabet, or data after
-    /// its padding.
-    #[error("Parse SMTP auth challenge error: invalid base64")]
-    Base64,
-}
-
-/// Decodes the payload a server challenge carries.
-///
-/// The text of a 334 reply is the base64 of the SASL message the
-/// mechanism has to answer, empty when the mechanism expects no
-/// message. The same encoding carries the final server message when a
-/// server puts it in the 235 reply instead, as RFC 4954 section 4
-/// allows.
-///
-/// The payload decodes leniently: a missing padding, non-zero trailing
-/// bits and blanks are accepted.
-pub fn parse_challenge(text: &str) -> Result<Vec<u8>, SmtpAuthChallengeError> {
-    let mut decoded = Vec::new();
-
-    match Base64Codec::default().decode_vec(text.as_bytes(), &mut decoded) {
-        true => Ok(decoded),
-        false => Err(SmtpAuthChallengeError::Base64),
+impl fmt::Display for SmtpAuthDataError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Incomplete => f.write_str("Parse SMTP auth data error: incomplete input"),
+            Self::Base64 => f.write_str("Parse SMTP auth data error: invalid base64"),
+        }
     }
 }
 
-/// Data line used during SMTP AUTH exchange.
-///
-/// Holds the raw binary data, i.e., a `Vec<u8>`, *not* the BASE64
-/// string.
+impl Error for SmtpAuthDataError {}
+
+/// The failure of [`parse_challenge`].
+#[derive(Clone, Debug)]
+pub enum SmtpAuthChallengeError {
+    /// A byte outside the base64 alphabet, or data after the padding.
+    Base64,
+}
+
+impl fmt::Display for SmtpAuthChallengeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Base64 => f.write_str("Parse SMTP auth challenge error: invalid base64"),
+        }
+    }
+}
+
+impl Error for SmtpAuthChallengeError {}
+
+/// A client line of an AUTH exchange, holding the raw bytes, not the base64.
 #[derive(Debug)]
 pub enum SmtpAuthData {
-    /// Continue SASL authentication with response data.
+    /// The next response of the mechanism.
     Continue(SecretBox<[u8]>),
-    /// Cancel SASL authentication.
-    ///
-    /// The client sends a single `*` to cancel the authentication
-    /// exchange.
+    /// Cancels the exchange, a single `*` on the wire.
     Cancel,
 }
 
 impl SmtpAuthData {
-    /// Create a continuation response with the given data.
+    /// Builds a [`SmtpAuthData::Continue`].
     pub fn r#continue(data: impl Into<Box<[u8]>>) -> Self {
         Self::Continue(SecretBox::new(data.into()))
     }
 
-    /// Returns true if `buf` contains a complete auth data line.
+    /// Whether `buf` holds a whole line.
     pub fn is_complete(buf: &[u8]) -> bool {
         buf.ends_with(b"\r\n")
     }
 
-    /// Parse auth data from bytes.
+    /// Parses a line, its CRLF included.
     pub fn parse(input: &[u8]) -> Result<SmtpAuthData, SmtpAuthDataError> {
         if !input.ends_with(b"\r\n") {
             return Err(SmtpAuthDataError::Incomplete);
@@ -109,13 +104,25 @@ impl From<SmtpAuthData> for Vec<u8> {
     }
 }
 
+/// Decodes the payload of a 334 challenge, or of a final 235 (RFC 4954 §4).
+///
+/// Empty when the mechanism expects no message. Decodes leniently: missing
+/// padding, non-zero trailing bits and blanks pass.
+pub fn parse_challenge(text: &str) -> Result<Vec<u8>, SmtpAuthChallengeError> {
+    let mut decoded = Vec::new();
+
+    match Base64Codec::default().decode_vec(text.as_bytes(), &mut decoded) {
+        true => Ok(decoded),
+        false => Err(SmtpAuthChallengeError::Base64),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use alloc::vec::Vec;
 
-    use secrecy::ExposeSecret;
-
     use crate::rfc4954::auth_data::*;
+    use secrecy::ExposeSecret;
 
     #[test]
     fn challenge_decodes_leniently() {
@@ -143,6 +150,20 @@ mod tests {
         assert!(matches!(
             SmtpAuthData::parse(&cancel),
             Ok(SmtpAuthData::Cancel)
+        ));
+    }
+
+    #[test]
+    fn data_without_its_line_end_or_not_base64_is_refused() {
+        assert!(!SmtpAuthData::is_complete(b"AGFs"));
+        assert!(SmtpAuthData::is_complete(b"AGFs\r\n"));
+        assert!(matches!(
+            SmtpAuthData::parse(b"AGFs"),
+            Err(SmtpAuthDataError::Incomplete)
+        ));
+        assert!(matches!(
+            SmtpAuthData::parse(b"!!\r\n"),
+            Err(SmtpAuthDataError::Base64)
         ));
     }
 }

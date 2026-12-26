@@ -1,46 +1,48 @@
-//! DSN ESMTP parameter constructors for MAIL FROM and RCPT TO.
+//! # DSN parameters
+//!
+//! The DSN parameters of MAIL FROM (`RET`, `ENVID`) and RCPT TO (`NOTIFY`,
+//! `ORCPT`), values xtext-encoded.
 //!
 //! # Example
 //!
-//! ```rust,ignore
+//! The parameters of MAIL FROM and RCPT TO, as `smtp_mail`, `smtp_rcpt` and
+//! the options of `smtp_message_send` take them:
+//!
+//! ```
 //! use io_smtp::{
 //!     rfc3461::parameter::{SmtpDsnNotify, SmtpDsnRet},
-//!     rfc5321::{mail::SmtpMail, rcpt::SmtpRcpt, types::parameter::SmtpParameter},
+//!     rfc5321::parameter::SmtpParameter,
 //! };
 //!
-//! // NOTE: MAIL FROM with RET=HDRS and ENVID
-//! let envid = SmtpParameter::envid("abc123")?;
-//! let params = vec![SmtpDsnRet::Hdrs.into_parameter(), envid];
-//! let coroutine = SmtpMail::new(reverse_path, params);
+//! let ret = SmtpDsnRet::Hdrs.into_parameter();
+//! let envid = SmtpParameter::envid("abc 123").unwrap();
+//! assert_eq!(ret.to_string(), "RET=HDRS");
+//! assert_eq!(envid.to_string(), "ENVID=abc+20123");
 //!
-//! // NOTE: RCPT TO with NOTIFY=SUCCESS,FAILURE
-//! let params = vec![(SmtpDsnNotify::SUCCESS | SmtpDsnNotify::FAILURE).into_parameter()];
-//! let coroutine = SmtpRcpt::new(forward_path, params);
+//! let notify = SmtpDsnNotify::SUCCESS | SmtpDsnNotify::FAILURE;
+//! let notify = notify.into_parameter();
+//! assert_eq!(notify.to_string(), "NOTIFY=SUCCESS,FAILURE");
 //! ```
 
 use core::ops::BitOr;
 
 use alloc::{borrow::Cow, string::String, vec::Vec};
 
-use crate::rfc5321::{SmtpParameter, SmtpSyntaxError};
+use crate::rfc5321::{parameter::SmtpParameter, syntax_error::SmtpSyntaxError};
 
-/// The value of the `RET` ESMTP parameter on `MAIL FROM`.
+/// How much of the message a DSN returns, the `RET` parameter of MAIL FROM.
 ///
-/// Controls how much of the original message is included in a DSN.
-///
-/// # Reference
-///
-/// RFC 3461 §4.3
+/// Refs: <https://datatracker.ietf.org/doc/html/rfc3461#section-4.3>
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SmtpDsnRet {
-    /// Include the full original message in any DSN.
+    /// The whole message.
     Full,
-    /// Include only the headers of the original message in any DSN.
+    /// Its headers only.
     Hdrs,
 }
 
 impl SmtpDsnRet {
-    /// Build the `RET=FULL` or `RET=HDRS` [`SmtpParameter`] for `MAIL FROM`.
+    /// The `RET=FULL` or `RET=HDRS` parameter.
     pub fn into_parameter(self) -> SmtpParameter<'static> {
         let value = match self {
             Self::Full => "FULL",
@@ -53,55 +55,25 @@ impl SmtpDsnRet {
     }
 }
 
-/// DSN parameter constructors for `MAIL FROM` and `RCPT TO`
-/// (RFC 3461).
-impl SmtpParameter<'static> {
-    /// Build the `ENVID=<id>` parameter for `MAIL FROM`.
-    ///
-    /// The envelope identifier is an opaque string chosen by the
-    /// sender that uniquely identifies this mail transaction. It is
-    /// included in any DSN generated for the message.
-    ///
-    /// The identifier is given as is and sent xtext-encoded. It must
-    /// hold printable US-ASCII characters only, and at least one.
-    ///
-    /// # Reference
-    ///
-    /// RFC 3461 §4.4
-    pub fn envid(id: impl AsRef<str>) -> Result<SmtpParameter<'static>, SmtpSyntaxError> {
-        let mut value = String::new();
-        xtext(id.as_ref(), &mut value)?;
-
-        Ok(SmtpParameter {
-            keyword: Cow::Borrowed("ENVID"),
-            value: Some(Cow::Owned(value)),
-        })
-    }
-}
-
-/// The `NOTIFY` conditions for a single `RCPT TO`.
+/// The conditions of a DSN, the `NOTIFY` parameter of RCPT TO.
 ///
-/// Flags may be combined (e.g. `SmtpDsnNotify::SUCCESS |
-/// SmtpDsnNotify::FAILURE`), except that `NEVER` must not be combined
-/// with any other value.
+/// Flags combine (`SUCCESS | FAILURE`), but `NEVER` stands alone.
 ///
-/// # Reference
-///
-/// RFC 3461 §4.1
+/// Refs: <https://datatracker.ietf.org/doc/html/rfc3461#section-4.1>
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SmtpDsnNotify(u8);
 
 impl SmtpDsnNotify {
-    /// Never send a DSN for this recipient.
+    /// No DSN for this recipient.
     pub const NEVER: Self = Self(0);
-    /// Send a DSN on successful delivery.
+    /// A DSN on delivery.
     pub const SUCCESS: Self = Self(1);
-    /// Send a DSN on delivery failure.
+    /// A DSN on failure.
     pub const FAILURE: Self = Self(2);
-    /// Send a DSN if delivery is delayed.
+    /// A DSN on delay.
     pub const DELAY: Self = Self(4);
 
-    /// Combine two notify flags.
+    /// Combines two flags.
     #[must_use]
     pub const fn or(self, other: Self) -> Self {
         Self(self.0 | other.0)
@@ -112,13 +84,12 @@ impl SmtpDsnNotify {
         self.0 == 0
     }
 
-    /// Whether every condition of `other` is set, `NEVER` never being
-    /// contained.
+    /// Whether every condition of `other` is set; `NEVER` is never contained.
     pub const fn contains(self, other: Self) -> bool {
         other.0 != 0 && self.0 & other.0 == other.0
     }
 
-    /// Build the `NOTIFY=...` [`SmtpParameter`] for `RCPT TO`.
+    /// The `NOTIFY=...` parameter.
     pub fn into_parameter(self) -> SmtpParameter<'static> {
         let value = if self.0 == 0 {
             Cow::Borrowed("NEVER")
@@ -149,20 +120,28 @@ impl BitOr for SmtpDsnNotify {
     }
 }
 
-/// Original recipient parameter constructor for `RCPT TO`
-/// (RFC 3461).
+/// The DSN parameters, given as is and sent xtext-encoded.
+///
+/// A value holds printable US-ASCII only, at least one character.
 impl SmtpParameter<'static> {
-    /// Build the `ORCPT=rfc822;<address>` parameter for `RCPT TO`.
+    /// The `ENVID` parameter of MAIL FROM, an opaque id the DSN carries back.
     ///
-    /// Specifies the original recipient address, before any aliasing
-    /// or forwarding, so that DSNs can reference it.
+    /// Refs: <https://datatracker.ietf.org/doc/html/rfc3461#section-4.4>
+    pub fn envid(id: impl AsRef<str>) -> Result<SmtpParameter<'static>, SmtpSyntaxError> {
+        let mut value = String::new();
+        xtext(id.as_ref(), &mut value)?;
+
+        Ok(SmtpParameter {
+            keyword: Cow::Borrowed("ENVID"),
+            value: Some(Cow::Owned(value)),
+        })
+    }
+
+    /// The `ORCPT=rfc822;<address>` parameter of RCPT TO.
     ///
-    /// The address is given as is and sent xtext-encoded. It must
-    /// hold printable US-ASCII characters only, and at least one.
+    /// The recipient before any aliasing or forwarding.
     ///
-    /// # Reference
-    ///
-    /// RFC 3461 §4.2
+    /// Refs: <https://datatracker.ietf.org/doc/html/rfc3461#section-4.2>
     pub fn orcpt_rfc822(
         address: impl AsRef<str>,
     ) -> Result<SmtpParameter<'static>, SmtpSyntaxError> {
@@ -176,10 +155,11 @@ impl SmtpParameter<'static> {
     }
 }
 
-/// Decodes an xtext string (RFC 3461 section 4), as found in the `ENVID`
-/// and `ORCPT` parameters, or `None` when it is not valid xtext or does
-/// not decode to UTF-8.
-pub fn xtext_decode(s: &str) -> Option<String> {
+/// Decodes an `ENVID` or `ORCPT` value, [`None`] if neither xtext nor UTF-8,
+/// or holding a control character, which would start a line of its own in
+/// the notification or the header the value is written to.
+#[cfg(any(feature = "server", test))]
+pub(crate) fn xtext_decode(s: &str) -> Option<String> {
     let hex = |b: u8| match b {
         b'0'..=b'9' => Some(b - b'0'),
         b'A'..=b'F' => Some(b - b'A' + 10),
@@ -207,7 +187,8 @@ pub fn xtext_decode(s: &str) -> Option<String> {
         }
     }
 
-    String::from_utf8(out).ok()
+    let decoded = String::from_utf8(out).ok()?;
+    (!decoded.contains(char::is_control)).then_some(decoded)
 }
 
 /// Appends the xtext encoding of a printable US-ASCII string.
@@ -247,9 +228,25 @@ mod tests {
     use alloc::string::ToString;
 
     use crate::{
-        rfc3461::parameter::xtext_decode,
-        rfc5321::{SmtpParameter, SmtpSyntaxError},
+        rfc3461::parameter::{SmtpDsnNotify, SmtpDsnRet, xtext_decode},
+        rfc5321::{parameter::SmtpParameter, syntax_error::SmtpSyntaxError},
     };
+
+    /// DSN parameters print as RFC 3461 spells them.
+    #[test]
+    fn dsn_parameters_print_as_rfc3461_spells_them() {
+        assert_eq!(SmtpDsnRet::Full.into_parameter().to_string(), "RET=FULL");
+        assert_eq!(
+            SmtpDsnNotify::NEVER.into_parameter().to_string(),
+            "NOTIFY=NEVER"
+        );
+        let all = SmtpDsnNotify::DELAY.or(SmtpDsnNotify::SUCCESS);
+        assert_eq!(
+            all.or(SmtpDsnNotify::FAILURE).into_parameter().to_string(),
+            "NOTIFY=SUCCESS,FAILURE,DELAY"
+        );
+        assert!(all.contains(SmtpDsnNotify::DELAY) && !all.contains(SmtpDsnNotify::FAILURE));
+    }
 
     #[test]
     fn envid_is_xtext_encoded() {
@@ -274,6 +271,10 @@ mod tests {
     fn xtext_is_decoded() {
         assert_eq!(xtext_decode("a+2Bb+3Dc+20d").as_deref(), Some("a+b=c d"));
         assert_eq!(xtext_decode("QQ314159").as_deref(), Some("QQ314159"));
+
+        for s in ["a+0D+0ABcc:+20b@x", "a+0Ab", "a+00", "a+7F", "a+C2+85"] {
+            assert_eq!(xtext_decode(s), None, "{s:?}");
+        }
 
         for s in ["a+2", "a+2b", "a=b", "a b", "+C3+28"] {
             assert_eq!(xtext_decode(s), None, "{s:?}");

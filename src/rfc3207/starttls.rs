@@ -1,6 +1,7 @@
-//! SMTP STARTTLS coroutine; returns any bytes received past the
-//! `220` reply. RFC 3207 §6 forbids trailing bytes, so a non-empty
-//! return value is a STARTTLS-injection signal: refuse the upgrade.
+//! # STARTTLS
+//!
+//! The STARTTLS coroutine. RFC 3207 §4 forbids bytes past the 220 reply, so
+//! any of them fails it with [`SmtpStartTlsError::Injection`]: no upgrade.
 //!
 //! # Example
 //!
@@ -8,360 +9,139 @@
 //! use std::{
 //!     io::{Read, Write},
 //!     net::TcpStream,
+//!     pin::pin,
 //! };
 //!
 //! use io_smtp::{
-//!     coroutine::{SmtpCoroutine, SmtpCoroutineState, SmtpYield},
-//!     rfc3207::starttls::SmtpStartTls,
+//!     coroutine::{Smtp, SmtpOutput, SmtpYield},
+//!     rfc3207::starttls::smtp_start_tls,
 //! };
+//! use io_free::{
+//!     buffer::{Handle, ReadBuffer},
+//!     io::Io,
+//!     pump::{Pump, PumpState},
+//! };
+//! use io_net::{NetAnswer, NetOutput, NetYield};
 //!
 //! // Ready stream needed (TCP-connected, plain SMTP, greeting + EHLO done)
 //! let mut stream = TcpStream::connect("localhost:25").unwrap();
 //!
-//! let mut buf = [0u8; 4096];
+//! let coroutine = pin!(smtp_start_tls(Io::<Smtp>::new(), Handle(0)));
+//! let buffer = ReadBuffer::new(4096, 128 * 1024);
+//! let mut pump = Pump::<Smtp, _, _>::new(coroutine, buffer);
 //!
-//! let mut coroutine = SmtpStartTls::new();
-//! let mut arg = None;
-//!
-//! let remaining = loop {
-//!     match coroutine.resume(arg.take()) {
-//!         SmtpCoroutineState::Yielded(SmtpYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
+//! let output = loop {
+//!     match pump.resume() {
+//!         PumpState::Yielded { request: ask, mut answer } => {
+//!             match ask {
+//!                 SmtpYield::Net(NetYield::Write(params)) => {
+//!                     stream.write_all(&params.bytes).unwrap();
+//!                     answer.reply(SmtpOutput::Net(NetOutput::Write(Ok(()))));
+//!                 }
+//!                 SmtpYield::Net(NetYield::Read(params)) => {
+//!                     let spare = answer.spare(params.handle).unwrap();
+//!                     let n = stream.read(spare).unwrap();
+//!                     answer.filled(params.handle, n);
+//!                 }
+//!                 _ => unreachable!("STARTTLS only reads and writes"),
+//!             }
 //!         }
-//!         SmtpCoroutineState::Yielded(SmtpYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         SmtpCoroutineState::Complete(Ok(remaining)) => break remaining,
-//!         SmtpCoroutineState::Complete(Err(err)) => panic!("{err}"),
+//!         PumpState::Complete(output) => break output,
 //!     }
 //! };
 //!
-//! assert!(remaining.is_empty(), "STARTTLS-injection: refuse the upgrade");
+//! // An error, injection included, refuses the upgrade.
+//! output.unwrap();
 //! // Now upgrade `stream` to TLS before sending further SMTP commands.
 //! ```
 
-use core::{fmt, mem};
+use core::{error::Error, fmt};
 
-use alloc::{string::String, vec::Vec};
+use alloc::string::String;
 
-use log::{debug, trace};
-use thiserror::Error;
+use io_free::{buffer::Handle, io::Io};
+use io_net::NetAsk;
+use log::debug;
 
 use crate::{
-    coroutine::*,
-    rfc5321::{SmtpReplyCode, SmtpResponse},
-    send::*,
-    utils::{escape_byte_string, parsers::format_rich_errors},
+    coroutine::SmtpIo,
+    rfc5321::reply_code::SmtpReplyCode,
+    send::{SmtpCommandSendError, response_read},
 };
 
-/// The STARTTLS command (RFC 3207).
-pub struct SmtpStartTlsCommand;
-
-impl From<SmtpStartTlsCommand> for Vec<u8> {
-    fn from(_: SmtpStartTlsCommand) -> Vec<u8> {
-        b"STARTTLS\r\n".to_vec()
-    }
-}
-
-/// Failure causes during the SMTP STARTTLS handshake.
-#[derive(Clone, Debug, Error)]
+/// The failure of [`smtp_start_tls`].
+#[derive(Clone, Debug)]
 pub enum SmtpStartTlsError {
     /// The server rejected the STARTTLS command.
-    #[error("SMTP STARTTLS failed: rejected {code} {message}")]
     Rejected {
         /// The reply code.
         code: u16,
         /// The reply text.
         message: String,
     },
+    /// The server sent bytes past its 220 reply.
+    ///
+    /// An attacker injected plaintext the stream would read as if sent over
+    /// TLS (RFC 3207 §4). The bytes stay unread: neither upgrade the stream
+    /// nor read that buffer once upgraded.
+    Injection,
     /// The underlying command exchange failed.
-    #[error("SMTP STARTTLS failed: {0}")]
-    Send(#[from] SmtpCommandSendError),
+    Send(SmtpCommandSendError),
 }
 
-/// I/O-free SMTP STARTTLS coroutine.
-pub struct SmtpStartTls {
-    state: State,
-    wants_write: Option<Vec<u8>>,
-    wants_read: bool,
-    buf: Vec<u8>,
-    trailing: Vec<u8>,
-}
-
-impl SmtpStartTls {
-    /// Creates the coroutine.
-    pub fn new() -> Self {
-        Self {
-            state: State::Read,
-            wants_write: Some(SmtpStartTlsCommand.into()),
-            wants_read: false,
-            buf: Vec::new(),
-            trailing: Vec::new(),
-        }
-    }
-}
-
-impl Default for SmtpStartTls {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-// NOTE: the exchange owns its read loop rather than delegating to
-// SmtpCommandSend, which consumes everything it read: the bytes past the
-// reply are the whole point here, and they have to survive parsing.
-impl SmtpCoroutine for SmtpStartTls {
-    type Yield = SmtpYield;
-    type Return = Result<Vec<u8>, SmtpStartTlsError>;
-
-    fn resume(&mut self, mut arg: Option<&[u8]>) -> SmtpCoroutineState<Self::Yield, Self::Return> {
-        loop {
-            if let Some(bytes) = self.wants_write.take() {
-                self.state = State::Read;
-                debug!("starttls sent, awaiting response");
-                return SmtpCoroutineState::Yielded(SmtpYield::WantsWrite(bytes));
-            }
-
-            if mem::take(&mut self.wants_read) {
-                return SmtpCoroutineState::Yielded(SmtpYield::WantsRead);
-            }
-
-            match &mut self.state {
-                State::Read => match arg.take() {
-                    Some(&[]) => {
-                        let err = SmtpStartTlsError::Send(SmtpCommandSendError::Eof);
-                        return SmtpCoroutineState::Complete(Err(err));
-                    }
-                    Some(data) => {
-                        trace!("read bytes: {}", escape_byte_string(data));
-                        self.buf.extend_from_slice(data);
-
-                        if self.buf.len() > SMTP_MAX_REPLY_LEN {
-                            let err = SmtpStartTlsError::Send(SmtpCommandSendError::TooLarge(
-                                SMTP_MAX_REPLY_LEN,
-                            ));
-                            return SmtpCoroutineState::Complete(Err(err));
-                        }
-
-                        let Some(end) = reply_end(&self.buf) else {
-                            self.wants_read = true;
-                            continue;
-                        };
-
-                        self.trailing = self.buf.split_off(end);
-                        self.state = State::Parse;
-                        debug!("starttls response complete, parsing");
-                    }
-                    None => {
-                        self.wants_read = true;
-                    }
-                },
-                State::Parse => {
-                    return match SmtpResponse::parse(&self.buf) {
-                        Ok(response) if response.code == SmtpReplyCode::SERVICE_READY => {
-                            debug!("starttls accepted, ready to upgrade");
-                            SmtpCoroutineState::Complete(Ok(mem::take(&mut self.trailing)))
-                        }
-                        Ok(response) => {
-                            let code = response.code.code();
-                            let message = response.message();
-                            let err = SmtpStartTlsError::Rejected { code, message };
-                            SmtpCoroutineState::Complete(Err(err))
-                        }
-                        Err(errors) => {
-                            let reason = format_rich_errors(errors);
-                            let err = SmtpCommandSendError::ParseResponse(reason);
-                            SmtpCoroutineState::Complete(Err(SmtpStartTlsError::Send(err)))
-                        }
-                    };
-                }
-            }
-        }
-    }
-}
-
-/// Finds where the first complete reply ends in `buf`.
-///
-/// A reply ends at the first line whose fourth byte is a space, or that is
-/// the code alone (RFC 5321 §4.2.1); a hyphen continues it. Returns the
-/// index just past that line's CRLF, or [`None`] while the reply is still
-/// incomplete. Anything past that index arrived early and, for STARTTLS,
-/// arrived from an attacker.
-fn reply_end(buf: &[u8]) -> Option<usize> {
-    let mut start = 0;
-
-    while let Some(rel) = buf[start..].iter().position(|&b| b == b'\n') {
-        let end = start + rel + 1;
-        let line = &buf[start..end];
-
-        if matches!(line.get(3..), Some([b' ', ..] | [b'\r', b'\n'])) {
-            return Some(end);
-        }
-
-        start = end;
-    }
-
-    None
-}
-
-enum State {
-    Read,
-    Parse,
-}
-
-impl fmt::Display for State {
+impl fmt::Display for SmtpStartTlsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Read => f.write_str("read starttls response"),
-            Self::Parse => f.write_str("parse starttls response"),
+            Self::Rejected { code, message } => {
+                write!(f, "SMTP STARTTLS failed: rejected {code} {message}")
+            }
+            Self::Injection => f.write_str(
+                "SMTP STARTTLS failed: bytes past the 220 reply, refusing the TLS upgrade",
+            ),
+            Self::Send(_) => f.write_str("SMTP STARTTLS failed"),
         }
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use alloc::vec::Vec;
-
-    use crate::{rfc3207::starttls::*, send::SmtpCommandSendError};
-
-    #[test]
-    fn success_returns_empty_remaining() {
-        let mut starttls = SmtpStartTls::new();
-
-        let bytes = expect_wants_write(&mut starttls, None);
-        assert_eq!(bytes, b"STARTTLS\r\n");
-
-        expect_wants_read(&mut starttls);
-        let remaining = expect_complete_ok(&mut starttls, b"220 ready\r\n");
-        assert!(remaining.is_empty());
-    }
-
-    #[test]
-    fn multi_line_success_returns_empty_remaining() {
-        let mut starttls = SmtpStartTls::new();
-        let _ = expect_wants_write(&mut starttls, None);
-        expect_wants_read(&mut starttls);
-
-        let reply = b"220-server.example.com\r\n220 ready\r\n";
-        let remaining = expect_complete_ok(&mut starttls, reply);
-        assert!(remaining.is_empty());
-    }
-
-    #[test]
-    fn bare_code_success_returns_remaining() {
-        let mut starttls = SmtpStartTls::new();
-        let _ = expect_wants_write(&mut starttls, None);
-        expect_wants_read(&mut starttls);
-
-        let remaining = expect_complete_ok(&mut starttls, b"220\r\nRSET\r\n");
-        assert_eq!(remaining, b"RSET\r\n");
-    }
-
-    #[test]
-    fn bytes_past_the_reply_are_returned_verbatim() {
-        let mut starttls = SmtpStartTls::new();
-        let _ = expect_wants_write(&mut starttls, None);
-        expect_wants_read(&mut starttls);
-
-        // NOTE: the injected command rides in the same TCP segment as
-        // the 220 reply, so the server would replay it inside the TLS
-        // session; the caller must refuse the upgrade.
-        let remaining = expect_complete_ok(&mut starttls, b"220 ready\r\nRSET\r\n");
-        assert_eq!(remaining, b"RSET\r\n");
-    }
-
-    #[test]
-    fn endless_reply_returns_too_large() {
-        let mut starttls = SmtpStartTls::new();
-        let _ = expect_wants_write(&mut starttls, None);
-        let line = [b"220-".as_slice(), &[b'x'; 1018], b"\r\n"].concat();
-        let mut arg = None;
-
-        let err = (0..100)
-            .find_map(|_| match starttls.resume(arg.take()) {
-                SmtpCoroutineState::Yielded(SmtpYield::WantsRead) => {
-                    arg = Some(line.as_slice());
-                    None
-                }
-                SmtpCoroutineState::Complete(Err(err)) => Some(err),
-                state => panic!("expected WantsRead or Complete(Err), got {state:?}"),
-            })
-            .expect("the reply never hit the limit");
-
-        assert!(matches!(
-            err,
-            SmtpStartTlsError::Send(SmtpCommandSendError::TooLarge(SMTP_MAX_REPLY_LEN))
-        ));
-    }
-
-    #[test]
-    fn partial_reply_re_yields_read() {
-        let mut starttls = SmtpStartTls::new();
-        let _ = expect_wants_write(&mut starttls, None);
-        expect_wants_read(&mut starttls);
-
-        match starttls.resume(Some(b"220 rea")) {
-            SmtpCoroutineState::Yielded(SmtpYield::WantsRead) => {}
-            state => panic!("expected WantsRead, got {state:?}"),
-        }
-
-        let remaining = expect_complete_ok(&mut starttls, b"dy\r\n");
-        assert!(remaining.is_empty());
-    }
-
-    #[test]
-    fn rejected_returns_rejected_error() {
-        let mut starttls = SmtpStartTls::new();
-        let _ = expect_wants_write(&mut starttls, None);
-        expect_wants_read(&mut starttls);
-
-        let err = expect_complete_err(&mut starttls, b"454 TLS not available\r\n");
-        let SmtpStartTlsError::Rejected { code, message } = err else {
-            panic!("expected SmtpStartTlsError::Rejected, got {err:?}");
-        };
-        assert_eq!(code, 454);
-        assert_eq!(message, "TLS not available");
-    }
-
-    #[test]
-    fn eof_returns_eof_error() {
-        let mut starttls = SmtpStartTls::new();
-        let _ = expect_wants_write(&mut starttls, None);
-        expect_wants_read(&mut starttls);
-
-        let err = expect_complete_err(&mut starttls, b"");
-        assert!(matches!(
-            err,
-            SmtpStartTlsError::Send(SmtpCommandSendError::Eof)
-        ));
-    }
-
-    fn expect_wants_write(cor: &mut SmtpStartTls, arg: Option<&[u8]>) -> Vec<u8> {
-        match cor.resume(arg) {
-            SmtpCoroutineState::Yielded(SmtpYield::WantsWrite(bytes)) => bytes,
-            state => panic!("expected WantsWrite, got {state:?}"),
+impl Error for SmtpStartTlsError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Send(err) => Some(err),
+            _ => None,
         }
     }
+}
 
-    fn expect_wants_read(cor: &mut SmtpStartTls) {
-        match cor.resume(None) {
-            SmtpCoroutineState::Yielded(SmtpYield::WantsRead) => {}
-            state => panic!("expected WantsRead, got {state:?}"),
-        }
+impl From<SmtpCommandSendError> for SmtpStartTlsError {
+    fn from(err: SmtpCommandSendError) -> Self {
+        Self::Send(err)
+    }
+}
+
+/// Sends `STARTTLS` and reads its 220 reply.
+///
+/// A rejection comes first, then [`SmtpStartTlsError::Injection`] for bytes
+/// past the reply: the refusal is the coroutine's own, so no caller can
+/// upgrade past them by ignoring a count.
+pub async fn smtp_start_tls<V: SmtpIo>(io: Io<V>, handle: Handle) -> Result<(), SmtpStartTlsError> {
+    io.write(handle, &[b"STARTTLS\r\n"])
+        .await
+        .map_err(SmtpCommandSendError::from)?;
+    debug!("starttls sent, awaiting response");
+
+    let response = response_read(io, handle).await?;
+
+    if response.code != SmtpReplyCode::SERVICE_READY {
+        let code = response.code.code();
+        let message = response.message();
+        return Err(SmtpStartTlsError::Rejected { code, message });
     }
 
-    fn expect_complete_ok(cor: &mut SmtpStartTls, reply: &[u8]) -> Vec<u8> {
-        match cor.resume(Some(reply)) {
-            SmtpCoroutineState::Complete(Ok(remaining)) => remaining,
-            state => panic!("expected Complete(Ok), got {state:?}"),
-        }
+    if io.peek(handle, |view| !view.data().is_empty()).await {
+        debug!("starttls reply followed by unread bytes, refusing the upgrade");
+        return Err(SmtpStartTlsError::Injection);
     }
 
-    fn expect_complete_err(cor: &mut SmtpStartTls, reply: &[u8]) -> SmtpStartTlsError {
-        match cor.resume(Some(reply)) {
-            SmtpCoroutineState::Complete(Err(err)) => err,
-            state => panic!("expected Complete(Err), got {state:?}"),
-        }
-    }
+    debug!("starttls accepted, ready to upgrade");
+    Ok(())
 }

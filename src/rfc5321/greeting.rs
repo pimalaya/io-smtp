@@ -1,325 +1,301 @@
-//! SMTP greeting coroutine; reads the initial `220 <domain> …`
-//! banner sent right after the transport handshake.
+//! # SMTP greeting (RFC 5321 §4.2)
 //!
-//! # Example
+//! Reads the `220` banner the server sends right after the transport
+//! handshake into a [`SmtpGreeting`].
+//!
+//! ## Example
 //!
 //! ```rust,no_run
-//! use std::{
-//!     io::{Read, Write},
-//!     net::TcpStream,
-//! };
+//! use std::{io::Read, net::TcpStream, pin::pin};
 //!
 //! use io_smtp::{
-//!     coroutine::{SmtpCoroutine, SmtpCoroutineState, SmtpYield},
-//!     rfc5321::greeting::SmtpGreetingGet,
+//!     coroutine::{Smtp, SmtpYield},
+//!     rfc5321::greeting::smtp_greeting_get,
 //! };
+//! use io_free::{
+//!     buffer::{Handle, ReadBuffer},
+//!     io::Io,
+//!     pump::{Pump, PumpState},
+//! };
+//! use io_net::{NetAnswer, NetYield};
 //!
-//! // Ready stream needed (TCP-connected, TLS-negociated if implicit)
+//! // A connected stream, TLS done if implicit
 //! let mut stream = TcpStream::connect("localhost:25").unwrap();
 //!
-//! let mut buf = [0u8; 4096];
+//! let coroutine = pin!(smtp_greeting_get(Io::<Smtp>::new(), Handle(0)));
+//! let buffer = ReadBuffer::new(4096, 128 * 1024);
+//! let mut pump = Pump::<Smtp, _, _>::new(coroutine, buffer);
 //!
-//! let mut coroutine = SmtpGreetingGet::new();
-//! let mut arg = None;
-//!
-//! let greeting = loop {
-//!     match coroutine.resume(arg.take()) {
-//!         SmtpCoroutineState::Yielded(SmtpYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
+//! let output = loop {
+//!     match pump.resume() {
+//!         PumpState::Yielded { request: ask, mut answer } => {
+//!             match ask {
+//!                 SmtpYield::Net(NetYield::Read(params)) => {
+//!                     let spare = answer.spare(params.handle).unwrap();
+//!                     let n = stream.read(spare).unwrap();
+//!                     answer.filled(params.handle, n);
+//!                 }
+//!                 _ => unreachable!("the greeting only reads"),
+//!             }
 //!         }
-//!         SmtpCoroutineState::Yielded(SmtpYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         SmtpCoroutineState::Complete(Ok(greeting)) => break greeting,
-//!         SmtpCoroutineState::Complete(Err(err)) => panic!("{err}"),
+//!         PumpState::Complete(output) => break output,
 //!     }
 //! };
 //!
+//! let greeting = output.unwrap();
 //! println!("{greeting:?}");
 //! ```
 
-use core::{fmt, mem};
+use core::{error::Error, fmt};
 
-use alloc::{string::String, vec::Vec};
+use alloc::{borrow::Cow, string::String};
 
 use bounded_static::IntoBoundedStatic;
+use bounded_static_derive::ToStatic;
+use io_free::{buffer::Handle, io::Io};
 use log::{debug, trace};
-use thiserror::Error;
 
 use crate::{
-    coroutine::*,
-    rfc5321::{SmtpGreeting, SmtpReplyCode, SmtpResponse},
-    send::SMTP_MAX_REPLY_LEN,
-    utils::{escape_byte_string, parsers::format_rich_errors},
+    coroutine::SmtpIo,
+    rfc5321::{reply_code::SmtpReplyCode, response::SmtpResponse, text::SmtpText},
+    send::{SmtpCommandSendError, response_read},
 };
 
-/// Failure causes while reading the SMTP greeting.
-#[derive(Clone, Debug, Error)]
+/// The failure of [`smtp_greeting_get`].
+#[derive(Clone, Debug)]
 pub enum SmtpGreetingGetError {
-    /// The stream reached EOF before a complete greeting arrived.
-    #[error("SMTP greeting failed: reached unexpected EOF on stream")]
-    Eof,
-    /// The greeting grew past the given limit before it completed.
-    #[error("SMTP greeting failed: greeting exceeds {0} bytes")]
-    TooLarge(usize),
     /// The server answered with another code than 220.
-    #[error("SMTP greeting failed: rejected {code} {message}")]
     Rejected {
         /// The reply code.
         code: u16,
         /// The reply text, every line joined by a space.
         message: String,
     },
-    /// The banner could not be parsed as an SMTP reply.
-    #[error("SMTP greeting failed: parse error: {0}")]
-    ParseResponse(String),
+    /// The greeting could not be read.
+    Send(SmtpCommandSendError),
 }
 
-/// I/O-free SMTP greeting-read coroutine.
-pub struct SmtpGreetingGet {
-    state: State,
-    wants_read: bool,
-    buf: Vec<u8>,
-}
-
-impl SmtpGreetingGet {
-    /// Creates the coroutine.
-    pub fn new() -> Self {
-        Self {
-            state: State::Read,
-            wants_read: false,
-            buf: Vec::new(),
-        }
-    }
-}
-
-impl Default for SmtpGreetingGet {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl SmtpCoroutine for SmtpGreetingGet {
-    type Yield = SmtpYield;
-    type Return = Result<SmtpGreeting<'static>, SmtpGreetingGetError>;
-
-    fn resume(&mut self, mut arg: Option<&[u8]>) -> SmtpCoroutineState<Self::Yield, Self::Return> {
-        loop {
-            if mem::take(&mut self.wants_read) {
-                return SmtpCoroutineState::Yielded(SmtpYield::WantsRead);
-            }
-
-            match &mut self.state {
-                State::Read => match arg.take() {
-                    Some(&[]) => {
-                        return SmtpCoroutineState::Complete(Err(SmtpGreetingGetError::Eof));
-                    }
-                    Some(data) => {
-                        trace!("read bytes: {}", escape_byte_string(data));
-                        self.buf.extend_from_slice(data);
-
-                        if self.buf.len() > SMTP_MAX_REPLY_LEN {
-                            let err = SmtpGreetingGetError::TooLarge(SMTP_MAX_REPLY_LEN);
-                            return SmtpCoroutineState::Complete(Err(err));
-                        }
-
-                        if !SmtpGreeting::is_complete(&self.buf) {
-                            self.wants_read = true;
-                            continue;
-                        }
-
-                        self.state = State::Parse;
-                        debug!("greeting complete, parsing");
-                    }
-                    None => {
-                        self.wants_read = true;
-                    }
-                },
-                State::Parse => {
-                    return match SmtpResponse::parse(&self.buf) {
-                        Ok(response) if response.code == SmtpReplyCode::SERVICE_READY => {
-                            let greeting = SmtpGreeting::from_response(response).into_static();
-                            let _ = mem::take(&mut self.buf);
-                            debug!("greeting parsed");
-                            trace!("{greeting:?}");
-                            SmtpCoroutineState::Complete(Ok(greeting))
-                        }
-                        Ok(response) => {
-                            let code = response.code.code();
-                            let message = response.message();
-                            debug!("greeting rejected");
-                            let err = SmtpGreetingGetError::Rejected { code, message };
-                            SmtpCoroutineState::Complete(Err(err))
-                        }
-                        Err(errors) => {
-                            let reason = format_rich_errors(errors);
-                            SmtpCoroutineState::Complete(Err(SmtpGreetingGetError::ParseResponse(
-                                reason,
-                            )))
-                        }
-                    };
-                }
-            }
-        }
-    }
-}
-
-enum State {
-    Read,
-    Parse,
-}
-
-impl fmt::Display for State {
+impl fmt::Display for SmtpGreetingGetError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Read => f.write_str("read greeting"),
-            Self::Parse => f.write_str("parse greeting"),
+            Self::Rejected { code, message } => {
+                write!(f, "SMTP greeting failed: rejected {code} {message}")
+            }
+            Self::Send(_) => f.write_str("SMTP greeting failed"),
         }
     }
+}
+
+impl Error for SmtpGreetingGetError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Rejected { .. } => None,
+            Self::Send(err) => Some(err),
+        }
+    }
+}
+
+impl From<SmtpCommandSendError> for SmtpGreetingGetError {
+    fn from(err: SmtpCommandSendError) -> Self {
+        Self::Send(err)
+    }
+}
+
+/// Server greeting sent upon connection.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, ToStatic)]
+pub struct SmtpGreeting<'a> {
+    /// The server name, the first word of the first line, taken as given.
+    pub domain: SmtpText<'a>,
+    /// The text after the server name on the first line.
+    pub text: Option<SmtpText<'a>>,
+}
+
+impl<'a> SmtpGreeting<'a> {
+    /// Reads the greeting out of a reply, whatever its code.
+    ///
+    /// The server name is not checked against the grammar, and the other lines
+    /// carry nothing to act on.
+    pub fn from_response(response: SmtpResponse<'a>) -> Self {
+        let first = response.lines.into_iter().next();
+        let first = first.unwrap_or(SmtpText(Cow::Borrowed("")));
+        let (domain, text) = first.split_identity();
+
+        Self { domain, text }
+    }
+}
+
+impl SmtpGreeting<'_> {
+    /// Same as [`SmtpResponse::is_complete`].
+    pub fn is_complete(buf: &[u8]) -> bool {
+        SmtpResponse::is_complete(buf)
+    }
+
+    /// Creates a new greeting.
+    pub fn new<'a>(domain: SmtpText<'a>, text: Option<SmtpText<'a>>) -> SmtpGreeting<'a> {
+        SmtpGreeting { domain, text }
+    }
+}
+
+impl fmt::Display for SmtpGreeting<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "220 {}", self.domain)?;
+
+        if let Some(ref text) = self.text {
+            write!(f, " {text}")?;
+        }
+
+        Ok(())
+    }
+}
+
+/// Reads the server greeting, the first reply of a connection.
+pub async fn smtp_greeting_get<V: SmtpIo>(
+    io: Io<V>,
+    handle: Handle,
+) -> Result<SmtpGreeting<'static>, SmtpGreetingGetError> {
+    let response = response_read(io, handle).await?;
+
+    if response.code != SmtpReplyCode::SERVICE_READY {
+        let code = response.code.code();
+        let message = response.message();
+        debug!("greeting rejected");
+        return Err(SmtpGreetingGetError::Rejected { code, message });
+    }
+
+    let greeting = SmtpGreeting::from_response(response).into_static();
+    debug!("greeting parsed");
+    trace!("{greeting:?}");
+    Ok(greeting)
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::rfc5321::greeting::*;
+    use alloc::{
+        format,
+        string::{String, ToString},
+        vec::Vec,
+    };
 
-    #[test]
-    fn single_line_success_returns_ok() {
-        let mut greeting = SmtpGreetingGet::new();
-        expect_wants_read(&mut greeting);
+    use crate::rfc5321::{
+        greeting::SmtpGreeting, reply_code::SmtpReplyCode, response::SmtpResponse, text::SmtpText,
+    };
 
-        let g = expect_complete_ok(&mut greeting, b"220 server.example.com ready\r\n");
-        assert_eq!(g.domain.as_ref(), "server.example.com");
+    /// Parses `buf` as a reply, then reads it as a greeting.
+    fn greeting(buf: &[u8]) -> SmtpGreeting<'_> {
+        SmtpGreeting::from_response(SmtpResponse::parse(buf).unwrap())
     }
 
     #[test]
-    fn multi_line_success_returns_ok() {
-        let mut greeting = SmtpGreetingGet::new();
-        expect_wants_read(&mut greeting);
-
-        let reply = b"220-server.example.com hello\r\n220-extra info\r\n220 ready\r\n";
-        let g = expect_complete_ok(&mut greeting, reply);
-        assert_eq!(g.domain.as_ref(), "server.example.com");
+    fn greeting_is_complete_single() {
+        assert!(SmtpGreeting::is_complete(b"220 smtp.example.com ESMTP\r\n"));
+        assert!(!SmtpGreeting::is_complete(b"220 smtp.example.com ESMTP"));
+        assert!(!SmtpGreeting::is_complete(b"220-smtp.example.com\r\n"));
     }
 
     #[test]
-    fn endless_greeting_returns_too_large() {
-        let mut greeting = SmtpGreetingGet::new();
-        let line = [b"220-".as_slice(), &[b'x'; 1018], b"\r\n"].concat();
-        let mut arg = None;
-
-        let err = (0..100)
-            .find_map(|_| match greeting.resume(arg.take()) {
-                SmtpCoroutineState::Yielded(SmtpYield::WantsRead) => {
-                    arg = Some(line.as_slice());
-                    None
-                }
-                SmtpCoroutineState::Complete(Err(err)) => Some(err),
-                state => panic!("expected WantsRead or Complete(Err), got {state:?}"),
-            })
-            .expect("the reply never hit the limit");
-
-        assert!(matches!(
-            err,
-            SmtpGreetingGetError::TooLarge(SMTP_MAX_REPLY_LEN)
-        ));
+    fn greeting_is_complete_multiline() {
+        let buf = b"220-smtp.example.com Hello\r\n220 Ready\r\n";
+        assert!(SmtpGreeting::is_complete(buf));
     }
 
     #[test]
-    fn incomplete_greeting_re_yields_read() {
-        let mut greeting = SmtpGreetingGet::new();
-        expect_wants_read(&mut greeting);
-
-        // NOTE: partial line: missing CRLF
-        match greeting.resume(Some(b"220 server.example.com")) {
-            SmtpCoroutineState::Yielded(SmtpYield::WantsRead) => {}
-            state => panic!("expected WantsRead, got {state:?}"),
-        }
+    fn greeting_parse_single_line() {
+        let g = greeting(b"220 smtp.example.com ESMTP Postfix\r\n");
+        assert_eq!(g.domain.as_ref(), "smtp.example.com");
+        assert!(g.text.is_some());
+        assert_eq!(g.text.as_ref().unwrap().as_ref(), "ESMTP Postfix");
     }
 
     #[test]
-    fn server_name_outside_the_grammar_returns_ok() {
-        let names = [
-            "[192.0.2.1]",
-            "mail_gw.corp.local",
-            "mail.example.org.",
-            "***",
-        ];
+    fn greeting_parse_single_line_no_text() {
+        let g = greeting(b"220 mail.example.org\r\n");
+        assert_eq!(g.domain.as_ref(), "mail.example.org");
+        assert!(g.text.is_none());
+    }
 
-        for name in names {
-            let mut greeting = SmtpGreetingGet::new();
-            expect_wants_read(&mut greeting);
+    #[test]
+    fn greeting_parse_multiline() {
+        let buf = b"220-smtp.example.com ESMTP Sendmail\r\n\
+                    220-We do not relay\r\n\
+                    220 smtp.example.com\r\n";
+        let g = greeting(buf);
+        assert_eq!(g.domain.as_ref(), "smtp.example.com");
+        assert!(g.text.is_some());
+        assert_eq!(g.text.as_ref().unwrap().as_ref(), "ESMTP Sendmail");
+    }
 
-            let reply = [b"220 ", name.as_bytes(), b" ESMTP ready\r\n"].concat();
-            let g = expect_complete_ok(&mut greeting, &reply);
+    #[test]
+    fn greeting_parse_multiline_no_continuation_text() {
+        let buf = b"220-smtp.example.com\r\n220 smtp.example.com\r\n";
+        let g = greeting(buf);
+        assert_eq!(g.domain.as_ref(), "smtp.example.com");
+        assert!(g.text.is_none());
+    }
+
+    #[test]
+    fn greeting_parse_multiline_bare_last_code() {
+        let buf = b"220-smtp.example.com ESMTP\r\n220\r\n";
+        assert!(SmtpGreeting::is_complete(buf));
+
+        let g = greeting(buf);
+        assert_eq!(g.domain.as_ref(), "smtp.example.com");
+    }
+
+    /// Any server name: an address literal (RFC 5321 §4.2), `_`, a final dot.
+    #[test]
+    fn greeting_parse_any_server_name() {
+        for name in ["[192.0.2.1]", "mail_gw.corp.local", "mail.example.org."] {
+            let buf = format!("220-{name} ESMTP\r\n220 ready\r\n");
+            let g = greeting(buf.as_bytes());
             assert_eq!(g.domain.as_ref(), name);
-            assert_eq!(g.text.unwrap().as_ref(), "ESMTP ready");
+            assert_eq!(g.text.unwrap().as_ref(), "ESMTP");
         }
     }
 
+    /// Multi-line 220 greeting as sent by some Sendmail/Postfix configurations.
     #[test]
-    fn bare_code_returns_ok() {
-        let mut greeting = SmtpGreetingGet::new();
-        expect_wants_read(&mut greeting);
-
-        let g = expect_complete_ok(&mut greeting, b"220\r\n");
-        assert_eq!(g.domain.as_ref(), "");
-        assert_eq!(g.text, None);
+    fn real_world_multiline_greeting() {
+        let buf = b"220-mail.example.org ESMTP Sendmail 8.17/8.17\r\n\
+                    220-Ready to receive messages\r\n\
+                    220 mail.example.org\r\n";
+        assert!(SmtpGreeting::is_complete(buf));
+        let g = greeting(buf);
+        assert_eq!(g.domain.as_ref(), "mail.example.org");
     }
 
+    /// Stalwart SMTP greeting (real-world sample).
     #[test]
-    fn refused_connection_returns_rejected_error() {
-        let mut greeting = SmtpGreetingGet::new();
-        expect_wants_read(&mut greeting);
-
-        let reply = b"554-5.7.1 Service unavailable\r\n554 5.7.1 client host blocked\r\n";
-        let err = expect_complete_err(&mut greeting, reply);
-        let SmtpGreetingGetError::Rejected { code, message } = err else {
-            panic!("expected SmtpGreetingGetError::Rejected, got {err:?}");
-        };
-        assert_eq!(code, 554);
+    fn real_world_stalwart_greeting() {
+        let g = greeting(b"220 localhost ESMTP Stalwart Mail Server\r\n");
+        assert_eq!(g.domain.as_ref(), "localhost");
         assert_eq!(
-            message,
-            "5.7.1 Service unavailable 5.7.1 client host blocked"
+            g.text.as_ref().unwrap().as_ref(),
+            "ESMTP Stalwart Mail Server"
         );
     }
 
+    /// Hand-built greetings and replies print and classify as parsed ones.
     #[test]
-    fn parse_error_returns_parse_error() {
-        let mut greeting = SmtpGreetingGet::new();
-        expect_wants_read(&mut greeting);
+    fn built_greetings_and_replies_match_parsed_ones() {
+        let domain = SmtpText::try_from("mx.example").unwrap();
+        let text = SmtpText::try_from("ESMTP ready").unwrap();
+        let built = SmtpGreeting::new(domain.clone(), Some(text));
+        assert_eq!(built.to_string(), "220 mx.example ESMTP ready");
+        assert_eq!(greeting(b"220 mx.example ESMTP ready\r\n"), built);
+        assert_eq!(
+            SmtpGreeting::new(domain.clone(), None).to_string(),
+            "220 mx.example"
+        );
 
-        let err = expect_complete_err(&mut greeting, b"999 not a reply code\r\n");
-        assert!(matches!(err, SmtpGreetingGetError::ParseResponse(_)));
-    }
+        let ok = SmtpResponse::new(SmtpReplyCode::OK, domain.clone());
+        assert!(ok.is_success() && !ok.is_error());
+        assert_eq!(SmtpResponse::parse(b"250 mx.example\r\n").unwrap(), ok);
 
-    #[test]
-    fn eof_returns_eof_error() {
-        let mut greeting = SmtpGreetingGet::new();
-        expect_wants_read(&mut greeting);
+        let refused = SmtpResponse::new(SmtpReplyCode::SYNTAX_ERROR, domain.clone());
+        assert!(refused.is_error() && !refused.is_success());
 
-        let err = expect_complete_err(&mut greeting, b"");
-        assert!(matches!(err, SmtpGreetingGetError::Eof));
-    }
-
-    fn expect_wants_read(cor: &mut SmtpGreetingGet) {
-        match cor.resume(None) {
-            SmtpCoroutineState::Yielded(SmtpYield::WantsRead) => {}
-            state => panic!("expected WantsRead, got {state:?}"),
-        }
-    }
-
-    fn expect_complete_ok(cor: &mut SmtpGreetingGet, reply: &[u8]) -> SmtpGreeting<'static> {
-        match cor.resume(Some(reply)) {
-            SmtpCoroutineState::Complete(Ok(value)) => value,
-            state => panic!("expected Complete(Ok), got {state:?}"),
-        }
-    }
-
-    fn expect_complete_err(cor: &mut SmtpGreetingGet, reply: &[u8]) -> SmtpGreetingGetError {
-        match cor.resume(Some(reply)) {
-            SmtpCoroutineState::Complete(Err(err)) => err,
-            state => panic!("expected Complete(Err), got {state:?}"),
-        }
+        let lines = SmtpResponse::parse(b"250-a\r\n250 b\r\n").unwrap().lines;
+        let lines: Vec<String> = lines.into_inner().iter().map(ToString::to_string).collect();
+        assert_eq!(lines, ["a", "b"]);
     }
 }

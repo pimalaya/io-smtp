@@ -1,10 +1,9 @@
-// NOTE: the shared helpers open sockets through pimalaya-stream, which
-// only exists once a TLS provider feature is on.
-#![cfg(any(
-    feature = "rustls-aws",
-    feature = "rustls-ring",
-    feature = "native-tls"
-))]
+//! # Fastmail
+//!
+//! A live submission through Fastmail, ignored by default: set
+//! `FASTMAIL_EMAIL` and `FASTMAIL_APP_PASSWORD`, then pass `--ignored`.
+
+#![cfg(all(feature = "client", feature = "url"))]
 
 mod common;
 
@@ -12,15 +11,6 @@ use std::env;
 
 use crate::common::{Auth, run_smtps};
 
-/// End-to-end test against the Fastmail SMTP submission service.
-///
-/// # Example
-///
-/// ```sh
-/// FASTMAIL_EMAIL=test@fastmail.com \
-/// FASTMAIL_APP_PASSWORD=xxx \
-/// cargo test --test fastmail -- --ignored
-/// ```
 #[test]
 #[ignore = "requires FASTMAIL_{EMAIL,APP_PASSWORD} env vars and --ignored"]
 fn fastmail() {

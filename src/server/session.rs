@@ -1,17 +1,23 @@
-//! Server-side session state machine for SMTP submission and LMTP.
+//! # SMTP and LMTP server session
 //!
-//! [`SmtpServerSession`] is fed the bytes the caller reads and yields
-//! the bytes to write, plus the decisions only the caller can take:
-//! whether credentials are valid, whether a sender, a recipient or a
-//! message is accepted, and when to upgrade the stream to TLS. It
-//! never touches a socket.
+//! [`SmtpServerSession::serve`] runs a whole SMTP submission or LMTP session
+//! over the [`SmtpServer`] requests: the reads, writes and TLS upgrade of the
+//! stream, and what only the host decides (credentials, sender, recipient,
+//! message).
 //!
-//! Commands may arrive pipelined (RFC 2920): every complete line in
-//! the buffer is processed and the replies are written in order, in as
-//! few writes as the decisions allow. Message data is dot-unstuffed
-//! and its `CRLF.CRLF` terminator found across read boundaries; a
-//! message over the size cap is read to its end, then refused with
-//! `552 5.3.4`.
+//! The host ends the session with a 421, given as a reply to any decision or
+//! on [`SmtpServerClose`], asked once it interrupted a read
+//! (`NetError::Interrupted`).
+//!
+//! What the host decides routes to one slot, [`SmtpServerHost`], so an
+//! application's catalogue (io-free's `app!`) holds a session with a net
+//! module and a module serving that slot.
+//!
+//! Pipelined commands (RFC 2920) are answered in order, in one write before
+//! each read. Message data is dot-unstuffed across reads, a line or message
+//! over its cap dropped as it comes: the host's buffer stays bounded.
+
+use core::{error::Error, fmt, mem, pin::pin};
 
 use alloc::{
     format,
@@ -19,21 +25,30 @@ use alloc::{
     vec,
     vec::Vec,
 };
-use core::{fmt, mem};
 
 use base64_codec::codec::Base64Codec;
 use bounded_static::IntoBoundedStatic;
+use io_free::{
+    buffer::{Handle, ReadBufferNone, ReadView},
+    io::Io,
+    pump::{Pump, PumpState},
+    slot::Route,
+    vocab,
+    vocab::{Request, Yields},
+};
+use io_net::{NetAsk, NetError, NetRead, NetWrite, tls::NetTlsAccept};
 use io_sasl::server::{
-    SaslServer, SaslServerArg, SaslServerCredentials, SaslServerError, SaslServerMechanism,
-    SaslServerState,
+    SaslClientResponse, SaslServerCredentials, SaslServerError, SaslServerIdentity,
+    SaslServerMechanism, SaslServerReply, SaslServerVocab, SaslServerYield, sasl_server,
 };
 use log::debug;
-use thiserror::Error;
+use memchr::memchr;
 
 use crate::{
-    coroutine::SmtpCoroutineState,
-    rfc5321::{SmtpForwardPath, SmtpMailbox, SmtpReversePath},
-    scan::position,
+    rfc5321::{
+        mailbox::SmtpMailbox,
+        path::{SmtpForwardPath, SmtpReversePath},
+    },
     server::{
         command::{
             SmtpServerBody, SmtpServerCommand, SmtpServerCommandError, SmtpServerMailParams,
@@ -43,9 +58,52 @@ use crate::{
     },
 };
 
-/// Line length cap of `AUTH` commands and responses (RFC 4954 section
-/// 4).
+/// Line length cap of `AUTH` commands and responses (RFC 4954 §4).
 pub const SMTP_SERVER_MAX_AUTH_LINE_LEN: usize = 12288;
+
+/// Why a session ended other than by QUIT.
+#[derive(Clone, Debug)]
+pub enum SmtpServerError {
+    /// The client closed the stream without QUIT.
+    Eof,
+    /// The client failed too many commands; 421 was written.
+    TooManyErrors,
+    /// An SMTP message was answered with no reply or with several.
+    UnexpectedVerdict,
+    /// The session already served its connection.
+    Closed,
+    /// The host failed a read, a write or the TLS upgrade.
+    Net(NetError),
+}
+
+impl fmt::Display for SmtpServerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Eof => f.write_str("SMTP client closed the connection"),
+            Self::TooManyErrors => f.write_str("SMTP client failed too many commands"),
+            Self::UnexpectedVerdict => {
+                f.write_str("SMTP message answered with no reply or with several")
+            }
+            Self::Closed => f.write_str("SMTP server session already ended"),
+            Self::Net(_) => f.write_str("SMTP server session failed"),
+        }
+    }
+}
+
+impl Error for SmtpServerError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Net(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<NetError> for SmtpServerError {
+    fn from(err: NetError) -> Self {
+        Self::Net(err)
+    }
+}
 
 /// The protocol a session speaks.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -89,18 +147,17 @@ impl Default for SmtpServerExtensions {
 /// Session configuration.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SmtpServerConfig {
-    /// The host name of the greeting and of the EHLO reply.
+    /// The host name of the greeting, the EHLO reply and the TLS upgrade.
     pub hostname: String,
     /// The SIZE cap in bytes (RFC 1870), 0 for none.
     pub max_message_size: u64,
     /// The recipient cap of one transaction.
     pub max_recipients: usize,
-    /// The command line cap, CRLF included (RFC 5321 section
-    /// 4.5.3.1.4). AUTH lines get [`SMTP_SERVER_MAX_AUTH_LINE_LEN`] at
-    /// least.
+    /// The command line cap, CRLF included (RFC 5321 §4.5.3.1.4).
+    ///
+    /// AUTH lines get [`SMTP_SERVER_MAX_AUTH_LINE_LEN`] at least.
     pub max_line_len: usize,
-    /// The count of failed commands after which the session replies
-    /// 421 and closes, 0 for none.
+    /// Failed commands before a 421 that closes the session, 0 for none.
     pub max_errors: usize,
     /// The extensions advertised.
     pub extensions: SmtpServerExtensions,
@@ -140,7 +197,16 @@ pub struct SmtpServerIdentity {
     pub authcid: String,
 }
 
-/// An accepted recipient.
+/// A sender, as MAIL gives it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SmtpServerSender {
+    /// The sender.
+    pub reverse_path: SmtpReversePath<'static>,
+    /// The MAIL parameters.
+    pub params: SmtpServerMailParams,
+}
+
+/// A recipient, as RCPT gives it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SmtpServerRecipient {
     /// The recipient.
@@ -166,87 +232,158 @@ pub struct SmtpServerEnvelope {
     pub recipients: Vec<SmtpServerRecipient>,
 }
 
-/// Argument a session is resumed with.
-#[derive(Clone, Debug, Default)]
-pub enum SmtpServerArg<'a> {
-    /// Nothing: the first resume, after a write or after the TLS
-    /// upgrade.
-    #[default]
-    None,
-    /// Bytes read from the stream, an empty slice meaning EOF.
-    Read(&'a [u8]),
-    /// Accepts what was asked, with the default reply.
+/// A received message.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SmtpServerMessage {
+    /// The envelope.
+    pub envelope: SmtpServerEnvelope,
+    /// The message, dot-unstuffed, without its terminator.
+    pub data: Vec<u8>,
+}
+
+/// The host's answer to credentials, a sender or a recipient.
+///
+/// A 421 ends the session (RFC 5321 §3.8).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SmtpServerVerdict {
+    /// Accepts, with the default reply.
     Accept,
-    /// Answers what was asked with this reply, a 2xx one accepting.
+    /// Answers with this reply, a 2xx one accepting.
     Reply(SmtpServerReply),
-    /// LMTP only: one reply per accepted recipient of a message, in
-    /// order. A missing one is written as `451 4.3.0`.
+}
+
+/// The host's answer to a message.
+///
+/// A 421 ends the session (RFC 5321 §3.8), once every reply is written.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SmtpServerDelivery {
+    /// Accepts, with the default reply, once per recipient in LMTP.
+    Accept,
+    /// Answers with this reply, once per recipient in LMTP.
+    Reply(SmtpServerReply),
+    /// One reply per accepted recipient, a missing one written as `451 4.3.0`.
+    ///
+    /// SMTP takes exactly one.
     Replies(Vec<SmtpServerReply>),
 }
 
-/// What a session asks the caller.
-#[derive(Debug)]
-pub enum SmtpServerYield {
-    /// Read from the stream and resume with [`SmtpServerArg::Read`].
-    WantsRead,
-    /// Write these bytes and resume with [`SmtpServerArg::None`].
-    WantsWrite(Vec<u8>),
-    /// Upgrade the stream to TLS and resume with
-    /// [`SmtpServerArg::None`]; the session restarts from the EHLO.
-    WantsTlsUpgrade,
-    /// Verify these credentials and resume with a verdict.
-    WantsAuth(SaslServerCredentials),
-    /// Accept or reject this sender.
-    WantsMailFrom {
-        /// The sender.
-        reverse_path: SmtpReversePath<'static>,
-        /// The MAIL parameters.
-        params: SmtpServerMailParams,
-    },
-    /// Accept or reject this recipient.
-    WantsRcptTo {
-        /// The recipient.
-        forward_path: SmtpForwardPath<'static>,
-        /// The RCPT parameters.
-        params: SmtpServerRcptParams,
-    },
-    /// Accept or reject this message: one reply in SMTP, one per
-    /// recipient in LMTP.
-    WantsMessage {
-        /// The envelope.
-        envelope: SmtpServerEnvelope,
-        /// The message, dot-unstuffed, without its terminator.
-        data: Vec<u8>,
-    },
+/// Asks whether credentials are valid.
+pub enum SmtpServerCredentialsVerify {}
+
+impl Request for SmtpServerCredentialsVerify {
+    type Params = SaslServerCredentials;
+    type Output<'a> = SmtpServerVerdict;
 }
 
-/// Why a session ended other than by QUIT.
-#[derive(Clone, Debug, Eq, Error, PartialEq)]
-pub enum SmtpServerError {
-    /// The client closed the stream without QUIT.
-    #[error("SMTP client closed the connection")]
-    Eof,
-    /// The client failed too many commands; 421 was written.
-    #[error("SMTP client failed too many commands")]
-    TooManyErrors,
-    /// The session was resumed with an argument it does not expect.
-    #[error("SMTP server session resumed with an unexpected argument")]
-    UnexpectedArg,
+/// Asks whether to accept a sender.
+pub enum SmtpServerSenderAccept {}
+
+impl Request for SmtpServerSenderAccept {
+    type Params = SmtpServerSender;
+    type Output<'a> = SmtpServerVerdict;
 }
 
-/// The state a session resume returns: a yield, or the end of the
-/// session, `Ok` after QUIT.
-pub type SmtpServerState = SmtpCoroutineState<SmtpServerYield, Result<(), SmtpServerError>>;
+/// Asks whether to accept a recipient.
+pub enum SmtpServerRecipientAccept {}
 
-/// I/O-free SMTP and LMTP server session.
+impl Request for SmtpServerRecipientAccept {
+    type Params = SmtpServerRecipient;
+    type Output<'a> = SmtpServerVerdict;
+}
+
+/// Asks whether to accept a message, one reply per recipient in LMTP.
+pub enum SmtpServerMessageDeliver {}
+
+impl Request for SmtpServerMessageDeliver {
+    type Params = SmtpServerMessage;
+    type Output<'a> = SmtpServerDelivery;
+}
+
+/// Asks, after the host interrupted a read, the reply ending the session, a
+/// 421 (RFC 5321 §3.8), or none to read on.
+pub enum SmtpServerClose {}
+
+impl Request for SmtpServerClose {
+    type Params = ();
+    type Output<'a> = Option<SmtpServerReply>;
+}
+
+/// What serving a session asks of a host.
+///
+/// STARTTLS asks the server side of the handshake with no ALPN protocol: the
+/// host brings its own certificate.
+pub trait SmtpServerIo:
+    Yields<NetRead>
+    + Yields<NetWrite>
+    + Yields<NetTlsAccept>
+    + Yields<SmtpServerCredentialsVerify>
+    + Yields<SmtpServerSenderAccept>
+    + Yields<SmtpServerRecipientAccept>
+    + Yields<SmtpServerMessageDeliver>
+    + Yields<SmtpServerClose>
+{
+}
+
+impl<V> SmtpServerIo for V where
+    V: Yields<NetRead>
+        + Yields<NetWrite>
+        + Yields<NetTlsAccept>
+        + Yields<SmtpServerCredentialsVerify>
+        + Yields<SmtpServerSenderAccept>
+        + Yields<SmtpServerRecipientAccept>
+        + Yields<SmtpServerMessageDeliver>
+        + Yields<SmtpServerClose>
+{
+}
+
+vocab! {
+    SmtpServer, SmtpServerYield, SmtpServerOutput {
+        Read(NetRead),
+        Write(NetWrite),
+        TlsAccept(NetTlsAccept),
+        CredentialsVerify(SmtpServerCredentialsVerify),
+        SenderAccept(SmtpServerSenderAccept),
+        RecipientAccept(SmtpServerRecipientAccept),
+        MessageDeliver(SmtpServerMessageDeliver),
+        Close(SmtpServerClose),
+    }
+}
+
+vocab! {
+    SmtpServerHost, SmtpServerHostYield, SmtpServerHostOutput {
+        CredentialsVerify(SmtpServerCredentialsVerify),
+        SenderAccept(SmtpServerSenderAccept),
+        RecipientAccept(SmtpServerRecipientAccept),
+        MessageDeliver(SmtpServerMessageDeliver),
+        Close(SmtpServerClose),
+    }
+}
+
+/// What only the host decides goes to [`SmtpServerHost`], the network
+/// requests to io-net's own slot.
+macro_rules! host_route {
+    ($($q:ty),* $(,)?) => {
+        $(
+            impl Route for $q {
+                type Slot = SmtpServerHost;
+            }
+        )*
+    };
+}
+
+host_route!(
+    SmtpServerCredentialsVerify,
+    SmtpServerSenderAccept,
+    SmtpServerRecipientAccept,
+    SmtpServerMessageDeliver,
+    SmtpServerClose,
+);
+
+/// I/O-free SMTP and LMTP server session, for one connection.
 pub struct SmtpServerSession {
     mode: SmtpServerMode,
     config: SmtpServerConfig,
-    input: Vec<u8>,
-    pos: usize,
     output: Vec<u8>,
-    phase: Phase,
-    wait: Wait,
     helo: Option<String>,
     extended: bool,
     identity: Option<SmtpServerIdentity>,
@@ -254,77 +391,25 @@ pub struct SmtpServerSession {
     txn: Option<Transaction>,
     errors: usize,
     discarding: bool,
+    served: bool,
     close: Option<Result<(), SmtpServerError>>,
 }
 
-impl fmt::Debug for SmtpServerSession {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SmtpServerSession")
-            .field("mode", &self.mode)
-            .field("helo", &self.helo)
-            .field("identity", &self.identity)
-            .field("tls", &self.tls)
-            .field("errors", &self.errors)
-            .finish_non_exhaustive()
-    }
-}
-
-enum Phase {
-    Greet,
-    ReadCommand,
-    ReadAuthResponse(SaslServer),
-    ReadData(Data),
-    Closed,
-}
-
-enum Wait {
-    Nothing,
-    Auth(SaslServer),
-    Mail(SmtpReversePath<'static>, SmtpServerMailParams),
-    Rcpt(SmtpForwardPath<'static>, SmtpServerRcptParams),
-    Message(usize),
-    FlushThenUpgrade,
-    TlsUpgrade,
-}
-
-struct Transaction {
-    reverse_path: SmtpReversePath<'static>,
-    params: SmtpServerMailParams,
-    recipients: Vec<SmtpServerRecipient>,
-}
-
-struct Data {
-    bytes: Vec<u8>,
-    size: u64,
-    too_big: bool,
-    line_start: bool,
-    cr: bool,
-}
-
-enum Line {
-    Complete(usize, usize),
-    TooLong,
-    Incomplete,
-}
-
 impl SmtpServerSession {
-    /// Builds a session; the first resume writes the greeting.
+    /// Builds a session; serving it writes the greeting first.
     pub fn new(mode: SmtpServerMode, config: SmtpServerConfig) -> Self {
         Self {
             mode,
             tls: config.tls_active,
             config,
-            input: Vec::new(),
-            pos: 0,
             output: Vec::new(),
-            phase: Phase::Greet,
-            wait: Wait::Nothing,
             helo: None,
             extended: false,
             identity: None,
             txn: None,
             errors: 0,
             discarding: false,
+            served: false,
             close: None,
         }
     }
@@ -349,328 +434,190 @@ impl SmtpServerSession {
         self.tls
     }
 
-    /// Advances the session.
-    pub fn resume(&mut self, arg: SmtpServerArg<'_>) -> SmtpServerState {
-        if let Phase::Closed = self.phase {
-            return SmtpCoroutineState::Complete(Err(SmtpServerError::UnexpectedArg));
+    /// Serves the connection of `handle` to its end, `Ok` after QUIT or once
+    /// the host ended it.
+    ///
+    /// A session serves once: serving it again fails with
+    /// [`SmtpServerError::Closed`], asking nothing.
+    pub async fn serve<V: SmtpServerIo>(
+        &mut self,
+        io: Io<V>,
+        handle: Handle,
+    ) -> Result<(), SmtpServerError> {
+        if mem::replace(&mut self.served, true) {
+            return Err(SmtpServerError::Closed);
         }
 
-        match mem::replace(&mut self.wait, Wait::Nothing) {
-            Wait::Nothing => match arg {
-                SmtpServerArg::None => (),
-                SmtpServerArg::Read([]) => {
-                    debug!("smtp client closed the connection");
-                    self.phase = Phase::Closed;
-                    return SmtpCoroutineState::Complete(Err(SmtpServerError::Eof));
-                }
-                SmtpServerArg::Read(bytes) => self.input.extend_from_slice(bytes),
-                _ => return self.unexpected(),
-            },
-            Wait::FlushThenUpgrade => match arg {
-                SmtpServerArg::None => self.wait = Wait::FlushThenUpgrade,
-                _ => return self.unexpected(),
-            },
-            Wait::TlsUpgrade => match arg {
-                SmtpServerArg::None => {
-                    debug!("smtp stream upgraded to tls");
-                    self.tls = true;
-                    self.reset_hello();
-                    self.input.clear();
-                    self.pos = 0;
-                }
-                _ => return self.unexpected(),
-            },
-            Wait::Auth(sasl) => {
-                let Some(reply) = verdict(arg) else {
-                    return self.unexpected();
-                };
-                self.auth_verdict(sasl, reply);
-            }
-            Wait::Mail(reverse_path, params) => {
-                let Some(reply) = verdict(arg) else {
-                    return self.unexpected();
-                };
+        let protocol = match self.mode {
+            SmtpServerMode::Smtp => "ESMTP",
+            SmtpServerMode::Lmtp => "LMTP",
+        };
+        let text = format!("{} {protocol} ready", self.config.hostname);
+        self.reply(220, None, &text);
 
-                if reply.as_ref().is_none_or(SmtpServerReply::is_positive) {
-                    self.txn = Some(Transaction {
-                        reverse_path,
-                        params,
-                        recipients: Vec::new(),
-                    });
-                }
+        let mut phase = Phase::Command;
 
-                self.reply_or(reply, 250, (2, 1, 0), "Sender OK");
-            }
-            Wait::Rcpt(forward_path, params) => {
-                let Some(reply) = verdict(arg) else {
-                    return self.unexpected();
-                };
-
-                if reply.as_ref().is_none_or(SmtpServerReply::is_positive)
-                    && let Some(txn) = &mut self.txn
-                {
-                    txn.recipients.push(SmtpServerRecipient {
-                        forward_path,
-                        params,
-                    });
-                }
-
-                self.reply_or(reply, 250, (2, 1, 5), "Recipient OK");
-            }
-            Wait::Message(count) => match (self.mode, arg) {
-                (SmtpServerMode::Smtp, SmtpServerArg::Accept) => {
-                    self.reply(250, Some((2, 0, 0)), "Message accepted");
-                }
-                (SmtpServerMode::Smtp, SmtpServerArg::Reply(reply)) => self.write(&reply),
-                (SmtpServerMode::Smtp, SmtpServerArg::Replies(replies)) if replies.len() == 1 => {
-                    self.write(&replies[0]);
-                }
-                (SmtpServerMode::Lmtp, SmtpServerArg::Accept) => {
-                    for _ in 0..count {
-                        self.reply(250, Some((2, 1, 5)), "Delivered");
-                    }
-                }
-                (SmtpServerMode::Lmtp, SmtpServerArg::Reply(reply)) => {
-                    for _ in 0..count {
-                        self.write(&reply);
-                    }
-                }
-                (SmtpServerMode::Lmtp, SmtpServerArg::Replies(replies)) => {
-                    for i in 0..count {
-                        match replies.get(i) {
-                            Some(reply) => self.write(reply),
-                            None => self.reply(451, Some((4, 3, 0)), "No delivery status"),
-                        }
-                    }
-                }
-                _ => return self.unexpected(),
-            },
-        }
-
-        self.run()
-    }
-
-    fn unexpected(&mut self) -> SmtpServerState {
-        self.phase = Phase::Closed;
-        SmtpCoroutineState::Complete(Err(SmtpServerError::UnexpectedArg))
-    }
-
-    fn run(&mut self) -> SmtpServerState {
         loop {
             if let Some(result) = self.close.take() {
-                if !self.output.is_empty() {
-                    self.close = Some(result);
-                    return self.flush();
-                }
-
-                self.phase = Phase::Closed;
-                return SmtpCoroutineState::Complete(result);
+                self.flush(io, handle).await?;
+                return result;
             }
 
-            if let Wait::FlushThenUpgrade = self.wait {
-                if !self.output.is_empty() {
-                    return self.flush();
-                }
-
-                self.wait = Wait::TlsUpgrade;
-                return SmtpCoroutineState::Yielded(SmtpServerYield::WantsTlsUpgrade);
-            }
-
-            match &self.phase {
-                Phase::Greet => {
-                    let protocol = match self.mode {
-                        SmtpServerMode::Smtp => "ESMTP",
-                        SmtpServerMode::Lmtp => "LMTP",
-                    };
-                    let text = format!("{} {protocol} ready", self.config.hostname);
-                    self.reply(220, None, &text);
-                    self.phase = Phase::ReadCommand;
-                }
-                Phase::ReadCommand => {
-                    let rest = &self.input[self.pos..];
-                    let is_auth = rest.len() >= 5 && rest[..5].eq_ignore_ascii_case(b"AUTH ");
-                    let limit = if is_auth {
-                        self.config.max_line_len.max(SMTP_SERVER_MAX_AUTH_LINE_LEN)
-                    } else {
-                        self.config.max_line_len
-                    };
-
-                    match self.take_line(limit) {
-                        Line::Incomplete => break,
-                        Line::TooLong => self.error(500, (5, 5, 2), "Line too long"),
-                        Line::Complete(start, end) => {
-                            let line = self.input[start..end].to_vec();
-
-                            if let Some(state) = self.command(&line) {
-                                return state;
-                            }
-                        }
-                    }
-                }
-                Phase::ReadAuthResponse(_) => match self.take_line(SMTP_SERVER_MAX_AUTH_LINE_LEN) {
-                    Line::Incomplete => break,
-                    Line::TooLong => {
-                        self.phase = Phase::ReadCommand;
-                        self.error(500, (5, 5, 2), "Line too long");
-                    }
-                    Line::Complete(start, end) => {
-                        let Phase::ReadAuthResponse(sasl) =
-                            mem::replace(&mut self.phase, Phase::ReadCommand)
-                        else {
-                            unreachable!();
-                        };
-
-                        let line = &self.input[start..end];
-
-                        let arg = if line == b"*" {
-                            SaslServerArg::Cancel
-                        } else {
-                            let mut decoded = Vec::new();
-
-                            if !Base64Codec::default().decode_vec(line, &mut decoded) {
-                                self.error(501, (5, 5, 2), "Invalid base64 data");
-                                continue;
-                            }
-
-                            SaslServerArg::Response(decoded)
-                        };
-
-                        if let Some(state) = self.auth_step(sasl, arg) {
-                            return state;
-                        }
-                    }
-                },
-                Phase::ReadData(_) => {
-                    if !self.read_data() {
-                        break;
-                    }
-
-                    if let Some(state) = self.end_data() {
-                        return state;
-                    }
-                }
-                Phase::Closed => {
-                    return SmtpCoroutineState::Complete(Err(SmtpServerError::UnexpectedArg));
-                }
-            }
-        }
-
-        if self.pos > 0 {
-            self.input.drain(..self.pos);
-            self.pos = 0;
-        }
-
-        if !self.output.is_empty() {
-            return self.flush();
-        }
-
-        SmtpCoroutineState::Yielded(SmtpServerYield::WantsRead)
-    }
-
-    fn flush(&mut self) -> SmtpServerState {
-        let bytes = mem::take(&mut self.output);
-        SmtpCoroutineState::Yielded(SmtpServerYield::WantsWrite(bytes))
-    }
-
-    fn take_line(&mut self, limit: usize) -> Line {
-        let rest = &self.input[self.pos..];
-
-        match position(rest, |b| b == b'\n') {
-            Some(i) => {
-                let start = self.pos;
-                self.pos += i + 1;
-
-                if mem::take(&mut self.discarding) || i + 1 > limit {
-                    return Line::TooLong;
-                }
-
-                let mut end = start + i;
-
-                if end > start && self.input[end - 1] == b'\r' {
-                    end -= 1;
-                }
-
-                Line::Complete(start, end)
-            }
-            None => {
-                if rest.len() >= limit {
-                    self.discarding = true;
-                    self.pos = self.input.len();
-                }
-
-                Line::Incomplete
-            }
+            phase = match phase {
+                Phase::Command => self.read_command(io, handle).await?,
+                Phase::Data(data) => self.read_data(io, handle, data).await?,
+            };
         }
     }
 
-    /// Reads message data, returning whether the terminator was found.
-    fn read_data(&mut self) -> bool {
-        let max = self.config.max_message_size;
-        let Phase::ReadData(data) = &mut self.phase else {
-            return false;
-        };
+    async fn read_command<V: SmtpServerIo>(
+        &mut self,
+        io: Io<V>,
+        handle: Handle,
+    ) -> Result<Phase, SmtpServerError> {
+        let max_line_len = self.config.max_line_len;
+        let discarding = &mut self.discarding;
 
-        loop {
-            let rest = &self.input[self.pos..];
-
-            if data.line_start {
-                match rest {
-                    [] | [b'.'] | [b'.', b'\r'] => return false,
-                    [b'.', b'\r', b'\n', ..] => {
-                        self.pos += 3;
-                        return true;
-                    }
-                    [b'.', ..] => self.pos += 1,
-                    _ => (),
-                }
-
-                data.line_start = false;
-                continue;
-            }
-
-            let (chunk, line_end) = match position(rest, |b| b == b'\n') {
-                Some(0) => (&rest[..1], data.cr),
-                Some(i) => (&rest[..=i], rest[i - 1] == b'\r'),
-                None => (rest, false),
+        let line = io.peek(handle, |mut view| {
+            let rest = view.data();
+            let is_auth = rest.len() >= 5 && rest[..5].eq_ignore_ascii_case(b"AUTH ");
+            let limit = if is_auth {
+                max_line_len.max(SMTP_SERVER_MAX_AUTH_LINE_LEN)
+            } else {
+                max_line_len
             };
 
-            if chunk.is_empty() {
-                return false;
+            take_line(&mut view, discarding, limit, SmtpServerCommand::parse)
+        });
+
+        match line.await {
+            Line::Incomplete => self.fill(io, handle).await?,
+            Line::TooLong => self.error(500, (5, 5, 2), "Line too long"),
+            Line::Complete(command) => return self.command(io, handle, command).await,
+        }
+
+        Ok(Phase::Command)
+    }
+
+    /// Reads one response of an AUTH exchange, `None` when it was refused or
+    /// the host ended the session.
+    async fn read_auth_response<V: SmtpServerIo>(
+        &mut self,
+        io: Io<V>,
+        handle: Handle,
+    ) -> Result<Option<SaslClientResponse>, SmtpServerError> {
+        loop {
+            let discarding = &mut self.discarding;
+
+            let line = io.peek(handle, |mut view| {
+                take_line(
+                    &mut view,
+                    discarding,
+                    SMTP_SERVER_MAX_AUTH_LINE_LEN,
+                    |line| {
+                        if line == b"*" {
+                            return Some(SaslClientResponse::Cancel);
+                        }
+
+                        let mut decoded = Vec::new();
+
+                        Base64Codec::default()
+                            .decode_vec(line, &mut decoded)
+                            .then_some(SaslClientResponse::Response(decoded))
+                    },
+                )
+            });
+
+            match line.await {
+                Line::Incomplete => {
+                    self.fill(io, handle).await?;
+
+                    if self.close.is_some() {
+                        return Ok(None);
+                    }
+                }
+                Line::TooLong => {
+                    self.error(500, (5, 5, 2), "Line too long");
+                    return Ok(None);
+                }
+                Line::Complete(None) => {
+                    self.error(501, (5, 5, 2), "Invalid base64 data");
+                    return Ok(None);
+                }
+                Line::Complete(Some(response)) => return Ok(Some(response)),
             }
-
-            data.size += chunk.len() as u64;
-
-            if max > 0 && data.size > max {
-                data.too_big = true;
-                data.bytes = Vec::new();
-            }
-
-            if !data.too_big {
-                data.bytes.extend_from_slice(chunk);
-            }
-
-            self.pos += chunk.len();
-            data.line_start = line_end;
-            data.cr = chunk.last() == Some(&b'\r');
         }
     }
 
-    fn end_data(&mut self) -> Option<SmtpServerState> {
-        let Phase::ReadData(data) = mem::replace(&mut self.phase, Phase::ReadCommand) else {
-            return None;
-        };
+    async fn read_data<V: SmtpServerIo>(
+        &mut self,
+        io: Io<V>,
+        handle: Handle,
+        mut data: Data,
+    ) -> Result<Phase, SmtpServerError> {
+        let max = self.config.max_message_size;
 
-        let txn = self.txn.take()?;
+        if !io.peek(handle, |mut view| data.read(&mut view, max)).await {
+            self.fill(io, handle).await?;
+            return Ok(Phase::Data(data));
+        }
+
+        self.message(io, data).await?;
+        Ok(Phase::Command)
+    }
+
+    /// Writes the pending replies, then reads more bytes, or asks an
+    /// interrupting host whether the session ends.
+    async fn fill<V: SmtpServerIo>(
+        &mut self,
+        io: Io<V>,
+        handle: Handle,
+    ) -> Result<(), SmtpServerError> {
+        self.flush(io, handle).await?;
+
+        match io.read(handle, |view| view.eof()).await {
+            Ok(false) => Ok(()),
+            Ok(true) => {
+                debug!("smtp client closed the connection");
+                Err(SmtpServerError::Eof)
+            }
+            Err(NetError::Interrupted) => {
+                let close = io.r#yield::<SmtpServerClose, _, _>((), |reply| reply);
+
+                if let Some(reply) = close.await {
+                    self.write(&reply);
+                    self.end();
+                }
+
+                Ok(())
+            }
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    async fn flush<V: SmtpServerIo>(&mut self, io: Io<V>, handle: Handle) -> Result<(), NetError> {
+        let output = mem::take(&mut self.output);
+        io.write_owned(handle, output).await
+    }
+
+    async fn message<V: SmtpServerIo>(
+        &mut self,
+        io: Io<V>,
+        data: Data,
+    ) -> Result<(), SmtpServerError> {
+        let Some(txn) = self.txn.take() else {
+            return Ok(());
+        };
 
         if data.too_big {
             debug!("smtp message over the size cap refused");
             let text = "Message size exceeds fixed maximum message size";
             self.reply(552, Some((5, 3, 4)), text);
-            return None;
+            return Ok(());
         }
 
         debug!("smtp message received");
-        self.wait = Wait::Message(txn.recipients.len());
+        let count = txn.recipients.len();
 
         let envelope = SmtpServerEnvelope {
             helo: self.helo.clone().unwrap_or_default(),
@@ -680,39 +627,58 @@ impl SmtpServerSession {
             params: txn.params,
             recipients: txn.recipients,
         };
-
-        Some(SmtpCoroutineState::Yielded(SmtpServerYield::WantsMessage {
+        let message = SmtpServerMessage {
             envelope,
             data: data.bytes,
-        }))
-    }
+        };
+        let check = io.r#yield::<SmtpServerMessageDeliver, _, _>(message, |verdict| verdict);
 
-    fn command(&mut self, line: &[u8]) -> Option<SmtpServerState> {
-        let command = match SmtpServerCommand::parse(line) {
-            Ok(command) => command,
-            Err(err) => {
-                match err {
-                    SmtpServerCommandError::Unknown => {
-                        self.error(500, (5, 5, 1), "Command unrecognized");
-                    }
-                    SmtpServerCommandError::NotImplemented => {
-                        self.error(502, (5, 5, 1), "Command not implemented");
-                    }
-                    SmtpServerCommandError::Syntax => {
-                        self.error(501, (5, 5, 2), "Syntax error in parameters or arguments");
-                    }
-                    SmtpServerCommandError::Address => {
-                        self.error(501, (5, 1, 3), "Invalid address syntax");
-                    }
-                    SmtpServerCommandError::UnknownParam(_) => {
-                        self.error(555, (5, 5, 4), "Parameter not recognized");
-                    }
-                    SmtpServerCommandError::InvalidParam(_) => {
-                        self.error(501, (5, 5, 4), "Invalid parameter");
+        match (self.mode, check.await) {
+            (SmtpServerMode::Smtp, SmtpServerDelivery::Accept) => {
+                self.reply(250, Some((2, 0, 0)), "Message accepted");
+            }
+            (SmtpServerMode::Smtp, SmtpServerDelivery::Reply(reply)) => self.answer(&reply),
+            (SmtpServerMode::Smtp, SmtpServerDelivery::Replies(replies)) => {
+                let [reply] = replies.as_slice() else {
+                    return Err(SmtpServerError::UnexpectedVerdict);
+                };
+
+                self.answer(reply);
+            }
+            (SmtpServerMode::Lmtp, SmtpServerDelivery::Accept) => {
+                for _ in 0..count {
+                    self.reply(250, Some((2, 1, 5)), "Delivered");
+                }
+            }
+            (SmtpServerMode::Lmtp, SmtpServerDelivery::Reply(reply)) => {
+                for _ in 0..count {
+                    self.answer(&reply);
+                }
+            }
+            (SmtpServerMode::Lmtp, SmtpServerDelivery::Replies(replies)) => {
+                for i in 0..count {
+                    match replies.get(i) {
+                        Some(reply) => self.answer(reply),
+                        None => self.reply(451, Some((4, 3, 0)), "No delivery status"),
                     }
                 }
+            }
+        }
 
-                return None;
+        Ok(())
+    }
+
+    async fn command<V: SmtpServerIo>(
+        &mut self,
+        io: Io<V>,
+        handle: Handle,
+        command: Result<SmtpServerCommand, SmtpServerCommandError>,
+    ) -> Result<Phase, SmtpServerError> {
+        let command = match command {
+            Ok(command) => command,
+            Err(err) => {
+                self.refuse(err);
+                return Ok(Phase::Command);
             }
         };
 
@@ -741,11 +707,11 @@ impl SmtpServerSession {
             SmtpServerCommand::Mail {
                 reverse_path,
                 params,
-            } => return self.mail(reverse_path, params),
+            } => self.mail(io, reverse_path, params).await,
             SmtpServerCommand::Rcpt {
                 forward_path,
                 params,
-            } => return self.rcpt(forward_path, params),
+            } => self.rcpt(io, forward_path, params).await,
             SmtpServerCommand::Data => match &self.txn {
                 None => self.error(503, (5, 5, 1), "Need MAIL command"),
                 Some(txn) if txn.recipients.is_empty() => {
@@ -753,13 +719,7 @@ impl SmtpServerSession {
                 }
                 Some(_) => {
                     self.reply(354, None, "Start mail input; end with <CRLF>.<CRLF>");
-                    self.phase = Phase::ReadData(Data {
-                        bytes: Vec::new(),
-                        size: 0,
-                        too_big: false,
-                        line_start: true,
-                        cr: false,
-                    });
+                    return Ok(Phase::Data(Data::default()));
                 }
             },
             SmtpServerCommand::Rset => {
@@ -779,32 +739,45 @@ impl SmtpServerSession {
             SmtpServerCommand::Help(_) => {
                 self.reply(214, Some((2, 0, 0)), "See RFC 5321");
             }
-            SmtpServerCommand::StartTls => {
-                if self.tls {
-                    self.error(503, (5, 5, 1), "TLS already active");
-                } else if !self.config.extensions.starttls {
-                    self.error(502, (5, 5, 1), "Command not implemented");
-                } else {
-                    self.reply(220, Some((2, 0, 0)), "Ready to start TLS");
-                    self.input.clear();
-                    self.pos = 0;
-                    self.wait = Wait::FlushThenUpgrade;
-                }
-            }
+            SmtpServerCommand::StartTls => self.starttls(io, handle).await?,
             SmtpServerCommand::Auth {
                 mechanism,
                 initial_response,
-            } => return self.auth(&mechanism, initial_response),
+            } => self.auth(io, handle, &mechanism, initial_response).await?,
         }
 
-        None
+        Ok(Phase::Command)
     }
 
-    fn mail(
+    fn refuse(&mut self, err: SmtpServerCommandError) {
+        match err {
+            SmtpServerCommandError::Unknown => {
+                self.error(500, (5, 5, 1), "Command unrecognized");
+            }
+            SmtpServerCommandError::NotImplemented => {
+                self.error(502, (5, 5, 1), "Command not implemented");
+            }
+            SmtpServerCommandError::Syntax => {
+                self.error(501, (5, 5, 2), "Syntax error in parameters or arguments");
+            }
+            SmtpServerCommandError::Address => {
+                self.error(501, (5, 1, 3), "Invalid address syntax");
+            }
+            SmtpServerCommandError::UnknownParam(_) => {
+                self.error(555, (5, 5, 4), "Parameter not recognized");
+            }
+            SmtpServerCommandError::InvalidParam(_) => {
+                self.error(501, (5, 5, 4), "Invalid parameter");
+            }
+        }
+    }
+
+    async fn mail<V: SmtpServerIo>(
         &mut self,
+        io: Io<V>,
         reverse_path: SmtpReversePath<'static>,
         params: SmtpServerMailParams,
-    ) -> Option<SmtpServerState> {
+    ) {
         let ext = &self.config.extensions;
         let unadvertised = (params.smtputf8 && !ext.smtputf8)
             || (params.body == Some(SmtpServerBody::EightBitMime) && !ext.eight_bit_mime)
@@ -831,37 +804,46 @@ impl SmtpServerSession {
         } else if !params.smtputf8 && !reverse_path.to_string().is_ascii() {
             self.reply(553, Some((5, 6, 7)), "Address requires SMTPUTF8");
         } else {
-            self.wait = Wait::Mail(reverse_path.clone(), params.clone());
-            let state = SmtpServerYield::WantsMailFrom {
+            let sender = SmtpServerSender {
                 reverse_path,
                 params,
             };
-            return Some(SmtpCoroutineState::Yielded(state));
-        }
+            let check = io.r#yield::<SmtpServerSenderAccept, _, _>(sender.clone(), verdict_reply);
+            let reply = check.await;
 
-        None
+            if reply.as_ref().is_none_or(SmtpServerReply::is_positive) {
+                self.txn = Some(Transaction {
+                    reverse_path: sender.reverse_path,
+                    params: sender.params,
+                    recipients: Vec::new(),
+                });
+            }
+
+            self.reply_or(reply, 250, (2, 1, 0), "Sender OK");
+        }
     }
 
-    fn rcpt(
+    async fn rcpt<V: SmtpServerIo>(
         &mut self,
+        io: Io<V>,
         forward_path: Option<SmtpForwardPath<'static>>,
         params: SmtpServerRcptParams,
-    ) -> Option<SmtpServerState> {
+    ) {
         let Some(txn) = &self.txn else {
             self.error(503, (5, 5, 1), "Need MAIL command");
-            return None;
+            return;
         };
 
         let smtputf8 = txn.params.smtputf8;
 
         if txn.recipients.len() >= self.config.max_recipients {
             self.reply(452, Some((4, 5, 3)), "Too many recipients");
-            return None;
+            return;
         }
 
         if (params.notify.is_some() || params.orcpt.is_some()) && !self.config.extensions.dsn {
             self.error(555, (5, 5, 4), "Parameter not supported");
-            return None;
+            return;
         }
 
         let forward_path = match forward_path {
@@ -873,7 +855,7 @@ impl SmtpServerSession {
                     Ok(mailbox) => SmtpForwardPath(mailbox.into_static()),
                     Err(_) => {
                         self.reply(550, Some((5, 1, 1)), "Mailbox unavailable");
-                        return None;
+                        return;
                     }
                 }
             }
@@ -881,18 +863,71 @@ impl SmtpServerSession {
 
         if !smtputf8 && !forward_path.to_string().is_ascii() {
             self.reply(553, Some((5, 6, 7)), "Address requires SMTPUTF8");
-            return None;
+            return;
         }
 
-        self.wait = Wait::Rcpt(forward_path.clone(), params.clone());
-        let state = SmtpServerYield::WantsRcptTo {
+        let recipient = SmtpServerRecipient {
             forward_path,
             params,
         };
-        Some(SmtpCoroutineState::Yielded(state))
+        let check = io.r#yield::<SmtpServerRecipientAccept, _, _>(recipient.clone(), verdict_reply);
+        let reply = check.await;
+
+        if reply.as_ref().is_none_or(SmtpServerReply::is_positive)
+            && let Some(txn) = &mut self.txn
+        {
+            txn.recipients.push(recipient);
+        }
+
+        self.reply_or(reply, 250, (2, 1, 5), "Recipient OK");
     }
 
-    fn auth(&mut self, mechanism: &str, initial: Option<String>) -> Option<SmtpServerState> {
+    /// Answers STARTTLS: the 220, then the upgrade, nothing left unread.
+    ///
+    /// The session then forgets its hello, identity and transaction (RFC 3207
+    /// §4.2).
+    async fn starttls<V: SmtpServerIo>(
+        &mut self,
+        io: Io<V>,
+        handle: Handle,
+    ) -> Result<(), SmtpServerError> {
+        if self.tls {
+            self.error(503, (5, 5, 1), "TLS already active");
+            return Ok(());
+        }
+
+        if !self.config.extensions.starttls {
+            self.error(502, (5, 5, 1), "Command not implemented");
+            return Ok(());
+        }
+
+        self.reply(220, Some((2, 0, 0)), "Ready to start TLS");
+
+        io.peek(handle, |mut view| {
+            let unread = view.data().len();
+            view.consume(unread);
+        })
+        .await;
+
+        self.flush(io, handle).await?;
+
+        io.tls_accept(handle, Vec::new()).await?;
+
+        debug!("smtp stream upgraded to tls");
+        self.tls = true;
+        self.identity = None;
+        self.reset_hello();
+
+        Ok(())
+    }
+
+    async fn auth<V: SmtpServerIo>(
+        &mut self,
+        io: Io<V>,
+        handle: Handle,
+        mechanism: &str,
+        initial: Option<String>,
+    ) -> Result<(), SmtpServerError> {
         let mechanism = SaslServerMechanism::from_name(mechanism)
             .filter(|m| self.config.auth_mechanisms.contains(m));
 
@@ -903,11 +938,8 @@ impl SmtpServerSession {
         } else if self.identity.is_some() {
             self.error(503, (5, 5, 1), "Already authenticated");
         } else if self.txn.is_some() {
-            self.error(
-                503,
-                (5, 5, 1),
-                "AUTH not permitted during a mail transaction",
-            );
+            let text = "AUTH not permitted during a mail transaction";
+            self.error(503, (5, 5, 1), text);
         } else if self.config.auth_requires_tls && !self.tls {
             self.error(530, (5, 7, 0), "Must issue a STARTTLS command first");
         } else if let Some(mechanism) = mechanism {
@@ -919,7 +951,7 @@ impl SmtpServerSession {
 
                     if !Base64Codec::default().decode_vec(encoded.as_bytes(), &mut decoded) {
                         self.error(501, (5, 5, 2), "Invalid base64 data");
-                        return None;
+                        return Ok(());
                     }
 
                     Some(decoded)
@@ -927,65 +959,77 @@ impl SmtpServerSession {
             };
 
             debug!("smtp auth {} started", mechanism.name());
-            let sasl = SaslServer::new(mechanism, initial);
-            return self.auth_step(sasl, SaslServerArg::None);
+            self.auth_exchange(io, handle, mechanism, initial).await?;
         } else {
             self.error(504, (5, 5, 4), "Unrecognized authentication type");
         }
 
-        None
+        Ok(())
     }
 
-    fn auth_step(&mut self, mut sasl: SaslServer, arg: SaslServerArg) -> Option<SmtpServerState> {
-        match sasl.resume(arg) {
-            SaslServerState::Challenge(bytes) => {
-                let mut line = b"334 ".to_vec();
-                Base64Codec::default().encode_vec(&bytes, &mut line);
-                line.extend_from_slice(b"\r\n");
-                self.output.extend_from_slice(&line);
-                self.phase = Phase::ReadAuthResponse(sasl);
-                None
-            }
-            SaslServerState::Verify(creds) => {
-                self.wait = Wait::Auth(sasl);
-                Some(SmtpCoroutineState::Yielded(SmtpServerYield::WantsAuth(
-                    creds,
-                )))
-            }
-            SaslServerState::Success { authzid, authcid } => {
-                self.identity = Some(SmtpServerIdentity { authzid, authcid });
-                self.reply(235, Some((2, 7, 0)), "Authentication successful");
-                None
-            }
-            SaslServerState::Failure(SaslServerError::Cancelled) => {
-                self.error(501, (5, 0, 0), "Authentication cancelled");
-                None
-            }
-            SaslServerState::Failure(SaslServerError::Malformed) => {
-                self.error(501, (5, 5, 2), "Malformed authentication response");
-                None
-            }
-            SaslServerState::Failure(_) => {
-                self.reply(535, Some((5, 7, 8)), "Authentication credentials invalid");
-                None
-            }
-        }
-    }
+    /// Runs the exchange, one 334 and one response line per challenge.
+    async fn auth_exchange<V: SmtpServerIo>(
+        &mut self,
+        io: Io<V>,
+        handle: Handle,
+        mechanism: SaslServerMechanism,
+        initial: Option<Vec<u8>>,
+    ) -> Result<(), SmtpServerError> {
+        let sasl = pin!(sasl_server(
+            Io::<SaslServerVocab>::new(),
+            mechanism,
+            initial
+        ));
+        let mut sasl = Pump::<SaslServerVocab, _, _>::new(sasl, ReadBufferNone::default());
+        let mut reply = None;
 
-    fn auth_verdict(&mut self, mut sasl: SaslServer, reply: Option<SmtpServerReply>) {
-        let accepted = reply.as_ref().is_none_or(SmtpServerReply::is_positive);
+        let result = loop {
+            match sasl.resume() {
+                PumpState::Yielded { request, answer } => match request {
+                    SaslServerYield::Challenge(bytes) => {
+                        self.output.extend_from_slice(b"334 ");
+                        Base64Codec::default().encode_vec(&bytes, &mut self.output);
+                        self.output.extend_from_slice(b"\r\n");
 
-        match sasl.resume(SaslServerArg::Verdict(accepted)) {
-            SaslServerState::Success { authzid, authcid } => {
+                        let Some(response) = self.read_auth_response(io, handle).await? else {
+                            return Ok(());
+                        };
+
+                        answer.reply(SaslServerReply::Challenge(response));
+                    }
+                    SaslServerYield::Verify(creds) => {
+                        let verdict = verdict_reply;
+                        let check = io.r#yield::<SmtpServerCredentialsVerify, _, _>(creds, verdict);
+                        reply = check.await;
+
+                        let accepted = reply.as_ref().is_none_or(SmtpServerReply::is_positive);
+                        answer.reply(SaslServerReply::Verify(accepted));
+                    }
+                },
+                PumpState::Complete(result) => break result,
+            }
+        };
+
+        match result {
+            Ok(SaslServerIdentity { authzid, authcid }) => {
                 debug!("smtp auth succeeded");
                 self.identity = Some(SmtpServerIdentity { authzid, authcid });
                 self.reply_or(reply, 235, (2, 7, 0), "Authentication successful");
             }
-            _ => {
+            Err(SaslServerError::Cancelled) => {
+                self.error(501, (5, 0, 0), "Authentication cancelled");
+            }
+            Err(SaslServerError::Malformed) => {
+                self.error(501, (5, 5, 2), "Malformed authentication response");
+            }
+            Err(SaslServerError::Rejected) => {
                 debug!("smtp auth failed");
                 self.reply_or(reply, 535, (5, 7, 8), "Authentication credentials invalid");
+                self.failed();
             }
         }
+
+        Ok(())
     }
 
     fn ehlo_reply(&self) -> SmtpServerReply {
@@ -1042,15 +1086,25 @@ impl SmtpServerSession {
         self.helo = None;
         self.extended = false;
         self.txn = None;
-
-        if !matches!(self.phase, Phase::ReadCommand | Phase::Greet) {
-            self.phase = Phase::ReadCommand;
-        }
     }
 
     fn write(&mut self, reply: &SmtpServerReply) {
         let enhanced = self.config.extensions.enhanced_status_codes;
         reply.encode(enhanced, &mut self.output);
+    }
+
+    /// Writes a reply of the host, a 421 ending the session.
+    fn answer(&mut self, reply: &SmtpServerReply) {
+        self.write(reply);
+
+        if reply.code.code() == 421 {
+            self.end();
+        }
+    }
+
+    fn end(&mut self) {
+        debug!("smtp session ended by the host");
+        self.close = Some(Ok(()));
     }
 
     fn reply(&mut self, code: u16, enhanced: Option<(u8, u16, u16)>, text: &str) {
@@ -1066,16 +1120,23 @@ impl SmtpServerSession {
         text: &str,
     ) {
         match reply {
-            Some(reply) => self.write(&reply),
+            Some(reply) => self.answer(&reply),
             None => self.reply(code, Some(enhanced), text),
         }
     }
 
     fn error(&mut self, code: u16, enhanced: (u8, u16, u16), text: &str) {
         self.reply(code, Some(enhanced), text);
+        self.failed();
+    }
+
+    /// Counts a failed command, refused credentials included, the last one
+    /// allowed ending a session the host did not end itself.
+    fn failed(&mut self) {
         self.errors += 1;
 
-        if self.config.max_errors > 0 && self.errors >= self.config.max_errors {
+        let spent = self.config.max_errors > 0 && self.errors >= self.config.max_errors;
+        if spent && self.close.is_none() {
             debug!("smtp client failed too many commands");
             self.reply(421, Some((4, 7, 0)), "Too many errors, closing connection");
             self.close = Some(Err(SmtpServerError::TooManyErrors));
@@ -1083,11 +1144,208 @@ impl SmtpServerSession {
     }
 }
 
-/// Reads a verdict argument: `None` inside for the default reply.
-fn verdict(arg: SmtpServerArg<'_>) -> Option<Option<SmtpServerReply>> {
-    match arg {
-        SmtpServerArg::Accept => Some(None),
-        SmtpServerArg::Reply(reply) => Some(Some(reply)),
-        _ => None,
+impl fmt::Debug for SmtpServerSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SmtpServerSession")
+            .field("mode", &self.mode)
+            .field("helo", &self.helo)
+            .field("identity", &self.identity)
+            .field("tls", &self.tls)
+            .field("errors", &self.errors)
+            .finish_non_exhaustive()
+    }
+}
+
+enum Phase {
+    Command,
+    Data(Data),
+}
+
+struct Transaction {
+    reverse_path: SmtpReversePath<'static>,
+    params: SmtpServerMailParams,
+    recipients: Vec<SmtpServerRecipient>,
+}
+
+struct Data {
+    bytes: Vec<u8>,
+    size: u64,
+    too_big: bool,
+    line_start: bool,
+    cr: bool,
+}
+
+impl Data {
+    /// Takes message data from `view`, whether the terminator was found.
+    ///
+    /// Lines go in runs: only a line ending followed by a dot or by the end of
+    /// the view stops one, a dot being the only line start needing a look.
+    fn read(&mut self, view: &mut ReadView<'_>, max: u64) -> bool {
+        loop {
+            let rest = view.data();
+
+            if self.line_start {
+                match rest {
+                    [] | [b'.'] | [b'.', b'\r'] => return false,
+                    [b'.', b'\r', b'\n', ..] => {
+                        view.consume(3);
+                        return true;
+                    }
+                    [b'.', ..] => view.consume(1),
+                    _ => (),
+                }
+
+                self.line_start = false;
+                continue;
+            }
+
+            let mut len = 0;
+
+            let line_end = loop {
+                let Some(i) = memchr(b'\n', &rest[len..]) else {
+                    len = rest.len();
+                    break false;
+                };
+
+                let i = len + i;
+                len = i + 1;
+
+                let line_end = match i {
+                    0 => self.cr,
+                    i => rest[i - 1] == b'\r',
+                };
+
+                if line_end && rest.get(len).is_none_or(|&b| b == b'.') {
+                    break true;
+                }
+            };
+
+            let chunk = &rest[..len];
+
+            if chunk.is_empty() {
+                return false;
+            }
+
+            self.size += chunk.len() as u64;
+
+            if max > 0 && self.size > max {
+                self.too_big = true;
+                self.bytes = Vec::new();
+            }
+
+            if !self.too_big {
+                self.append(chunk, max);
+            }
+
+            view.consume(chunk.len());
+            self.line_start = line_end;
+            self.cr = chunk.last() == Some(&b'\r');
+        }
+    }
+
+    /// Appends `chunk` to the message, never past `max` bytes (0 for no cap).
+    ///
+    /// Doubling as `Vec` does but capped, a message under the cap holds at most
+    /// the cap, whatever the lengths of the reads.
+    fn append(&mut self, chunk: &[u8], max: u64) {
+        let need = self.bytes.len() + chunk.len();
+
+        if need > self.bytes.capacity() {
+            let max = match usize::try_from(max) {
+                Ok(0) | Err(_) => usize::MAX,
+                Ok(max) => max,
+            };
+            let capacity = self.bytes.capacity().saturating_mul(2).min(max).max(need);
+            self.bytes.reserve_exact(capacity - self.bytes.len());
+        }
+
+        self.bytes.extend_from_slice(chunk);
+    }
+}
+
+impl Default for Data {
+    fn default() -> Self {
+        Self {
+            bytes: Vec::new(),
+            size: 0,
+            too_big: false,
+            line_start: true,
+            cr: false,
+        }
+    }
+}
+
+enum Line<T> {
+    Complete(T),
+    TooLong,
+    Incomplete,
+}
+
+/// Takes the next line of `view`, CRLF or LF stripped, through `line`.
+///
+/// A line reaching `limit` without its end is dropped as it comes, then
+/// refused once its end arrives, so the view holds less than `limit` plus
+/// one read.
+fn take_line<T>(
+    view: &mut ReadView<'_>,
+    discarding: &mut bool,
+    limit: usize,
+    line: impl FnOnce(&[u8]) -> T,
+) -> Line<T> {
+    let rest = view.data();
+
+    match memchr(b'\n', rest) {
+        Some(i) => {
+            view.consume(i + 1);
+
+            if mem::take(discarding) || i + 1 > limit {
+                return Line::TooLong;
+            }
+
+            let end = match i {
+                0 => 0,
+                i if rest[i - 1] == b'\r' => i - 1,
+                i => i,
+            };
+
+            Line::Complete(line(&rest[..end]))
+        }
+        None => {
+            if rest.len() >= limit {
+                *discarding = true;
+                view.consume(rest.len());
+            }
+
+            Line::Incomplete
+        }
+    }
+}
+
+/// The reply of a verdict, `None` for the default one.
+fn verdict_reply(verdict: SmtpServerVerdict) -> Option<SmtpServerReply> {
+    match verdict {
+        SmtpServerVerdict::Accept => None,
+        SmtpServerVerdict::Reply(reply) => Some(reply),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use io_free::{buffer::Handle, io::Io};
+
+    use crate::server::session::{SmtpServer, SmtpServerConfig, SmtpServerMode, SmtpServerSession};
+
+    /// A multi-thread runtime moves a session between threads while it waits.
+    #[test]
+    fn the_session_future_is_send() {
+        fn send<T: Send>(_: T) {}
+
+        let config = SmtpServerConfig {
+            hostname: "foo.com".into(),
+            auth_requires_tls: false,
+            ..Default::default()
+        };
+        let mut session = SmtpServerSession::new(SmtpServerMode::Smtp, config);
+        send(session.serve(Io::<SmtpServer>::new(), Handle(0)));
     }
 }

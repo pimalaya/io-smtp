@@ -1,21 +1,56 @@
-//! Server-side command parser (RFC 5321 section 4.1, RFC 2033, RFC 1870,
-//! RFC 3461, RFC 4954, RFC 6152, RFC 6531).
+//! # Server command parser
 //!
-//! [`SmtpServerCommand::parse`] reads one command line, CRLF excluded.
-//! Verbs and parameter keywords are case-insensitive, `<>` is the null
-//! reverse path, a source route is accepted and ignored, and addresses
-//! may hold UTF-8 (RFC 6531).
+//! [`SmtpServerCommand::parse`] reads one command line, CRLF excluded (RFC
+//! 5321 §4.1, with the parameters of RFC 1870, 2033, 3461, 4954, 6152, 6531).
+//!
+//! Verbs and keywords are case-insensitive, `<>` is the null reverse path, a
+//! source route is accepted and ignored, and addresses may hold UTF-8.
+
+use core::{error::Error, fmt, str};
 
 use alloc::string::{String, ToString};
-use core::str;
 
 use bounded_static::IntoBoundedStatic;
-use thiserror::Error;
 
 use crate::{
     rfc3461::parameter::{SmtpDsnNotify, SmtpDsnRet, xtext_decode},
-    rfc5321::{SmtpForwardPath, SmtpMailbox, SmtpReversePath},
+    rfc5321::{
+        mailbox::SmtpMailbox,
+        path::{SmtpForwardPath, SmtpReversePath},
+    },
 };
+
+/// The failure of [`SmtpServerCommand::parse`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SmtpServerCommandError {
+    /// The verb is unknown (500).
+    Unknown,
+    /// The verb is known but not implemented (502).
+    NotImplemented,
+    /// The arguments do not follow the grammar (501).
+    Syntax,
+    /// The path is not a valid address (501).
+    Address,
+    /// A parameter keyword is unknown (555).
+    UnknownParam(String),
+    /// A parameter value is invalid, or the parameter repeated (501).
+    InvalidParam(String),
+}
+
+impl fmt::Display for SmtpServerCommandError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unknown => f.write_str("Unknown SMTP command"),
+            Self::NotImplemented => f.write_str("SMTP command not implemented"),
+            Self::Syntax => f.write_str("Invalid SMTP command syntax"),
+            Self::Address => f.write_str("Invalid SMTP address"),
+            Self::UnknownParam(param) => write!(f, "Unknown SMTP parameter {param}"),
+            Self::InvalidParam(param) => write!(f, "Invalid SMTP parameter {param}"),
+        }
+    }
+}
+
+impl Error for SmtpServerCommandError {}
 
 /// A command a client sent.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -35,8 +70,7 @@ pub enum SmtpServerCommand {
     },
     /// `RCPT TO:<forward-path> [params]`.
     Rcpt {
-        /// The recipient, `None` for the bare `<Postmaster>` of RFC 5321
-        /// section 4.5.1.
+        /// The recipient, `None` for the bare `<Postmaster>` (RFC 5321 §4.5.1).
         forward_path: Option<SmtpForwardPath<'static>>,
         /// The ESMTP parameters.
         params: SmtpServerRcptParams,
@@ -59,79 +93,9 @@ pub enum SmtpServerCommand {
     Auth {
         /// The mechanism name, as sent.
         mechanism: String,
-        /// The initial response, still base64-encoded, `=` for an empty
-        /// one.
+        /// The initial response, still base64, `=` for an empty one.
         initial_response: Option<String>,
     },
-}
-
-/// The body type of `MAIL FROM` (RFC 6152, RFC 3030).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SmtpServerBody {
-    /// `BODY=7BIT`.
-    SevenBit,
-    /// `BODY=8BITMIME`.
-    EightBitMime,
-    /// `BODY=BINARYMIME`.
-    BinaryMime,
-}
-
-/// The parameters of `MAIL FROM`.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct SmtpServerMailParams {
-    /// `SIZE=` (RFC 1870).
-    pub size: Option<u64>,
-    /// `BODY=` (RFC 6152).
-    pub body: Option<SmtpServerBody>,
-    /// `SMTPUTF8` (RFC 6531).
-    pub smtputf8: bool,
-    /// `RET=` (RFC 3461).
-    pub ret: Option<SmtpDsnRet>,
-    /// `ENVID=`, xtext-decoded (RFC 3461).
-    pub envid: Option<String>,
-    /// `AUTH=`, xtext-decoded, `<>` included (RFC 4954).
-    pub auth: Option<String>,
-}
-
-/// The `ORCPT=` parameter of `RCPT TO` (RFC 3461 section 4.2).
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SmtpServerOrcpt {
-    /// The address type, such as `rfc822`.
-    pub addr_type: String,
-    /// The original address, xtext-decoded.
-    pub addr: String,
-}
-
-/// The parameters of `RCPT TO`.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct SmtpServerRcptParams {
-    /// `NOTIFY=` (RFC 3461).
-    pub notify: Option<SmtpDsnNotify>,
-    /// `ORCPT=` (RFC 3461).
-    pub orcpt: Option<SmtpServerOrcpt>,
-}
-
-/// Failure causes of [`SmtpServerCommand::parse`].
-#[derive(Clone, Debug, Eq, Error, PartialEq)]
-pub enum SmtpServerCommandError {
-    /// The verb is unknown (500).
-    #[error("Unknown SMTP command")]
-    Unknown,
-    /// The verb is known but not implemented (502).
-    #[error("SMTP command not implemented")]
-    NotImplemented,
-    /// The arguments do not follow the grammar (501).
-    #[error("Invalid SMTP command syntax")]
-    Syntax,
-    /// The path is not a valid address (501).
-    #[error("Invalid SMTP address")]
-    Address,
-    /// A parameter keyword is unknown (555).
-    #[error("Unknown SMTP parameter {0}")]
-    UnknownParam(String),
-    /// A parameter value is invalid, or the parameter repeated (501).
-    #[error("Invalid SMTP parameter {0}")]
-    InvalidParam(String),
 }
 
 impl SmtpServerCommand {
@@ -256,6 +220,52 @@ impl SmtpServerCommand {
     }
 }
 
+/// The body type of `MAIL FROM` (RFC 6152, RFC 3030).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SmtpServerBody {
+    /// `BODY=7BIT`.
+    SevenBit,
+    /// `BODY=8BITMIME`.
+    EightBitMime,
+    /// `BODY=BINARYMIME`.
+    BinaryMime,
+}
+
+/// The parameters of `MAIL FROM`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SmtpServerMailParams {
+    /// `SIZE=` (RFC 1870).
+    pub size: Option<u64>,
+    /// `BODY=` (RFC 6152).
+    pub body: Option<SmtpServerBody>,
+    /// `SMTPUTF8` (RFC 6531).
+    pub smtputf8: bool,
+    /// `RET=` (RFC 3461).
+    pub ret: Option<SmtpDsnRet>,
+    /// `ENVID=`, xtext-decoded (RFC 3461).
+    pub envid: Option<String>,
+    /// `AUTH=`, xtext-decoded, `<>` included (RFC 4954).
+    pub auth: Option<String>,
+}
+
+/// The `ORCPT=` parameter of `RCPT TO` (RFC 3461 section 4.2).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SmtpServerOrcpt {
+    /// The address type, such as `rfc822`.
+    pub addr_type: String,
+    /// The original address, xtext-decoded.
+    pub addr: String,
+}
+
+/// The parameters of `RCPT TO`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SmtpServerRcptParams {
+    /// `NOTIFY=` (RFC 3461).
+    pub notify: Option<SmtpDsnNotify>,
+    /// `ORCPT=` (RFC 3461).
+    pub orcpt: Option<SmtpServerOrcpt>,
+}
+
 /// The one argument of a hello command, extra words being tolerated.
 fn single_arg(args: Option<&str>) -> Result<&str, SmtpServerCommandError> {
     let arg = args.and_then(|a| a.split(' ').find(|w| !w.is_empty()));
@@ -275,8 +285,7 @@ fn strip_prefix_no_case<'a>(s: &'a str, prefix: &str) -> Result<&'a str, SmtpSer
     }
 }
 
-/// Splits `<path> params` into the path content and the parameters,
-/// a source route being dropped.
+/// Splits `<path> params` in two, a source route dropped.
 fn split_path(s: &str) -> Result<(&str, &str), SmtpServerCommandError> {
     let s = s.trim_start_matches(' ');
     let s = s.strip_prefix('<').ok_or(SmtpServerCommandError::Syntax)?;
@@ -470,6 +479,7 @@ mod tests {
 
     use crate::{
         rfc3461::parameter::{SmtpDsnNotify, SmtpDsnRet},
+        rfc5321::path::SmtpReversePath,
         server::command::*,
     };
 
@@ -717,5 +727,54 @@ mod tests {
     fn invalid_utf8_is_a_syntax_error() {
         let err = SmtpServerCommand::parse(b"MAIL FROM:<\xff@b>").unwrap_err();
         assert_eq!(err, SmtpServerCommandError::Syntax);
+    }
+
+    #[test]
+    fn edge_arguments_are_read_or_refused() {
+        let line = r#"MAIL FROM:<"a\>b\"c"@x.example>"#;
+        let SmtpServerCommand::Mail { reverse_path, .. } = parse(line).unwrap() else {
+            panic!();
+        };
+        assert_eq!(reverse_path.to_string(), r#"<"a\>b\"c"@x.example>"#);
+
+        let line = "RCPT TO:<a@b.example> NOTIFY=delay,Failure";
+        let SmtpServerCommand::Rcpt { params, .. } = parse(line).unwrap() else {
+            panic!();
+        };
+        assert_eq!(
+            params.notify,
+            Some(SmtpDsnNotify::DELAY | SmtpDsnNotify::FAILURE)
+        );
+
+        let cases = vec![
+            ("AUTH PLAIN ", SmtpServerCommandError::Syntax),
+            ("HELO a\x01b", SmtpServerCommandError::Syntax),
+            ("RCPT TO:<@a.example:>", SmtpServerCommandError::Address),
+            ("RCPT TO:<@a.example>", SmtpServerCommandError::Address),
+            (
+                "MAIL FROM:<a@b.example> SMTPUTF8=yes",
+                SmtpServerCommandError::InvalidParam("SMTPUTF8".into()),
+            ),
+            (
+                "MAIL FROM:<a@b.example> SMTPUTF8 SMTPUTF8",
+                SmtpServerCommandError::InvalidParam("SMTPUTF8".into()),
+            ),
+            (
+                "MAIL FROM:<a@b.example> RET=BODY",
+                SmtpServerCommandError::InvalidParam("RET".into()),
+            ),
+            (
+                "RCPT TO:<a@b.example> ORCPT=rfc822;",
+                SmtpServerCommandError::InvalidParam("ORCPT".into()),
+            ),
+            (
+                "RCPT TO:<a@b.example> ORCPT=rfc_822;a@b.example",
+                SmtpServerCommandError::InvalidParam("ORCPT".into()),
+            ),
+        ];
+
+        for (line, expected) in cases {
+            assert_eq!(parse(line).unwrap_err(), expected, "{line:?}");
+        }
     }
 }

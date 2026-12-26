@@ -1,198 +1,71 @@
-//! SMTP RSET coroutine; aborts the current mail transaction.
+//! # SMTP RSET (RFC 5321 §4.1.1.5)
 //!
-//! # Example
+//! Aborts the current mail transaction.
+//!
+//! ## Example
 //!
 //! ```rust,no_run
 //! use std::{
 //!     io::{Read, Write},
 //!     net::TcpStream,
+//!     pin::pin,
 //! };
 //!
 //! use io_smtp::{
-//!     coroutine::{SmtpCoroutine, SmtpCoroutineState, SmtpYield},
-//!     rfc5321::rset::SmtpRset,
+//!     coroutine::{Smtp, SmtpOutput, SmtpYield},
+//!     rfc5321::rset::smtp_rset,
 //! };
+//! use io_free::{
+//!     buffer::{Handle, ReadBuffer},
+//!     io::Io,
+//!     pump::{Pump, PumpState},
+//! };
+//! use io_net::{NetAnswer, NetOutput, NetYield};
 //!
-//! // Ready stream needed (TCP-connected, TLS-negociated, SMTP-handshaked)
+//! // A connected stream, TLS done, session open
 //! let mut stream = TcpStream::connect("localhost:25").unwrap();
 //!
-//! let mut buf = [0u8; 4096];
+//! let coroutine = pin!(smtp_rset(Io::<Smtp>::new(), Handle(0)));
+//! let buffer = ReadBuffer::new(4096, 128 * 1024);
+//! let mut pump = Pump::<Smtp, _, _>::new(coroutine, buffer);
 //!
-//! let mut coroutine = SmtpRset::new();
-//! let mut arg = None;
-//!
-//! loop {
-//!     match coroutine.resume(arg.take()) {
-//!         SmtpCoroutineState::Yielded(SmtpYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
+//! let output = loop {
+//!     match pump.resume() {
+//!         PumpState::Yielded { request: ask, mut answer } => {
+//!             match ask {
+//!                 SmtpYield::Net(NetYield::Write(params)) => {
+//!                     stream.write_all(&params.bytes).unwrap();
+//!                     answer.reply(SmtpOutput::Net(NetOutput::Write(Ok(()))));
+//!                 }
+//!                 SmtpYield::Net(NetYield::Read(params)) => {
+//!                     let spare = answer.spare(params.handle).unwrap();
+//!                     let n = stream.read(spare).unwrap();
+//!                     answer.filled(params.handle, n);
+//!                 }
+//!                 _ => unreachable!("RSET only reads and writes"),
+//!             }
 //!         }
-//!         SmtpCoroutineState::Yielded(SmtpYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         SmtpCoroutineState::Complete(Ok(())) => break,
-//!         SmtpCoroutineState::Complete(Err(err)) => panic!("{err}"),
+//!         PumpState::Complete(output) => break output,
 //!     }
-//! }
+//! };
+//!
+//! output.unwrap();
 //! ```
 
-use core::fmt;
-
-use alloc::{string::String, vec::Vec};
-
+use io_free::{buffer::Handle, io::Io};
 use log::debug;
-use thiserror::Error;
 
-use crate::{coroutine::*, rfc5321::SmtpReplyCode, send::*, smtp_try};
+use crate::{
+    coroutine::SmtpIo,
+    rfc5321::reply_code::SmtpReplyCode,
+    send::{SmtpCommandError, smtp_command_reply, smtp_command_send},
+};
 
-/// The RSET command (RFC 5321 §4.1.1.5).
-pub struct SmtpRsetCommand;
+/// Sends `RSET`, aborting the current mail transaction.
+pub async fn smtp_rset<V: SmtpIo>(io: Io<V>, handle: Handle) -> Result<(), SmtpCommandError> {
+    let reply = smtp_command_send(io, handle, b"RSET\r\n").await;
+    smtp_command_reply("RSET", reply, &[SmtpReplyCode::OK])?;
 
-impl From<SmtpRsetCommand> for Vec<u8> {
-    fn from(_: SmtpRsetCommand) -> Vec<u8> {
-        b"RSET\r\n".to_vec()
-    }
-}
-
-/// Failure causes during the SMTP RSET exchange.
-#[derive(Clone, Debug, Error)]
-pub enum SmtpRsetError {
-    /// The server rejected the RSET command.
-    #[error("SMTP RSET failed: rejected {code} {message}")]
-    Rejected {
-        /// The reply code.
-        code: u16,
-        /// The reply text.
-        message: String,
-    },
-    /// The underlying command exchange failed.
-    #[error("SMTP RSET failed: {0}")]
-    Send(#[from] SmtpCommandSendError),
-}
-
-/// I/O-free SMTP RSET coroutine.
-pub struct SmtpRset {
-    state: State,
-}
-
-impl SmtpRset {
-    /// Creates the coroutine.
-    pub fn new() -> Self {
-        Self {
-            state: State::Send(SmtpCommandSend::new(SmtpRsetCommand)),
-        }
-    }
-}
-
-impl Default for SmtpRset {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl SmtpCoroutine for SmtpRset {
-    type Yield = SmtpYield;
-    type Return = Result<(), SmtpRsetError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> SmtpCoroutineState<Self::Yield, Self::Return> {
-        match &mut self.state {
-            State::Send(send) => {
-                let out = smtp_try!(send, arg);
-
-                if out.response.code == SmtpReplyCode::OK {
-                    debug!("rset accepted");
-                    return SmtpCoroutineState::Complete(Ok(()));
-                }
-
-                let code = out.response.code.code();
-                let message = out.response.message();
-                SmtpCoroutineState::Complete(Err(SmtpRsetError::Rejected { code, message }))
-            }
-        }
-    }
-}
-
-enum State {
-    Send(SmtpCommandSend<SmtpRsetCommand>),
-}
-
-impl fmt::Display for State {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Send(_) => f.write_str("send rset"),
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use alloc::vec::Vec;
-
-    use crate::{rfc5321::rset::*, send::SmtpCommandSendError};
-
-    #[test]
-    fn success_returns_ok() {
-        let mut rset = SmtpRset::new();
-
-        let bytes = expect_wants_write(&mut rset, None);
-        assert_eq!(bytes, b"RSET\r\n");
-
-        expect_wants_read(&mut rset);
-        expect_complete_ok(&mut rset, b"250 OK\r\n");
-    }
-
-    #[test]
-    fn rejected_returns_rejected_error() {
-        let mut rset = SmtpRset::new();
-        let _ = expect_wants_write(&mut rset, None);
-        expect_wants_read(&mut rset);
-
-        let err = expect_complete_err(&mut rset, b"500 syntax error\r\n");
-        let SmtpRsetError::Rejected { code, message } = err else {
-            panic!("expected SmtpRsetError::Rejected, got {err:?}");
-        };
-        assert_eq!(code, 500);
-        assert_eq!(message, "syntax error");
-    }
-
-    #[test]
-    fn eof_returns_eof_error() {
-        let mut rset = SmtpRset::new();
-        let _ = expect_wants_write(&mut rset, None);
-        expect_wants_read(&mut rset);
-
-        let err = expect_complete_err(&mut rset, b"");
-        assert!(matches!(
-            err,
-            SmtpRsetError::Send(SmtpCommandSendError::Eof)
-        ));
-    }
-
-    fn expect_wants_write(cor: &mut SmtpRset, arg: Option<&[u8]>) -> Vec<u8> {
-        match cor.resume(arg) {
-            SmtpCoroutineState::Yielded(SmtpYield::WantsWrite(bytes)) => bytes,
-            state => panic!("expected WantsWrite, got {state:?}"),
-        }
-    }
-
-    fn expect_wants_read(cor: &mut SmtpRset) {
-        match cor.resume(None) {
-            SmtpCoroutineState::Yielded(SmtpYield::WantsRead) => {}
-            state => panic!("expected WantsRead, got {state:?}"),
-        }
-    }
-
-    fn expect_complete_ok(cor: &mut SmtpRset, reply: &[u8]) {
-        match cor.resume(Some(reply)) {
-            SmtpCoroutineState::Complete(Ok(())) => {}
-            state => panic!("expected Complete(Ok), got {state:?}"),
-        }
-    }
-
-    fn expect_complete_err(cor: &mut SmtpRset, reply: &[u8]) -> SmtpRsetError {
-        match cor.resume(Some(reply)) {
-            SmtpCoroutineState::Complete(Err(err)) => err,
-            state => panic!("expected Complete(Err), got {state:?}"),
-        }
-    }
+    debug!("rset accepted");
+    Ok(())
 }

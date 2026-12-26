@@ -1,6 +1,5 @@
-//! RFC 1870: SMTP Service Extension for Message Size Declaration.
+//! # RFC 1870: message size declaration
 //!
-//! Parses the SIZE capability advertised in the EHLO response, the
-//! maximum message size the server accepts.
+//! The SIZE capability, the largest message the server accepts.
 
 pub mod size;

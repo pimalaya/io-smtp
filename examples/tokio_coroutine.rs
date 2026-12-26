@@ -1,15 +1,15 @@
-//! Async, tokio-rustls example: same shape as `std_coroutine` but on
-//! top of `tokio::net::TcpStream` + `tokio_rustls::TlsConnector`. The
-//! coroutine itself is identical; only the I/O glue changes.
+//! # Tokio coroutine
+//!
+//! The `std_coroutine` example on tokio and tokio-rustls: the coroutine is the
+//! same, only the I/O around it changes.
 //!
 //! Run with: `HOST=smtp.example.org cargo run --example tokio_coroutine`
 
-use std::{env, error::Error, sync::Arc};
+use std::{env, error::Error, pin::pin, sync::Arc};
 
-use io_smtp::{
-    coroutine::{SmtpCoroutine, SmtpCoroutineState, SmtpYield},
-    rfc5321::greeting::SmtpGreetingGet,
-};
+use io_free::{buffer::*, io::*, pump::*};
+use io_net::*;
+use io_smtp::{coroutine::*, rfc5321::greeting::smtp_greeting_get};
 use rustls::{ClientConfig, crypto::ring, pki_types::ServerName};
 use rustls_platform_verifier::ConfigVerifierExt;
 use tokio::{
@@ -36,26 +36,32 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let sock = TcpStream::connect((host.as_str(), port)).await?;
     let mut stream = connector.connect(server_name, sock).await?;
 
-    let mut buf = [0u8; 4096];
+    let coroutine = pin!(smtp_greeting_get(Io::<Smtp>::new(), Handle(0)));
+    let mut pump = Pump::<Smtp, _, _>::new(coroutine, ReadBuffer::new(4096, 128 * 1024));
 
-    let mut coroutine = SmtpGreetingGet::new();
-    let mut arg = None;
+    let output = loop {
+        match pump.resume() {
+            PumpState::Yielded {
+                request: ask,
+                mut answer,
+            } => match ask {
+                SmtpYield::Net(NetYield::Read(params)) => {
+                    let n = stream.read(answer.spare(params.handle)?).await?;
+                    answer.filled(params.handle, n);
+                }
+                SmtpYield::Net(NetYield::Write(params)) => {
+                    stream.write_all(&params.bytes).await?;
+                    stream.flush().await?;
 
-    let greeting = loop {
-        match coroutine.resume(arg.take()) {
-            SmtpCoroutineState::Yielded(SmtpYield::WantsWrite(bytes)) => {
-                stream.write_all(&bytes).await?;
-            }
-            SmtpCoroutineState::Yielded(SmtpYield::WantsRead) => {
-                let n = stream.read(&mut buf).await?;
-                arg = Some(&buf[..n]);
-            }
-            SmtpCoroutineState::Complete(Ok(greeting)) => break greeting,
-            SmtpCoroutineState::Complete(Err(err)) => return Err(err.into()),
+                    answer.reply(SmtpOutput::Net(NetOutput::Write(Ok(()))));
+                }
+                _ => return Err("unexpected transport request".into()),
+            },
+            PumpState::Complete(output) => break output,
         }
     };
 
-    println!("{greeting:?}");
+    println!("{:?}", output?);
 
     Ok(())
 }

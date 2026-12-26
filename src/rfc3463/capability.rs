@@ -1,8 +1,6 @@
-//! ENHANCEDSTATUSCODES EHLO capability (RFC 3463 §4).
+//! # ENHANCEDSTATUSCODES capability
+//!
+//! The EHLO keyword of enhanced status codes (RFC 3463 §4).
 
-/// EHLO capability keyword for enhanced status codes.
-///
-/// Use with `SmtpEhloResponse::has_capability(ENHANCEDSTATUSCODES)` to
-/// check whether the server includes RFC 3463 enhanced status codes
-/// in its replies.
+/// The EHLO keyword telling that replies carry enhanced status codes.
 pub const ENHANCEDSTATUSCODES: &str = "ENHANCEDSTATUSCODES";

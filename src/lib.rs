@@ -4,110 +4,98 @@
 
 //! # io-smtp
 //!
-//! I/O-free SMTP client coroutines and SMTP/LMTP server session:
-//! every network exchange is a resumable state machine emitting read
-//! and write requests instead of performing I/O itself, so the caller
-//! owns the socket and pumps the coroutine (see the std feature for a
-//! ready-made std-blocking client pump).
+//! I/O-free SMTP: client coroutines and their commands, an SMTP and LMTP
+//! server session, and an io-pim backend. Nothing here opens a socket: each
+//! exchange asks its host for reads and writes, so the caller owns the
+//! streams and needs no runtime.
 //!
 //! ## Features
 //!
 //! The wire-format types (reply codes, enhanced status codes, paths,
-//! addresses, parameters, capabilities) compile in every build. The
-//! `client` feature (default) adds the client coroutines, `server` the
-//! server side ([`server`]), `std` the std-blocking client on top of
-//! `client`, and the TLS features (`rustls-ring`, `rustls-aws`,
-//! `native-tls`) its end-to-end connect.
+//! parameters, capabilities) build in every configuration. `client` (default)
+//! adds the client coroutines and commands, `server` the server side, `pim`
+//! the io-pim backend, `scram` (default) the SCRAM-SHA-256 mechanism, `url`
+//! reading a transport from a URL. Every configuration is no_std. `client`
+//! and `server` pull io-free and io-net, `client` io-random too.
+//!
+//! There is no TLS nor runtime feature: sockets, TLS and proxies belong to
+//! the net module of the application's catalogue (io-free's `app!`), the
+//! random bytes of a SCRAM client nonce left empty to its random module.
 //!
 //! ## The coroutine contract
 //!
-//! Every coroutine implements [`coroutine::SmtpCoroutine`], whose
-//! resume method takes an optional byte slice and yields a
-//! [`coroutine::SmtpCoroutineState`]: either an intermediate
-//! [`coroutine::SmtpYield`] asking the caller to read bytes from the
-//! stream (fed back on the next resume, an empty slice signalling
-//! EOF) or to write the yielded bytes, or a terminal value carrying
-//! the result. Each module ships a runnable example of the pump loop,
-//! and [`client::SmtpClientStd`] implements it once for blocking std
-//! streams.
+//! A client coroutine is an `async fn` taking a vocabulary token
+//! ([`io_free::io::Io`]) and a stream handle ([`io_free::buffer::Handle`]).
+//! Each request it awaits (io-net's network requests, io-random's bytes)
+//! suspends it till its host answers, through a [`io_free::pump::Pump`];
+//! reads land in the host's bounded buffers.
 //!
-//! Most coroutines delegate their wire exchange to
-//! [`send::SmtpCommandSend`], the base coroutine owning the
-//! serialise, write, read and parse cycle; they only interpret the
-//! parsed reply code. The exceptions are the pure read coroutines
-//! (the greeting and EHLO ones), which own their read loop because
-//! nothing is written first, or because the multi-line reply needs
-//! dedicated parsing.
+//! Most coroutines send through [`send::smtp_command_send`], one command and
+//! its reply, and only read the reply code. Each command module compiles an
+//! example of the pump loop; an application runs them on its catalogue
+//! instead, through [`client::SmtpRun`].
 //!
-//! ## Layout: one folder per RFC
+//! ## Layout
 //!
-//! The source tree mirrors the SMTP specification landscape, one
-//! module per RFC. [`rfc5321`] hosts the SMTP core: the coroutines
-//! for the greeting, the EHLO and HELO handshakes, the mail
-//! transaction (MAIL FROM, RCPT TO, DATA with dot-stuffing), NOOP,
-//! RSET, QUIT and a raw passthrough, next to the flattened
-//! wire-format types (reply codes, responses, paths, domains,
-//! parameters). The extensions follow: [`rfc1870`] (message size
-//! declaration), [`rfc3207`] (STARTTLS), [`rfc3461`] (delivery status
-//! notifications), [`rfc3463`] (enhanced status codes) and [`rfc4954`]
-//! (the AUTH command and its continuation data).
+//! One module per RFC. [`rfc5321`] is the SMTP core: the greeting, EHLO,
+//! HELO, MAIL, RCPT, DATA, NOOP, RSET, QUIT and raw coroutines, beside the
+//! wire-format types, one module per type (no `types` catch-all, no `utils`:
+//! a helper lives beside its user).
 //!
-//! Authentication mechanisms split in two. [`rfc7628`] (OAUTHBEARER)
-//! and [`rfc7677`] (SCRAM-SHA-256, behind the scram feature) specify
-//! cryptographic or transport behaviour beyond plain SASL framing, so
-//! they live under their own RFC module. [`sasl`] hosts the
-//! mechanisms with no such glue: PLAIN, LOGIN, ANONYMOUS and XOAUTH2.
+//! The extensions follow: [`rfc1870`] (SIZE), [`rfc3207`] (STARTTLS),
+//! [`rfc3461`] (DSN), [`rfc3463`] (enhanced status codes), [`rfc4954`] (AUTH).
+//! [`rfc7628`] (OAUTHBEARER) and [`rfc7677`] (SCRAM-SHA-256) carry more than
+//! SASL framing; [`sasl`] holds PLAIN, LOGIN, ANONYMOUS and XOAUTH2.
 //!
-//! Code spanning the RFC modules lives at the crate root:
-//! [`coroutine`] defines the coroutine contract and the smtp_try
-//! macro, [`send`] the base send-one-command coroutine, [`message`]
-//! the composite whole-message send coroutine, [`session`] the
-//! composite session-opening coroutine, the private utils module the shared
-//! byte-escaping and parser helpers, and [`client`] the optional
-//! std-blocking client (std feature) exposing one method per
-//! coroutine plus, with a TLS feature enabled, an end-to-end connect
-//! covering transport, STARTTLS and SASL.
+//! The crate root holds what spans RFCs: [`coroutine`] (the SMTP vocabulary),
+//! [`send`] (one command), [`message`] (one whole message) and [`session`]
+//! (opening a session, with its error and transport table as submodules).
+//!
+//! [`client`] holds the commands: [`client::SmtpRun`] and
+//! [`client::SmtpRunAsync`], generated by io-free's `run_traits!` over any
+//! catalogue, and [`client::SmtpSession`], the stream and lost flag lent from
+//! command to command; its error is a submodule. [`pim`] binds the client to
+//! io-pim's contract: a submission opening its own session each time.
 //!
 //! ## Opening a session
 //!
-//! [`session`] provides `SmtpSessionOpen`, the composite coroutine
-//! covering everything between an address and an authenticated session:
-//! transport selection, the greeting, the EHLO exchange, the optional
-//! STARTTLS upgrade with a second EHLO over TLS, and the SASL exchange.
-//! It yields transport requests (connect this socket, upgrade that one)
-//! alongside the usual reads and writes, so a caller on any runtime
-//! answers them with its own sockets and inherits the ordering. The std
-//! client is a thirty-line pump over it.
+//! [`session::smtp_session_open`] covers everything between an address and an
+//! authenticated session: transport, greeting, EHLO, STARTTLS and a second
+//! EHLO, then SASL. It asks for connects and TLS upgrades beside reads and
+//! writes, so any net module answers them with its own sockets.
 //!
 //! ## Serving
 //!
-//! [`server`] holds the other side: a command parser, a reply writer
-//! and `SmtpServerSession`, one state machine for SMTP submission and
-//! LMTP. It is fed the bytes the caller reads and yields the bytes to
-//! write next to the decisions only the caller can take (credentials,
-//! sender, recipients, message, TLS upgrade), authenticating through
-//! the server side of io-sasl.
+//! [`server`] holds the other side: a command parser, a reply writer, and
+//! `SmtpServerSession`, an SMTP or LMTP session on io-free asking its host for
+//! the stream and for what only the host decides (credentials, sender,
+//! recipients, message). AUTH runs on io-sasl's server side.
 //!
 //! ## Conventions
 //!
-//! The crate is unconditionally no_std; alloc is always required,
-//! std only under the std feature. Public items carry the bare
-//! Smtp domain prefix (SMTP is not versioned). Coroutine errors
-//! normalise to the shape "SMTP operation failed: cause", and RFC
-//! wire tokens (mechanism names, capability keywords) keep their
-//! exact spelling.
+//! no_std with alloc, whatever the features. Public items carry the bare
+//! `Smtp` prefix (SMTP has no version), RFC tokens keep their wire spelling.
+//! The behaviour rules live in cairn/spec/, the history in cairn/log/.
+//!
+//! Errors are written by hand and read "SMTP operation failed: detail"; one
+//! wrapping another prints its own level and returns the other as its source.
+//! A command with no failure of its own fails with [`send::SmtpCommandError`],
+//! which names it. The client error forwards each command error as is.
 
 extern crate alloc;
-#[cfg(feature = "std")]
-extern crate std;
 
-#[cfg(feature = "std")]
-#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
+#[cfg(feature = "client")]
+#[cfg_attr(docsrs, doc(cfg(feature = "client")))]
 pub mod client;
+#[cfg(feature = "client")]
+#[cfg_attr(docsrs, doc(cfg(feature = "client")))]
 pub mod coroutine;
 #[cfg(feature = "client")]
 #[cfg_attr(docsrs, doc(cfg(feature = "client")))]
 pub mod message;
+#[cfg(feature = "pim")]
+#[cfg_attr(docsrs, doc(cfg(feature = "pim")))]
+pub mod pim;
 pub mod rfc1870;
 pub mod rfc3207;
 pub mod rfc3461;
@@ -123,8 +111,6 @@ pub mod rfc7677;
 #[cfg(feature = "client")]
 #[cfg_attr(docsrs, doc(cfg(feature = "client")))]
 pub mod sasl;
-#[cfg(any(feature = "client", feature = "server"))]
-mod scan;
 #[cfg(feature = "client")]
 #[cfg_attr(docsrs, doc(cfg(feature = "client")))]
 pub mod send;
@@ -134,4 +120,3 @@ pub mod server;
 #[cfg(feature = "client")]
 #[cfg_attr(docsrs, doc(cfg(feature = "client")))]
 pub mod session;
-pub(crate) mod utils;

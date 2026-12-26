@@ -1,53 +1,66 @@
-//! SMTP NOOP coroutine, useful as keep-alive or round-trip probe.
+//! # SMTP NOOP (RFC 5321 §4.1.1.9)
 //!
-//! # Example
+//! A keep-alive or round-trip probe.
+//!
+//! ## Example
 //!
 //! ```rust,no_run
 //! use std::{
 //!     io::{Read, Write},
 //!     net::TcpStream,
+//!     pin::pin,
 //! };
 //!
 //! use io_smtp::{
-//!     coroutine::{SmtpCoroutine, SmtpCoroutineState, SmtpYield},
-//!     rfc5321::noop::SmtpNoop,
+//!     coroutine::{Smtp, SmtpOutput, SmtpYield},
+//!     rfc5321::noop::smtp_noop,
 //! };
+//! use io_free::{
+//!     buffer::{Handle, ReadBuffer},
+//!     io::Io,
+//!     pump::{Pump, PumpState},
+//! };
+//! use io_net::{NetAnswer, NetOutput, NetYield};
 //!
-//! // Ready stream needed (TCP-connected, TLS-negociated, SMTP-handshaked)
+//! // A connected stream, TLS done, session open
 //! let mut stream = TcpStream::connect("localhost:25").unwrap();
 //!
-//! let mut buf = [0u8; 4096];
+//! let coroutine = pin!(smtp_noop(Io::<Smtp>::new(), Handle(0)));
+//! let buffer = ReadBuffer::new(4096, 128 * 1024);
+//! let mut pump = Pump::<Smtp, _, _>::new(coroutine, buffer);
 //!
-//! let mut coroutine = SmtpNoop::new();
-//! let mut arg = None;
-//!
-//! loop {
-//!     match coroutine.resume(arg.take()) {
-//!         SmtpCoroutineState::Yielded(SmtpYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
+//! let output = loop {
+//!     match pump.resume() {
+//!         PumpState::Yielded { request: ask, mut answer } => {
+//!             match ask {
+//!                 SmtpYield::Net(NetYield::Write(params)) => {
+//!                     stream.write_all(&params.bytes).unwrap();
+//!                     answer.reply(SmtpOutput::Net(NetOutput::Write(Ok(()))));
+//!                 }
+//!                 SmtpYield::Net(NetYield::Read(params)) => {
+//!                     let spare = answer.spare(params.handle).unwrap();
+//!                     let n = stream.read(spare).unwrap();
+//!                     answer.filled(params.handle, n);
+//!                 }
+//!                 _ => unreachable!("NOOP only reads and writes"),
+//!             }
 //!         }
-//!         SmtpCoroutineState::Yielded(SmtpYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         SmtpCoroutineState::Complete(Ok(())) => break,
-//!         SmtpCoroutineState::Complete(Err(err)) => panic!("{err}"),
+//!         PumpState::Complete(output) => break output,
 //!     }
-//! }
+//! };
+//!
+//! output.unwrap();
 //! ```
-
-use core::fmt;
 
 use alloc::{string::String, vec::Vec};
 
+use io_free::{buffer::Handle, io::Io};
 use log::debug;
-use thiserror::Error;
 
 use crate::{
-    coroutine::*,
-    rfc5321::{SmtpReplyCode, SmtpString},
-    send::*,
-    smtp_try,
+    coroutine::SmtpIo,
+    rfc5321::{reply_code::SmtpReplyCode, string::SmtpString},
+    send::{SmtpCommandError, smtp_command_reply, smtp_command_send},
 };
 
 /// The NOOP command (RFC 5321 §4.1.1.9).
@@ -70,145 +83,34 @@ impl<'a> From<SmtpNoopCommand<'a>> for Vec<u8> {
     }
 }
 
-/// Failure causes during the SMTP NOOP exchange.
-#[derive(Clone, Debug, Error)]
-pub enum SmtpNoopError {
-    /// The server rejected the NOOP command.
-    #[error("SMTP NOOP failed: rejected {code} {message}")]
-    Rejected {
-        /// The reply code.
-        code: u16,
-        /// The reply text.
-        message: String,
-    },
-    /// The underlying command exchange failed.
-    #[error("SMTP NOOP failed: {0}")]
-    Send(#[from] SmtpCommandSendError),
-}
+/// Sends `NOOP`.
+pub async fn smtp_noop<V: SmtpIo>(io: Io<V>, handle: Handle) -> Result<(), SmtpCommandError> {
+    let reply = smtp_command_send(io, handle, b"NOOP\r\n").await;
+    smtp_command_reply("NOOP", reply, &[SmtpReplyCode::OK])?;
 
-/// I/O-free SMTP NOOP coroutine.
-pub struct SmtpNoop {
-    state: State,
-}
-
-impl SmtpNoop {
-    /// Creates the coroutine.
-    pub fn new() -> Self {
-        Self {
-            state: State::Send(SmtpCommandSend::new(SmtpNoopCommand { string: None })),
-        }
-    }
-}
-
-impl Default for SmtpNoop {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl SmtpCoroutine for SmtpNoop {
-    type Yield = SmtpYield;
-    type Return = Result<(), SmtpNoopError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> SmtpCoroutineState<Self::Yield, Self::Return> {
-        match &mut self.state {
-            State::Send(send) => {
-                let out = smtp_try!(send, arg);
-
-                if out.response.code == SmtpReplyCode::OK {
-                    debug!("noop accepted");
-                    return SmtpCoroutineState::Complete(Ok(()));
-                }
-
-                let code = out.response.code.code();
-                let message = out.response.message();
-                SmtpCoroutineState::Complete(Err(SmtpNoopError::Rejected { code, message }))
-            }
-        }
-    }
-}
-
-enum State {
-    Send(SmtpCommandSend<SmtpNoopCommand<'static>>),
-}
-
-impl fmt::Display for State {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Send(_) => f.write_str("send noop"),
-        }
-    }
+    debug!("noop accepted");
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use alloc::vec::Vec;
 
-    use crate::{rfc5321::noop::*, send::SmtpCommandSendError};
+    use crate::rfc5321::{
+        noop::SmtpNoopCommand, string::SmtpString, syntax_error::SmtpSyntaxError,
+    };
 
     #[test]
-    fn success_returns_ok() {
-        let mut noop = SmtpNoop::new();
+    fn noop_string_crlf() {
+        let err = SmtpString::try_from("x\r\nMAIL FROM:<>").unwrap_err();
+        assert_eq!(err, SmtpSyntaxError::String);
 
-        let bytes = expect_wants_write(&mut noop, None);
-        assert_eq!(bytes, b"NOOP\r\n");
-
-        expect_wants_read(&mut noop);
-        expect_complete_ok(&mut noop, b"250 OK\r\n");
-    }
-
-    #[test]
-    fn rejected_returns_rejected_error() {
-        let mut noop = SmtpNoop::new();
-        let _ = expect_wants_write(&mut noop, None);
-        expect_wants_read(&mut noop);
-
-        let err = expect_complete_err(&mut noop, b"500 syntax error\r\n");
-        let SmtpNoopError::Rejected { code, message } = err else {
-            panic!("expected SmtpNoopError::Rejected, got {err:?}");
-        };
-        assert_eq!(code, 500);
-        assert_eq!(message, "syntax error");
-    }
-
-    #[test]
-    fn eof_returns_eof_error() {
-        let mut noop = SmtpNoop::new();
-        let _ = expect_wants_write(&mut noop, None);
-        expect_wants_read(&mut noop);
-
-        let err = expect_complete_err(&mut noop, b"");
-        assert!(matches!(
-            err,
-            SmtpNoopError::Send(SmtpCommandSendError::Eof)
-        ));
-    }
-
-    fn expect_wants_write(cor: &mut SmtpNoop, arg: Option<&[u8]>) -> Vec<u8> {
-        match cor.resume(arg) {
-            SmtpCoroutineState::Yielded(SmtpYield::WantsWrite(bytes)) => bytes,
-            state => panic!("expected WantsWrite, got {state:?}"),
+        let string = SmtpString::try_from("\"still here\"").unwrap();
+        let wire: Vec<u8> = SmtpNoopCommand {
+            string: Some(string),
         }
-    }
+        .into();
 
-    fn expect_wants_read(cor: &mut SmtpNoop) {
-        match cor.resume(None) {
-            SmtpCoroutineState::Yielded(SmtpYield::WantsRead) => {}
-            state => panic!("expected WantsRead, got {state:?}"),
-        }
-    }
-
-    fn expect_complete_ok(cor: &mut SmtpNoop, reply: &[u8]) {
-        match cor.resume(Some(reply)) {
-            SmtpCoroutineState::Complete(Ok(())) => {}
-            state => panic!("expected Complete(Ok), got {state:?}"),
-        }
-    }
-
-    fn expect_complete_err(cor: &mut SmtpNoop, reply: &[u8]) -> SmtpNoopError {
-        match cor.resume(Some(reply)) {
-            SmtpCoroutineState::Complete(Err(err)) => err,
-            state => panic!("expected Complete(Err), got {state:?}"),
-        }
+        assert_eq!(wire, b"NOOP \"still here\"\r\n");
     }
 }

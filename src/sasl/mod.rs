@@ -1,9 +1,8 @@
-//! SASL mechanisms wrapped behind the SMTP AUTH verb (RFC 4954).
+//! # SASL mechanisms
 //!
-//! Mechanisms whose RFC defines no protocol-specific glue
-//! (PLAIN/LOGIN/ANONYMOUS/XOAUTH2) live here. Mechanisms whose RFC
-//! specifies extra cryptographic or transport behaviour
-//! (OAUTHBEARER, SCRAM-SHA-256) live under their own RFC folder.
+//! The mechanisms with no SMTP glue beyond the AUTH framing of RFC 4954:
+//! PLAIN, LOGIN, ANONYMOUS and XOAUTH2. OAUTHBEARER and SCRAM-SHA-256 carry
+//! more, so they live under their own RFC module.
 
 pub mod auth_anonymous;
 pub mod auth_login;

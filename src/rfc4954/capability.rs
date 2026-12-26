@@ -1,34 +1,48 @@
-//! AUTH EHLO capability (RFC 4954 §4).
+//! # AUTH capability
+//!
+//! The AUTH EHLO capability (RFC 4954 §4), the SASL mechanisms the server
+//! offers.
+
+use core::{error::Error, fmt};
 
 use alloc::vec::Vec;
 
 use io_sasl::mechanism::SaslMechanism;
-use thiserror::Error;
 
-/// EHLO capability keyword for SMTP authentication.
+/// The EHLO keyword of SMTP authentication.
 pub const AUTH: &str = "AUTH";
 
-/// The AUTH EHLO capability: the set of SASL mechanisms offered by the server.
+/// The failure of [`SmtpAuthCapability::parse`].
+#[derive(Debug)]
+pub struct SmtpAuthCapabilityError;
+
+impl fmt::Display for SmtpAuthCapabilityError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Invalid AUTH capability string")
+    }
+}
+
+impl Error for SmtpAuthCapabilityError {}
+
+/// The SASL mechanisms offered, borrowed from the AUTH capability line.
 ///
-/// Borrows directly from the raw capability line returned by
-/// `SmtpEhloResponse::get_capability(AUTH)`.
+/// ```
+/// use io_sasl::mechanism::SaslMechanism;
+/// use io_smtp::rfc4954::capability::SmtpAuthCapability;
 ///
-/// # Example
+/// let cap = SmtpAuthCapability::parse("AUTH LOGIN plain CRAM-MD5").unwrap();
 ///
-/// ```ignore
-/// use io_smtp::rfc4954::capability::{AUTH, SmtpAuthCapability};
-/// use io_smtp::rfc4616::plain::PLAIN;
-/// use io_smtp::login::LOGIN;
+/// assert!(cap.has("PLAIN"));
+/// assert!(cap.has("CRAM-MD5"));
 ///
-/// let cap = SmtpAuthCapability::parse(ehlo.get_capability(AUTH).unwrap()).unwrap();
-/// assert!(cap.has(PLAIN));
-/// assert!(cap.has(LOGIN));
+/// let available = cap.available_mechanisms();
+/// assert_eq!(available, [SaslMechanism::Plain, SaslMechanism::Login]);
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SmtpAuthCapability<'a>(Vec<&'a str>);
 
 impl<'a> SmtpAuthCapability<'a> {
-    /// Parses the raw AUTH capability line (e.g. `"AUTH PLAIN LOGIN"`).
+    /// Parses an AUTH capability line, such as `"AUTH PLAIN LOGIN"`.
     pub fn parse(s: &'a str) -> Result<Self, SmtpAuthCapabilityError> {
         let mut parts = s.split_ascii_whitespace();
 
@@ -40,20 +54,17 @@ impl<'a> SmtpAuthCapability<'a> {
         Ok(SmtpAuthCapability(parts.collect()))
     }
 
-    /// Returns `true` if the given SASL mechanism is advertised.
-    ///
-    /// The comparison is case-insensitive.
+    /// Whether the mechanism is offered, compared case-insensitively.
     pub fn has(&self, mechanism: &str) -> bool {
         self.0.iter().any(|m| m.eq_ignore_ascii_case(mechanism))
     }
 
-    /// Returns an iterator over the advertised mechanism names.
+    /// The mechanism names offered.
     pub fn mechanisms(&self) -> impl Iterator<Item = &str> {
         self.0.iter().copied()
     }
 
-    /// Returns the advertised mechanisms this build frames, most preferred
-    /// first and LOGIN last, dropping the others.
+    /// The offered mechanisms this build frames, by preference, LOGIN last.
     pub fn available_mechanisms(&self) -> Vec<SaslMechanism> {
         let preferred = [
             #[cfg(feature = "scram")]
@@ -72,18 +83,12 @@ impl<'a> SmtpAuthCapability<'a> {
     }
 }
 
-/// Error returned when parsing an AUTH capability string fails.
-#[derive(Debug, Error)]
-#[error("invalid AUTH capability string")]
-pub struct SmtpAuthCapabilityError;
-
 #[cfg(test)]
 mod tests {
     use alloc::vec;
 
-    use io_sasl::mechanism::SaslMechanism;
-
     use crate::rfc4954::capability::*;
+    use io_sasl::mechanism::SaslMechanism;
 
     #[test]
     fn available_mechanisms_are_ordered_and_framed_only() {
@@ -107,5 +112,11 @@ mod tests {
     fn an_empty_auth_line_offers_nothing() {
         let cap = SmtpAuthCapability::parse("AUTH").unwrap();
         assert!(cap.available_mechanisms().is_empty());
+    }
+
+    #[test]
+    fn another_capability_line_is_refused() {
+        assert!(SmtpAuthCapability::parse("SIZE 1000").is_err());
+        assert!(SmtpAuthCapability::parse("").is_err());
     }
 }

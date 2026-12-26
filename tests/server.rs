@@ -1,99 +1,168 @@
-//! Tests for the server side: transcripts from RFC 5321 appendix D,
-//! RFC 2033 and RFC 3461 replayed against the session, the edges of
-//! the DATA reader and of pipelining, and the crate's own client
-//! coroutines pumped against the session in memory.
+//! # Server
+//!
+//! The server session against the transcripts of RFC 5321 appendix D, RFC
+//! 2033 and RFC 3461, the edges of the DATA reader and of pipelining, and the
+//! crate's own client coroutines pumped against it in memory.
 
 #![cfg(feature = "server")]
 
+extern crate alloc;
+
+use std::{io, panic, pin::pin};
+
+use io_free::{
+    buffer::{Handle, HostBuffers, ReadBuffer},
+    io::Io,
+    pump::{Pump, PumpState},
+};
+use io_net::{NetAnswer, NetError, NetRead, NetWrite, tls::NetTlsAccept};
 use io_sasl::server::SaslServerMechanism;
 use io_smtp::{
-    coroutine::SmtpCoroutineState,
     rfc3461::parameter::{SmtpDsnNotify, SmtpDsnRet},
     server::{reply::SmtpServerReply, session::*},
 };
 use secrecy::ExposeSecret;
 
-/// What the caller saw while driving a session.
+/// The handle of the scripted connection.
+const HANDLE: Handle = Handle(0);
+
+/// What the host answers a decision.
+enum Verdict {
+    Accept,
+    Reply(SmtpServerReply),
+    Replies(Vec<SmtpServerReply>),
+}
+
+impl Verdict {
+    fn single(self) -> SmtpServerVerdict {
+        match self {
+            Self::Accept => SmtpServerVerdict::Accept,
+            Self::Reply(reply) => SmtpServerVerdict::Reply(reply),
+            Self::Replies(_) => panic!("replies answer a message only"),
+        }
+    }
+
+    fn message(self) -> SmtpServerDelivery {
+        match self {
+            Self::Accept => SmtpServerDelivery::Accept,
+            Self::Reply(reply) => SmtpServerDelivery::Reply(reply),
+            Self::Replies(replies) => SmtpServerDelivery::Replies(replies),
+        }
+    }
+}
+
+/// The host decisions, all accepting unless a test overrides one.
+type Decide = dyn FnMut(&SmtpServerYield) -> Verdict;
+
+fn accept_all(_: &SmtpServerYield) -> Verdict {
+    Verdict::Accept
+}
+
+/// A request the host fails.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Failing {
+    /// The write of this index, the greeting's being 0.
+    Write(usize),
+    TlsAccept,
+}
+
+/// A request the session asked, answered.
+#[derive(Debug, Eq, PartialEq)]
+enum Event {
+    Read,
+    Write(Vec<u8>),
+    TlsAccept,
+    Decision,
+}
+
+/// What the host saw while serving a session.
 #[derive(Debug, Default)]
 struct Seen {
     output: Vec<u8>,
     messages: Vec<(SmtpServerEnvelope, Vec<u8>)>,
     closed: Option<Result<(), SmtpServerError>>,
     upgrades: usize,
+    events: Vec<Event>,
+    /// The most bytes left unread when the session asked for more.
+    max_unread: usize,
 }
 
-/// The caller decisions, all accepting unless a test overrides one.
-type Decide = dyn FnMut(&SmtpServerYield) -> SmtpServerArg<'static>;
-
-fn accept_all(_: &SmtpServerYield) -> SmtpServerArg<'static> {
-    SmtpServerArg::Accept
+/// One answer to a read of the session.
+#[derive(Clone)]
+enum Feed {
+    /// The bytes read, empty on EOF.
+    Bytes(Vec<u8>),
+    /// The read interrupted, then the reply ending the session, if any.
+    Interrupt(Option<SmtpServerReply>),
 }
 
+/// A scripted host: each feed is one read, the end of the feeds stopping it.
+///
+/// A running session lends its state to no one, so each look replays every
+/// feed so far in a fresh session, stopped at the read past the last.
 struct Harness {
-    session: SmtpServerSession,
-    seen: Seen,
+    mode: SmtpServerMode,
+    config: SmtpServerConfig,
     decide: Box<Decide>,
+    failing: Option<Failing>,
+    reads: Vec<Feed>,
+    taken: usize,
+    run: Option<(SmtpServerSession, Seen)>,
 }
 
 impl Harness {
     fn new(mode: SmtpServerMode, config: SmtpServerConfig) -> Self {
-        let mut harness = Self {
-            session: SmtpServerSession::new(mode, config),
-            seen: Seen::default(),
+        Self {
+            mode,
+            config,
             decide: Box::new(accept_all),
-        };
-
-        harness.drive(SmtpServerArg::None);
-        harness
+            failing: None,
+            reads: Vec::new(),
+            taken: 0,
+            run: None,
+        }
     }
 
-    fn with(
-        mut self,
-        decide: impl FnMut(&SmtpServerYield) -> SmtpServerArg<'static> + 'static,
-    ) -> Self {
+    fn with(mut self, decide: impl FnMut(&SmtpServerYield) -> Verdict + 'static) -> Self {
         self.decide = Box::new(decide);
         self
     }
 
-    fn feed(&mut self, bytes: &[u8]) {
-        self.drive(SmtpServerArg::Read(bytes));
+    fn failing(mut self, failing: Failing) -> Self {
+        self.failing = Some(failing);
+        self
     }
 
-    fn drive(&mut self, first: SmtpServerArg<'_>) {
-        let mut state = self.session.resume(first);
+    /// Queues one read, an empty one meaning EOF.
+    fn feed(&mut self, bytes: &[u8]) {
+        self.reads.push(Feed::Bytes(bytes.to_vec()));
+        self.run = None;
+    }
 
-        loop {
-            let arg = match state {
-                SmtpCoroutineState::Complete(result) => {
-                    self.seen.closed = Some(result);
-                    return;
-                }
-                SmtpCoroutineState::Yielded(SmtpServerYield::WantsRead) => return,
-                SmtpCoroutineState::Yielded(SmtpServerYield::WantsWrite(bytes)) => {
-                    self.seen.output.extend(bytes);
-                    SmtpServerArg::None
-                }
-                SmtpCoroutineState::Yielded(SmtpServerYield::WantsTlsUpgrade) => {
-                    self.seen.upgrades += 1;
-                    SmtpServerArg::None
-                }
-                SmtpCoroutineState::Yielded(yielded) => {
-                    let arg = (self.decide)(&yielded);
+    /// Queues one read the host interrupts, answering `close` then.
+    fn interrupt(&mut self, close: Option<SmtpServerReply>) {
+        self.reads.push(Feed::Interrupt(close));
+        self.run = None;
+    }
 
-                    if let SmtpServerYield::WantsMessage { envelope, data } = yielded {
-                        self.seen.messages.push((envelope, data));
-                    }
+    fn seen(&mut self) -> &Seen {
+        &self.replay().1
+    }
 
-                    arg
-                }
-            };
+    fn session(&mut self) -> &mut SmtpServerSession {
+        &mut self.replay().0
+    }
 
-            state = self.session.resume(arg);
-        }
+    /// The bytes written since the last take.
+    fn take_bytes(&mut self) -> Vec<u8> {
+        let taken = self.taken;
+        let bytes = self.replay().1.output[taken..].to_vec();
+        self.taken += bytes.len();
+        bytes
     }
 
     fn take_output(&mut self) -> String {
-        String::from_utf8(std::mem::take(&mut self.seen.output)).unwrap()
+        String::from_utf8(self.take_bytes()).unwrap()
     }
 
     /// The codes of the final line of every reply written so far.
@@ -103,6 +172,137 @@ impl Harness {
             .filter(|line| line.len() >= 4 && line.as_bytes()[3] == b' ' || line.len() == 3)
             .map(|line| line[..3].parse().unwrap())
             .collect()
+    }
+
+    fn replay(&mut self) -> &mut (SmtpServerSession, Seen) {
+        if self.run.is_none() {
+            self.run = Some(self.serve());
+        }
+
+        self.run.as_mut().unwrap()
+    }
+
+    fn serve(&mut self) -> (SmtpServerSession, Seen) {
+        let mut session = SmtpServerSession::new(self.mode, self.config.clone());
+        let seen = self.answer(&mut session);
+        (session, seen)
+    }
+
+    /// Answers `session` until it ends or asks a read past the last feed.
+    fn answer(&mut self, session: &mut SmtpServerSession) -> Seen {
+        let mut seen = Seen::default();
+        let mut buffer = ReadBuffer::new(4096, 1024 * 1024);
+        let mut reads = self.reads.iter();
+        let mut close = None;
+        let mut carry: Option<&[u8]> = None;
+        let mut writes = 0;
+
+        let serve = pin!(session.serve(Io::<SmtpServer>::new(), HANDLE));
+        let mut pump = Pump::<SmtpServer, _, _>::new(serve, &mut buffer);
+
+        loop {
+            let (request, mut answer) = match pump.resume() {
+                PumpState::Yielded { request, answer } => (request, answer),
+                PumpState::Complete(result) => {
+                    seen.closed = Some(result);
+                    break;
+                }
+            };
+
+            match request {
+                SmtpServerYield::Read(params) => {
+                    let unread = answer.buffers().view(params.handle).data().len();
+                    seen.max_unread = seen.max_unread.max(unread);
+
+                    let bytes = match carry.take() {
+                        Some(bytes) => bytes,
+                        None => match reads.next() {
+                            None => break,
+                            Some(Feed::Bytes(bytes)) => bytes,
+                            Some(Feed::Interrupt(reply)) => {
+                                close = reply.clone();
+                                answer.fail::<NetRead>(NetError::Interrupted);
+                                continue;
+                            }
+                        },
+                    };
+
+                    let spare = answer.spare(params.handle).expect("read buffer full");
+                    let n = bytes.len().min(spare.len());
+                    spare[..n].copy_from_slice(&bytes[..n]);
+
+                    if n < bytes.len() {
+                        carry = Some(&bytes[n..]);
+                    }
+
+                    seen.events.push(Event::Read);
+                    answer.filled(params.handle, n);
+                }
+                SmtpServerYield::Write(params) => {
+                    if self.failing == Some(Failing::Write(writes)) {
+                        answer.fail::<NetWrite>(failure());
+                        continue;
+                    }
+
+                    writes += 1;
+                    seen.output.extend_from_slice(&params.bytes);
+                    seen.events.push(Event::Write(params.bytes));
+                    answer.reply(SmtpServerOutput::Write(Ok(())));
+                }
+                SmtpServerYield::TlsAccept(_) => {
+                    seen.upgrades += 1;
+                    seen.events.push(Event::TlsAccept);
+
+                    match self.failing {
+                        Some(Failing::TlsAccept) => answer.fail::<NetTlsAccept>(failure()),
+                        _ => answer.reply(SmtpServerOutput::TlsAccept(Ok(()))),
+                    }
+                }
+                SmtpServerYield::Close(()) => {
+                    answer.reply(SmtpServerOutput::Close(close.take()));
+                }
+                request => {
+                    let verdict = (self.decide)(&request);
+                    seen.events.push(Event::Decision);
+
+                    let output = match request {
+                        SmtpServerYield::CredentialsVerify(_) => {
+                            SmtpServerOutput::CredentialsVerify(verdict.single())
+                        }
+                        SmtpServerYield::SenderAccept(_) => {
+                            SmtpServerOutput::SenderAccept(verdict.single())
+                        }
+                        SmtpServerYield::RecipientAccept(_) => {
+                            SmtpServerOutput::RecipientAccept(verdict.single())
+                        }
+                        SmtpServerYield::MessageDeliver(message) => {
+                            seen.messages.push((message.envelope, message.data));
+                            SmtpServerOutput::MessageDeliver(verdict.message())
+                        }
+                        _ => unreachable!(),
+                    };
+
+                    answer.reply(output);
+                }
+            }
+        }
+
+        seen
+    }
+}
+
+fn failure() -> NetError {
+    NetError::failed(io::Error::other("scripted failure"))
+}
+
+/// Serves a session that already served its connection.
+fn serve_again(session: &mut SmtpServerSession) -> Result<(), SmtpServerError> {
+    let mut buffer = ReadBuffer::new(16, 16);
+    let serve = pin!(session.serve(Io::<SmtpServer>::new(), HANDLE));
+
+    match Pump::<SmtpServer, _, _>::new(serve, &mut buffer).resume() {
+        PumpState::Complete(result) => result,
+        PumpState::Yielded { .. } => panic!("a served session asked its host"),
     }
 }
 
@@ -121,12 +321,12 @@ fn reply(code: u16, enhanced: Option<(u8, u16, u16)>, text: &str) -> SmtpServerR
 #[test]
 fn rfc5321_d1_a_typical_transaction() {
     let mut smtp = Harness::new(SmtpServerMode::Smtp, config()).with(|y| match y {
-        SmtpServerYield::WantsRcptTo { forward_path, .. }
-            if forward_path.to_string() == "<Green@foo.com>" =>
+        SmtpServerYield::RecipientAccept(recipient)
+            if recipient.forward_path.to_string() == "<Green@foo.com>" =>
         {
-            SmtpServerArg::Reply(reply(550, Some((5, 1, 1)), "No such user here"))
+            Verdict::Reply(reply(550, Some((5, 1, 1)), "No such user here"))
         }
-        _ => SmtpServerArg::Accept,
+        _ => Verdict::Accept,
     });
 
     assert_eq!(smtp.take_output(), "220 foo.com ESMTP ready\r\n");
@@ -165,9 +365,11 @@ fn rfc5321_d1_a_typical_transaction() {
     }
 
     assert_eq!(smtp.codes(), [250, 250, 550, 250, 354, 250, 221]);
-    assert_eq!(smtp.seen.closed, Some(Ok(())));
 
-    let (envelope, data) = &smtp.seen.messages[0];
+    let seen = smtp.seen();
+    assert!(matches!(seen.closed, Some(Ok(()))));
+
+    let (envelope, data) = &seen.messages[0];
     assert_eq!(envelope.helo, "bar.com");
     assert_eq!(envelope.reverse_path.to_string(), "<Smith@bar.com>");
     let recipients: Vec<_> = envelope
@@ -182,10 +384,10 @@ fn rfc5321_d1_a_typical_transaction() {
 #[test]
 fn rfc5321_d2_aborted_transaction_and_d4_verify() {
     let mut smtp = Harness::new(SmtpServerMode::Smtp, config()).with(|y| match y {
-        SmtpServerYield::WantsRcptTo { .. } => {
-            SmtpServerArg::Reply(reply(550, Some((5, 1, 1)), "No such user here"))
+        SmtpServerYield::RecipientAccept(_) => {
+            Verdict::Reply(reply(550, Some((5, 1, 1)), "No such user here"))
         }
-        _ => SmtpServerArg::Accept,
+        _ => Verdict::Accept,
     });
 
     smtp.feed(b"EHLO bar.com\r\n");
@@ -193,7 +395,7 @@ fn rfc5321_d2_aborted_transaction_and_d4_verify() {
     smtp.feed(b"MAIL FROM:<Smith@bar.com>\r\nRCPT TO:<Jones@foo.com>\r\nDATA\r\nRSET\r\nVRFY Crispin\r\nQUIT\r\n");
 
     assert_eq!(smtp.codes(), [250, 550, 554, 250, 252, 221]);
-    assert!(smtp.seen.messages.is_empty());
+    assert!(smtp.seen().messages.is_empty());
 }
 
 #[test]
@@ -203,12 +405,12 @@ fn rfc2033_lmtp_replies_once_per_recipient() {
         ..config()
     };
     let mut lmtp = Harness::new(SmtpServerMode::Lmtp, config).with(|y| match y {
-        SmtpServerYield::WantsRcptTo { forward_path, .. }
-            if forward_path.to_string() == "<jones@foo.edu>" =>
+        SmtpServerYield::RecipientAccept(recipient)
+            if recipient.forward_path.to_string() == "<jones@foo.edu>" =>
         {
-            SmtpServerArg::Reply(reply(550, Some((5, 1, 1)), "No such user here"))
+            Verdict::Reply(reply(550, Some((5, 1, 1)), "No such user here"))
         }
-        SmtpServerYield::WantsMessage { .. } => SmtpServerArg::Replies(vec![
+        SmtpServerYield::MessageDeliver(_) => Verdict::Replies(vec![
             reply(250, Some((2, 1, 5)), "OK"),
             reply(
                 452,
@@ -216,7 +418,7 @@ fn rfc2033_lmtp_replies_once_per_recipient() {
                 "<green@foo.edu> is temporarily over quota",
             ),
         ]),
-        _ => SmtpServerArg::Accept,
+        _ => Verdict::Accept,
     });
 
     assert_eq!(lmtp.take_output(), "220 foo.edu LMTP ready\r\n");
@@ -243,8 +445,8 @@ fn rfc2033_lmtp_replies_once_per_recipient() {
 #[test]
 fn lmtp_missing_replies_default_to_451() {
     let mut lmtp = Harness::new(SmtpServerMode::Lmtp, config()).with(|y| match y {
-        SmtpServerYield::WantsMessage { .. } => SmtpServerArg::Replies(vec![]),
-        _ => SmtpServerArg::Accept,
+        SmtpServerYield::MessageDeliver(_) => Verdict::Replies(vec![]),
+        _ => Verdict::Accept,
     });
     lmtp.feed(b"LHLO a\r\nMAIL FROM:<>\r\nRCPT TO:<a@foo.com>\r\nRCPT TO:<b@foo.com>\r\nDATA\r\nx\r\n.\r\n");
     assert_eq!(lmtp.codes(), [220, 250, 250, 250, 250, 354, 451, 451]);
@@ -263,7 +465,7 @@ fn rfc3461_dsn_parameters_reach_the_envelope() {
           DATA\r\nhi\r\n.\r\n",
     );
 
-    let (envelope, _) = &smtp.seen.messages[0];
+    let (envelope, _) = &smtp.seen().messages[0];
     assert_eq!(envelope.params.ret, Some(SmtpDsnRet::Hdrs));
     assert_eq!(envelope.params.envid.as_deref(), Some("QQ314159"));
 
@@ -302,36 +504,23 @@ fn rfc3461_dsn_parameters_reach_the_envelope() {
 
 #[test]
 fn pipelined_commands_get_their_replies_in_order_in_one_write() {
-    let mut session = SmtpServerSession::new(SmtpServerMode::Smtp, config());
+    let mut smtp = Harness::new(SmtpServerMode::Smtp, config());
+    smtp.feed(b"EHLO a\r\nMAIL FROM:<a@b.c>\r\nRCPT TO:<d@e.f>\r\nRCPT TO:<g@h.i>\r\nDATA\r\n");
 
-    let SmtpCoroutineState::Yielded(SmtpServerYield::WantsWrite(_)) =
-        session.resume(SmtpServerArg::None)
+    let events = &smtp.seen().events;
+    let [
+        Event::Write(_),
+        Event::Read,
+        Event::Decision,
+        Event::Decision,
+        Event::Decision,
+        Event::Write(output),
+    ] = events.as_slice()
     else {
-        panic!("expected the greeting");
-    };
-    let SmtpCoroutineState::Yielded(SmtpServerYield::WantsRead) =
-        session.resume(SmtpServerArg::None)
-    else {
-        panic!("expected a read");
+        panic!("unexpected {events:?}");
     };
 
-    let batch = b"EHLO a\r\nMAIL FROM:<a@b.c>\r\nRCPT TO:<d@e.f>\r\nRCPT TO:<g@h.i>\r\nDATA\r\n";
-    let mut state = session.resume(SmtpServerArg::Read(batch));
-    let mut events = 0;
-
-    let output = loop {
-        state = match state {
-            SmtpCoroutineState::Yielded(SmtpServerYield::WantsWrite(bytes)) => break bytes,
-            SmtpCoroutineState::Yielded(_) => {
-                events += 1;
-                session.resume(SmtpServerArg::Accept)
-            }
-            state => panic!("unexpected {state:?}"),
-        };
-    };
-
-    assert_eq!(events, 3);
-    let output = String::from_utf8(output).unwrap();
+    let output = String::from_utf8(output.clone()).unwrap();
     let codes: Vec<_> = output
         .split("\r\n")
         .filter(|l| l.len() > 3 && l.as_bytes()[3] == b' ')
@@ -357,12 +546,13 @@ fn dot_unstuffing_and_terminator_survive_any_chunking() {
             smtp.feed(bytes);
         }
 
-        assert_eq!(smtp.seen.messages.len(), 1, "chunk {chunk}");
+        let seen = smtp.seen();
+        assert_eq!(seen.messages.len(), 1, "chunk {chunk}");
         assert_eq!(
-            smtp.seen.messages[0].1, b"line one\r\n.leading dot\r\n",
+            seen.messages[0].1, b"line one\r\n.leading dot\r\n",
             "chunk {chunk}"
         );
-        assert_eq!(smtp.seen.closed, Some(Ok(())), "chunk {chunk}");
+        assert!(matches!(seen.closed, Some(Ok(()))), "chunk {chunk}");
     }
 }
 
@@ -372,18 +562,16 @@ fn bare_line_feeds_never_end_the_data() {
     smtp.feed(b"EHLO a\r\nMAIL FROM:<a@b.c>\r\nRCPT TO:<d@e.f>\r\nDATA\r\n");
     smtp.feed(b"a\n.\nMAIL FROM:<evil@x.y>\r\nb\r\n.\r\n");
 
-    assert_eq!(smtp.seen.messages.len(), 1);
-    assert_eq!(
-        smtp.seen.messages[0].1,
-        b"a\n.\nMAIL FROM:<evil@x.y>\r\nb\r\n"
-    );
+    let seen = smtp.seen();
+    assert_eq!(seen.messages.len(), 1);
+    assert_eq!(seen.messages[0].1, b"a\n.\nMAIL FROM:<evil@x.y>\r\nb\r\n");
 }
 
 #[test]
 fn an_empty_message_is_received() {
     let mut smtp = Harness::new(SmtpServerMode::Smtp, config());
     smtp.feed(b"EHLO a\r\nMAIL FROM:<a@b.c>\r\nRCPT TO:<d@e.f>\r\nDATA\r\n.\r\n");
-    assert_eq!(smtp.seen.messages[0].1, b"");
+    assert_eq!(smtp.seen().messages[0].1, b"");
 }
 
 #[test]
@@ -399,7 +587,105 @@ fn an_oversized_message_is_read_to_its_end_then_refused() {
     smtp.feed(b"0123456789\r\nmore\r\n.\r\nNOOP\r\n");
 
     assert_eq!(smtp.codes(), [220, 250, 552, 250, 250, 354, 552, 250]);
-    assert!(smtp.seen.messages.is_empty());
+    assert!(smtp.seen().messages.is_empty());
+}
+
+/// A peer picks its reads so that doubling the message buffer overshoots.
+///
+/// 256 reads of 4095 bytes, then one more byte and the end of data, stay
+/// below a 1 MiB cap, yet would end in a buffer of 2 MiB.
+#[test]
+fn a_message_below_the_cap_holds_no_more_than_the_cap() {
+    let max = 1024 * 1024;
+    let config = SmtpServerConfig {
+        max_message_size: max,
+        ..config()
+    };
+    let mut smtp = Harness::new(SmtpServerMode::Smtp, config);
+    smtp.feed(b"EHLO a\r\nMAIL FROM:<a@b.c>\r\nRCPT TO:<d@e.f>\r\nDATA\r\n");
+
+    for _ in 0..256 {
+        smtp.feed(&[b'x'; 4095]);
+    }
+
+    smtp.feed(b"x\r\n.\r\n");
+
+    let data = &smtp.seen().messages[0].1;
+    assert_eq!(data.len(), 256 * 4095 + 3);
+    assert!(data.capacity() as u64 <= max, "{}", data.capacity());
+}
+
+/// The message a byte-by-byte reader takes from what follows DATA.
+///
+/// A dot opening a line is dropped, a line opens after CRLF only, up to the
+/// `.` line.
+fn unstuff(data: &[u8]) -> Vec<u8> {
+    let mut message = Vec::new();
+    let mut line_start = true;
+    let mut cr = false;
+    let mut i = 0;
+
+    loop {
+        if line_start {
+            if data[i..].starts_with(b".\r\n") {
+                return message;
+            }
+
+            if data[i] == b'.' {
+                i += 1;
+                cr = false;
+            }
+        }
+
+        let b = data[i];
+        message.push(b);
+        line_start = b == b'\n' && cr;
+        cr = b == b'\r';
+        i += 1;
+    }
+}
+
+/// Seeded bodies of `a`, dots, CR, LF and CRLF, in reads of 1 to 40 bytes.
+#[test]
+fn random_bodies_in_random_reads_match_a_byte_by_byte_reader() {
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state as usize
+    };
+
+    for _ in 0..3000 {
+        let mut stream = b"EHLO a\r\nMAIL FROM:<a@b.c>\r\nRCPT TO:<d@e.f>\r\nDATA\r\n".to_vec();
+        let start = stream.len();
+
+        for _ in 0..next() % 200 {
+            let piece: &[u8] = match next() % 16 {
+                0 => b"\r",
+                1 => b"\n",
+                2..=4 => b".",
+                5..=8 => b"\r\n",
+                _ => b"a",
+            };
+            stream.extend_from_slice(piece);
+        }
+
+        stream.extend_from_slice(b"\r\n.\r\n");
+        let expected = unstuff(&stream[start..]);
+        let mut smtp = Harness::new(SmtpServerMode::Smtp, config());
+        let mut rest = stream.as_slice();
+
+        while !rest.is_empty() {
+            let n = (next() % 40 + 1).min(rest.len());
+            smtp.feed(&rest[..n]);
+            rest = &rest[n..];
+        }
+
+        let seen = smtp.seen();
+        assert_eq!(seen.messages.len(), 1, "{stream:?}");
+        assert_eq!(seen.messages[0].1, expected, "{stream:?}");
+    }
 }
 
 #[test]
@@ -422,7 +708,33 @@ fn too_many_errors_close_with_421() {
     smtp.feed(b"FOO\r\nBAR\r\nBAZ\r\nNOOP\r\n");
 
     assert_eq!(smtp.codes(), [220, 500, 500, 500, 421]);
-    assert_eq!(smtp.seen.closed, Some(Err(SmtpServerError::TooManyErrors)));
+    assert!(matches!(
+        smtp.seen().closed,
+        Some(Err(SmtpServerError::TooManyErrors))
+    ));
+}
+
+/// A refused password is a failed command: guessing ends the session.
+#[test]
+fn too_many_refused_credentials_close_with_421() {
+    let config = SmtpServerConfig {
+        max_errors: 3,
+        auth_requires_tls: false,
+        ..config()
+    };
+    let decide = |ask: &SmtpServerYield| match ask {
+        SmtpServerYield::CredentialsVerify(_) => Verdict::Reply(reply(535, Some((5, 7, 8)), "No")),
+        _ => Verdict::Accept,
+    };
+    let mut smtp = Harness::new(SmtpServerMode::Smtp, config).with(decide);
+    smtp.feed(b"EHLO a\r\n");
+    smtp.feed(&b"AUTH PLAIN AGEAYg==\r\n".repeat(4));
+
+    assert_eq!(smtp.codes(), [220, 250, 535, 535, 535, 421]);
+    assert!(matches!(
+        smtp.seen().closed,
+        Some(Err(SmtpServerError::TooManyErrors))
+    ));
 }
 
 #[test]
@@ -443,18 +755,18 @@ fn auth_plain_then_mail_when_auth_is_required() {
         ..config()
     };
     let mut smtp = Harness::new(SmtpServerMode::Smtp, config).with(|y| match y {
-        SmtpServerYield::WantsAuth(creds) if creds.password.expose_secret() == "pencil" => {
-            SmtpServerArg::Accept
+        SmtpServerYield::CredentialsVerify(creds) if creds.password.expose_secret() == "pencil" => {
+            Verdict::Accept
         }
-        SmtpServerYield::WantsAuth(_) => SmtpServerArg::Reply(reply(535, Some((5, 7, 8)), "No")),
-        _ => SmtpServerArg::Accept,
+        SmtpServerYield::CredentialsVerify(_) => Verdict::Reply(reply(535, Some((5, 7, 8)), "No")),
+        _ => Verdict::Accept,
     });
 
     smtp.feed(b"HELO a\r\nAUTH PLAIN AGFsaWNlAHBlbmNpbA==\r\nEHLO a\r\nMAIL FROM:<a@b.c>\r\n");
     smtp.feed(b"AUTH PLAIN AGFsaWNlAHdyb25n\r\nAUTH PLAIN AGFsaWNlAHBlbmNpbA==\r\nAUTH PLAIN AGFsaWNlAHBlbmNpbA==\r\nMAIL FROM:<a@b.c>\r\n");
 
     assert_eq!(smtp.codes(), [220, 250, 503, 250, 530, 535, 235, 503, 250]);
-    assert_eq!(smtp.session.identity().unwrap().authcid, "alice");
+    assert_eq!(smtp.session().identity().unwrap().authcid, "alice");
 }
 
 #[test]
@@ -499,9 +811,9 @@ fn starttls_upgrades_then_auth_is_offered() {
 
     smtp.feed(b"AUTH PLAIN AGFsaWNlAHBlbmNpbA==\r\nSTARTTLS\r\nMAIL FROM:<injected@x.y>\r\n");
     assert_eq!(smtp.codes(), [530, 220]);
-    assert_eq!(smtp.seen.upgrades, 1);
-    assert!(smtp.session.is_tls());
-    assert_eq!(smtp.session.helo(), None);
+    assert_eq!(smtp.seen().upgrades, 1);
+    assert!(smtp.session().is_tls());
+    assert_eq!(smtp.session().helo(), None);
 
     smtp.feed(b"MAIL FROM:<a@b.c>\r\nEHLO a\r\n");
     let output = smtp.take_output();
@@ -510,6 +822,37 @@ fn starttls_upgrades_then_auth_is_offered() {
 
     smtp.feed(b"STARTTLS\r\nAUTH PLAIN AGFsaWNlAHBlbmNpbA==\r\n");
     assert_eq!(smtp.codes(), [503, 235]);
+}
+
+/// The upgrade forgets a plaintext identity (RFC 3207 §4.2).
+///
+/// Otherwise a man in the middle authenticating as himself before forwarding
+/// STARTTLS would have the victim submit under his name over TLS.
+#[test]
+fn starttls_forgets_a_plaintext_identity() {
+    let config = SmtpServerConfig {
+        auth_required: true,
+        extensions: SmtpServerExtensions {
+            starttls: true,
+            ..Default::default()
+        },
+        ..config()
+    };
+    let mut smtp = Harness::new(SmtpServerMode::Smtp, config);
+    smtp.take_output();
+
+    smtp.feed(b"EHLO a\r\nAUTH PLAIN AG1hbGxvcnkAc2VjcmV0\r\nSTARTTLS\r\n");
+    assert_eq!(smtp.codes(), [250, 235, 220]);
+    assert_eq!(smtp.seen().upgrades, 1);
+    assert_eq!(smtp.session().identity(), None);
+
+    smtp.feed(b"EHLO a\r\nMAIL FROM:<a@b.c>\r\nAUTH PLAIN AGFsaWNlAHBlbmNpbA==\r\n");
+    smtp.feed(b"MAIL FROM:<a@b.c>\r\nRCPT TO:<d@e.f>\r\nDATA\r\nx\r\n.\r\n");
+    assert_eq!(smtp.codes(), [250, 530, 235, 250, 250, 354, 250]);
+
+    let (envelope, _) = &smtp.seen().messages[0];
+    assert!(envelope.tls);
+    assert_eq!(envelope.identity.as_ref().unwrap().authcid, "alice");
 }
 
 #[test]
@@ -523,7 +866,7 @@ fn utf8_addresses_need_smtputf8() {
 fn postmaster_resolves_to_the_server_host() {
     let mut smtp = Harness::new(SmtpServerMode::Smtp, config());
     smtp.feed(b"EHLO a\r\nMAIL FROM:<>\r\nRCPT TO:<Postmaster>\r\nDATA\r\nx\r\n.\r\n");
-    let (envelope, _) = &smtp.seen.messages[0];
+    let (envelope, _) = &smtp.seen().messages[0];
     assert_eq!(
         envelope.recipients[0].forward_path.to_string(),
         "<postmaster@foo.com>"
@@ -541,18 +884,132 @@ fn too_many_recipients_get_452() {
     assert_eq!(smtp.codes(), [220, 250, 250, 250, 452]);
 }
 
+/// EOF ends the session, which then serves no more and asks nothing.
 #[test]
 fn eof_and_misuse_end_the_session() {
     let mut smtp = Harness::new(SmtpServerMode::Smtp, config());
     smtp.feed(b"");
-    assert_eq!(smtp.seen.closed, Some(Err(SmtpServerError::Eof)));
-
-    let mut session = SmtpServerSession::new(SmtpServerMode::Smtp, config());
-    let _ = session.resume(SmtpServerArg::None);
     assert!(matches!(
-        session.resume(SmtpServerArg::Accept),
-        SmtpCoroutineState::Complete(Err(SmtpServerError::UnexpectedArg))
+        smtp.seen().closed,
+        Some(Err(SmtpServerError::Eof))
     ));
+
+    assert!(matches!(
+        serve_again(smtp.session()),
+        Err(SmtpServerError::Closed)
+    ));
+}
+
+/// Whether the host ended the session, the pipelined NOOP unanswered.
+fn ended(smtp: &mut Harness) -> bool {
+    matches!(smtp.seen().closed, Some(Ok(())))
+}
+
+/// What a client sends, the decision answered 421, and the codes it reads.
+type Ending = (&'static [u8], fn(&SmtpServerYield) -> bool, &'static [u16]);
+
+#[test]
+fn a_421_ends_the_session_whatever_the_decision() {
+    let auth = b"EHLO a\r\nAUTH PLAIN AGFsaWNlAHBlbmNpbA==\r\nNOOP\r\n".as_slice();
+    let mail = b"EHLO a\r\nMAIL FROM:<a@b.c>\r\nNOOP\r\n".as_slice();
+    let rcpt = b"EHLO a\r\nMAIL FROM:<a@b.c>\r\nRCPT TO:<d@e.f>\r\nNOOP\r\n".as_slice();
+    let data =
+        b"EHLO a\r\nMAIL FROM:<a@b.c>\r\nRCPT TO:<d@e.f>\r\nDATA\r\nx\r\n.\r\nNOOP\r\n".as_slice();
+
+    let cases: [Ending; 4] = [
+        (
+            auth,
+            |y| matches!(y, SmtpServerYield::CredentialsVerify(_)),
+            &[220, 250, 421],
+        ),
+        (
+            mail,
+            |y| matches!(y, SmtpServerYield::SenderAccept(_)),
+            &[220, 250, 421],
+        ),
+        (
+            rcpt,
+            |y| matches!(y, SmtpServerYield::RecipientAccept(_)),
+            &[220, 250, 250, 421],
+        ),
+        (
+            data,
+            |y| matches!(y, SmtpServerYield::MessageDeliver(_)),
+            &[220, 250, 250, 250, 354, 421],
+        ),
+    ];
+
+    for (input, ends, codes) in cases {
+        let mut smtp = Harness::new(SmtpServerMode::Smtp, config()).with(move |y| match ends(y) {
+            true => Verdict::Reply(reply(421, Some((4, 7, 0)), "Access withdrawn")),
+            false => Verdict::Accept,
+        });
+        smtp.feed(input);
+
+        assert_eq!(smtp.codes(), codes);
+        assert!(ended(&mut smtp));
+        assert!(smtp.session().identity().is_none());
+    }
+}
+
+#[test]
+fn an_lmtp_421_ends_the_session_after_every_reply() {
+    let mut lmtp = Harness::new(SmtpServerMode::Lmtp, config()).with(|y| match y {
+        SmtpServerYield::MessageDeliver(_) => Verdict::Replies(vec![
+            reply(421, Some((4, 3, 2)), "Shutting down"),
+            reply(250, Some((2, 1, 5)), "Delivered"),
+        ]),
+        _ => Verdict::Accept,
+    });
+    lmtp.feed(b"LHLO a\r\nMAIL FROM:<>\r\nRCPT TO:<a@foo.com>\r\nRCPT TO:<b@foo.com>\r\nDATA\r\nx\r\n.\r\nNOOP\r\n");
+
+    assert_eq!(lmtp.codes(), [220, 250, 250, 250, 250, 354, 421, 250]);
+    assert!(ended(&mut lmtp));
+}
+
+/// Before a command, inside one, inside an AUTH exchange and inside DATA.
+#[test]
+fn an_interrupted_read_ends_the_session_or_reads_on() {
+    let bye = || reply(421, Some((4, 7, 0)), "Too long without signing in");
+    let starts: [(&[u8], &[u8], u16); 4] = [
+        (b"", b"NOOP\r\n", 250),
+        (b"NO", b"OP\r\n", 250),
+        (
+            b"EHLO a\r\nAUTH LOGIN\r\nYWxp",
+            b"Y2U=\r\ncGVuY2ls\r\n",
+            235,
+        ),
+        (
+            b"EHLO a\r\nMAIL FROM:<a@b.c>\r\nRCPT TO:<d@e.f>\r\nDATA\r\nx\r\n.",
+            b"\r\n",
+            250,
+        ),
+    ];
+
+    for (start, end, code) in starts {
+        for close in [None, Some(bye())] {
+            let mut smtp = Harness::new(SmtpServerMode::Smtp, config());
+
+            if !start.is_empty() {
+                smtp.feed(start);
+            }
+
+            smtp.take_output();
+            smtp.interrupt(close.clone());
+
+            if close.is_some() {
+                let out = smtp.take_output();
+                assert_eq!(out, "421 4.7.0 Too long without signing in\r\n");
+                assert!(ended(&mut smtp));
+                continue;
+            }
+
+            assert_eq!(smtp.take_output(), "");
+            smtp.feed(end);
+            assert_eq!(smtp.codes().last(), Some(&code));
+            assert!(smtp.seen().closed.is_none());
+        }
+    }
 }
 
 #[test]
@@ -594,32 +1051,89 @@ fn auth_can_be_disabled() {
 
 #[cfg(feature = "client")]
 mod client {
+    use std::pin::pin;
+
+    use io_free::{buffer::*, io::*, pump::*};
+    use io_net::*;
     use io_sasl::rfc4616::plain::SaslPlainCreds;
     use io_smtp::{
-        coroutine::{SmtpCoroutine, SmtpCoroutineState, SmtpYield},
-        message::{SmtpMessageSend, SmtpMessageSendOptions},
-        rfc5321::{SmtpEhloDomain, SmtpForwardPath, SmtpMailbox, SmtpReversePath},
-        session::{
-            SmtpSessionOpen, SmtpSessionOpenOptions, SmtpSessionOpenYield, SmtpSessionTransport,
+        coroutine::*,
+        message::{SmtpMessageSendOptions, smtp_message_send},
+        rfc5321::{
+            ehlo_domain::SmtpEhloDomain,
+            mailbox::SmtpMailbox,
+            path::{SmtpForwardPath, SmtpReversePath},
         },
+        server::session::*,
+        session::{SmtpSessionOpenOptions, smtp_session_open, transport::SmtpSessionTransport},
     };
     use secrecy::ExposeSecret;
 
-    use super::*;
-
-    /// Feeds the client bytes to the server, returning nothing: the
-    /// server output piles up in the harness for the client to read.
-    fn to_server(server: &mut Harness, bytes: &[u8]) {
-        server.feed(bytes);
-    }
+    use crate::{Harness, Verdict, config, reply};
 
     fn to_client(server: &mut Harness) -> Vec<u8> {
-        let bytes = std::mem::take(&mut server.seen.output);
+        let bytes = server.take_bytes();
         assert!(
             !bytes.is_empty(),
             "the client waits for a reply the server never wrote"
         );
         bytes
+    }
+
+    /// The client end of the in-memory wire.
+    ///
+    /// Its read buffer and the server bytes not taken yet outlive a coroutine.
+    struct Wire {
+        buffer: ReadBuffer,
+        pending: Vec<u8>,
+    }
+
+    impl Wire {
+        fn new() -> Self {
+            Self {
+                buffer: ReadBuffer::new(4096, 64 * 1024),
+                pending: Vec::new(),
+            }
+        }
+
+        /// Pumps a client coroutine against `server`, a write per read.
+        fn pump<F: Future>(&mut self, server: &mut Harness, coroutine: F) -> F::Output {
+            let coroutine = pin!(coroutine);
+            let mut pump = Pump::<Smtp, _, _>::new(coroutine, &mut self.buffer);
+
+            loop {
+                match pump.resume() {
+                    PumpState::Yielded {
+                        request: ask,
+                        mut answer,
+                    } => match ask {
+                        SmtpYield::Net(NetYield::Connect(_)) => {
+                            answer.reply(SmtpOutput::Net(NetOutput::Connect(Ok(Handle(0)))))
+                        }
+                        SmtpYield::Net(NetYield::Write(params)) => {
+                            server.feed(&params.bytes);
+                            answer.reply(SmtpOutput::Net(NetOutput::Write(Ok(()))));
+                        }
+                        SmtpYield::Net(NetYield::Read(params)) => {
+                            if self.pending.is_empty() {
+                                self.pending = to_client(server);
+                            }
+
+                            let spare = answer.spare(params.handle).unwrap();
+                            let n = spare.len().min(self.pending.len());
+                            spare[..n].copy_from_slice(&self.pending[..n]);
+                            self.pending.drain(..n);
+                            answer.filled(params.handle, n);
+                        }
+                        SmtpYield::Net(NetYield::TlsUpgrade(_)) => panic!("unexpected TLS upgrade"),
+                        SmtpYield::Net(NetYield::Close(_)) => panic!("unexpected close"),
+                        SmtpYield::Net(_) => panic!("unexpected network request"),
+                        SmtpYield::Random(_) => panic!("no SCRAM nonce to draw"),
+                    },
+                    PumpState::Complete(output) => break output,
+                }
+            }
+        }
     }
 
     #[test]
@@ -629,15 +1143,15 @@ mod client {
             ..config()
         };
         let mut server = Harness::new(SmtpServerMode::Smtp, config).with(|y| match y {
-            SmtpServerYield::WantsAuth(creds)
+            SmtpServerYield::CredentialsVerify(creds)
                 if creds.authcid == "alice" && creds.password.expose_secret() == "pencil" =>
             {
-                SmtpServerArg::Accept
+                Verdict::Accept
             }
-            SmtpServerYield::WantsAuth(_) => {
-                SmtpServerArg::Reply(reply(535, Some((5, 7, 8)), "No"))
+            SmtpServerYield::CredentialsVerify(_) => {
+                Verdict::Reply(reply(535, Some((5, 7, 8)), "No"))
             }
-            _ => SmtpServerArg::Accept,
+            _ => Verdict::Accept,
         });
 
         let creds = SaslPlainCreds {
@@ -650,31 +1164,15 @@ mod client {
             port: 25,
         };
         let domain = SmtpEhloDomain::try_from("bar.com").unwrap();
-        let mut open = SmtpSessionOpen::new(
-            transport,
-            domain,
-            Some(creds),
-            SmtpSessionOpenOptions::default(),
-        );
+        let opts = SmtpSessionOpenOptions::default();
+        let io = Io::<Smtp>::new();
+        let mut wire = Wire::new();
 
-        let mut arg: Option<&[u8]> = None;
-
-        let session = loop {
-            match open.resume(arg.take()) {
-                SmtpCoroutineState::Yielded(SmtpSessionOpenYield::WantsTcpConnect { .. }) => (),
-                SmtpCoroutineState::Yielded(SmtpSessionOpenYield::WantsWrite(bytes)) => {
-                    to_server(&mut server, &bytes);
-                }
-                SmtpCoroutineState::Yielded(SmtpSessionOpenYield::WantsRead) => {
-                    arg = Some(leak(to_client(&mut server)));
-                }
-                SmtpCoroutineState::Yielded(y) => panic!("unexpected {y:?}"),
-                SmtpCoroutineState::Complete(result) => break result.unwrap(),
-            }
-        };
+        let open = smtp_session_open(io, &transport, &domain, Some(creds), &opts);
+        let (handle, session) = wire.pump(&mut server, open).unwrap();
 
         assert!(session.capabilities.iter().any(|c| c == "PIPELINING"));
-        assert_eq!(server.session.identity().unwrap().authcid, "alice");
+        assert_eq!(server.session().identity().unwrap().authcid, "alice");
 
         let message = b"From: alice@bar.com\r\nTo: bob@foo.com\r\nSubject: hi\r\n\r\n.hidden\r\n..twice\r\nend\r\n".to_vec();
         let from = SmtpReversePath::from(SmtpMailbox::try_from("alice@bar.com").unwrap());
@@ -682,33 +1180,379 @@ mod client {
             SmtpForwardPath::from(SmtpMailbox::try_from("bob@foo.com").unwrap()),
             SmtpForwardPath::from(SmtpMailbox::try_from("carol@foo.com").unwrap()),
         ];
-        let mut send =
-            SmtpMessageSend::new(from, to, message.clone(), SmtpMessageSendOptions::default());
+        let options = SmtpMessageSendOptions::default();
 
-        let mut arg: Option<&[u8]> = None;
-
-        let refusals = loop {
-            match send.resume(arg.take()) {
-                SmtpCoroutineState::Yielded(SmtpYield::WantsWrite(bytes)) => {
-                    to_server(&mut server, &bytes)
-                }
-                SmtpCoroutineState::Yielded(SmtpYield::WantsRead) => {
-                    arg = Some(leak(to_client(&mut server)));
-                }
-                SmtpCoroutineState::Complete(result) => break result.unwrap(),
-            }
-        };
+        let send = smtp_message_send(io, handle, &from, &to, &message, &options);
+        let refusals = wire.pump(&mut server, send).unwrap();
 
         assert!(refusals.is_empty());
-        let (envelope, data) = &server.seen.messages[0];
+        let (envelope, data) = &server.seen().messages[0];
         assert_eq!(envelope.identity.as_ref().unwrap().authcid, "alice");
         assert_eq!(envelope.reverse_path.to_string(), "<alice@bar.com>");
         assert_eq!(envelope.recipients.len(), 2);
         assert_eq!(data, &message);
     }
 
-    /// Leaks a read buffer so it outlives the loop-carried argument.
-    fn leak(bytes: Vec<u8>) -> &'static [u8] {
-        Box::leak(bytes.into_boxed_slice())
+    /// A message over one write, dot-led lines around each write boundary.
+    #[test]
+    fn a_message_past_one_write_request_arrives_whole() {
+        let mut server = Harness::new(SmtpServerMode::Smtp, config());
+        let transport = SmtpSessionTransport::Tcp {
+            host: "foo.com".into(),
+            port: 25,
+        };
+        let domain = SmtpEhloDomain::try_from("bar.com").unwrap();
+        let opts = SmtpSessionOpenOptions::default();
+        let io = Io::<Smtp>::new();
+        let mut wire = Wire::new();
+
+        let open = smtp_session_open(io, &transport, &domain, None::<SaslPlainCreds>, &opts);
+        let (handle, _) = wire.pump(&mut server, open).unwrap();
+
+        let mut message = b"Subject: big\r\n\r\n".to_vec();
+        let mut line = 0;
+        while message.len() < 3 * NET_WRITE_CHUNK {
+            let lead = if line % 3 == 0 { "." } else { "" };
+            message.extend(format!("{lead}line {line} {}\r\n", "y".repeat(line % 97)).bytes());
+            line += 1;
+        }
+
+        let from = SmtpReversePath::from(SmtpMailbox::try_from("alice@bar.com").unwrap());
+        let to = [SmtpForwardPath::from(
+            SmtpMailbox::try_from("bob@foo.com").unwrap(),
+        )];
+        let options = SmtpMessageSendOptions::default();
+
+        let send = smtp_message_send(io, handle, &from, &to, &message, &options);
+        assert!(wire.pump(&mut server, send).unwrap().is_empty());
+
+        let (_, data) = &server.seen().messages[0];
+        assert_eq!(data.len(), message.len());
+        assert!(data == &message);
     }
+}
+
+/// Serves `input`, accepting `skip` decisions, the next answered off kind.
+fn answer_off_kind(input: &[u8], mut skip: usize) {
+    let mut session = SmtpServerSession::new(SmtpServerMode::Smtp, config());
+    let mut buffer = ReadBuffer::new(4096, 4096);
+    let mut input = Some(input);
+
+    let serve = pin!(session.serve(Io::<SmtpServer>::new(), HANDLE));
+    let mut pump = Pump::<SmtpServer, _, _>::new(serve, &mut buffer);
+
+    loop {
+        let PumpState::Yielded {
+            request,
+            mut answer,
+        } = pump.resume()
+        else {
+            panic!("the session ended");
+        };
+
+        let output = match request {
+            SmtpServerYield::Read(params) => {
+                let bytes = input.take().expect("input exhausted");
+                let spare = answer.spare(params.handle).unwrap();
+                spare[..bytes.len()].copy_from_slice(bytes);
+                answer.filled(params.handle, bytes.len());
+                continue;
+            }
+            SmtpServerYield::Write(_) => SmtpServerOutput::Write(Ok(())),
+            request if skip > 0 => {
+                skip -= 1;
+
+                match request {
+                    SmtpServerYield::SenderAccept(_) => {
+                        SmtpServerOutput::SenderAccept(SmtpServerVerdict::Accept)
+                    }
+                    _ => panic!("unexpected request"),
+                }
+            }
+            _ => SmtpServerOutput::MessageDeliver(SmtpServerDelivery::Accept),
+        };
+
+        answer.reply(output);
+    }
+}
+
+/// An answer of another kind panics in io-free, never passing for a verdict.
+///
+/// An SMTP message answered with two replies ends the session for good.
+#[test]
+fn every_decision_refuses_an_answer_meant_for_another() {
+    let mail = b"EHLO a\r\nMAIL FROM:<a@b.c>\r\n".as_slice();
+    let rcpt = b"EHLO a\r\nMAIL FROM:<a@b.c>\r\nRCPT TO:<d@e.f>\r\n".as_slice();
+    let auth = b"EHLO a\r\nAUTH PLAIN AGFsaWNlAHBlbmNpbA==\r\n".as_slice();
+
+    for (input, skip) in [(mail, 0), (rcpt, 1), (auth, 0)] {
+        let err = panic::catch_unwind(|| answer_off_kind(input, skip)).unwrap_err();
+        let message = match err.downcast_ref::<&str>() {
+            Some(message) => message,
+            None => err.downcast_ref::<String>().unwrap().as_str(),
+        };
+        assert_eq!(message, "reply of another kind");
+    }
+
+    let data = b"EHLO a\r\nMAIL FROM:<a@b.c>\r\nRCPT TO:<d@e.f>\r\nDATA\r\nx\r\n.\r\n";
+    let mut smtp = Harness::new(SmtpServerMode::Smtp, config()).with(|y| match y {
+        SmtpServerYield::MessageDeliver(_) => {
+            Verdict::Replies(vec![reply(250, None, "a"), reply(250, None, "b")])
+        }
+        _ => Verdict::Accept,
+    });
+    smtp.feed(data);
+
+    assert!(matches!(
+        smtp.seen().closed,
+        Some(Err(SmtpServerError::UnexpectedVerdict))
+    ));
+    assert!(matches!(
+        serve_again(smtp.session()),
+        Err(SmtpServerError::Closed)
+    ));
+}
+
+/// The STARTTLS reply first, then the upgrade, the plaintext past it dropped.
+///
+/// A host failing either ends the session, which never turns TLS.
+#[test]
+fn the_tls_upgrade_follows_its_reply_and_a_failure_ends_the_session() {
+    let config = SmtpServerConfig {
+        extensions: SmtpServerExtensions {
+            starttls: true,
+            ..Default::default()
+        },
+        ..config()
+    };
+
+    for failing in [Failing::Write(1), Failing::TlsAccept] {
+        let mut smtp = Harness::new(SmtpServerMode::Smtp, config.clone()).failing(failing);
+        smtp.feed(b"EHLO a\r\nSTARTTLS\r\n");
+
+        assert!(
+            matches!(smtp.seen().closed, Some(Err(SmtpServerError::Net(_)))),
+            "{failing:?}"
+        );
+        assert!(!smtp.session().is_tls(), "{failing:?}");
+    }
+
+    let mut smtp = Harness::new(SmtpServerMode::Smtp, config);
+    smtp.feed(b"EHLO a\r\nSTARTTLS\r\nNOOP\r\n");
+
+    let events = &smtp.seen().events;
+    let [
+        Event::Write(_),
+        Event::Read,
+        Event::Write(reply),
+        Event::TlsAccept,
+    ] = events.as_slice()
+    else {
+        panic!("unexpected {events:?}");
+    };
+    assert!(reply.ends_with(b"\r\n220 2.0.0 Ready to start TLS\r\n"));
+    assert!(smtp.session().is_tls());
+}
+
+/// A message verdict is written once in SMTP, once per recipient in LMTP.
+#[test]
+fn message_verdicts_follow_the_mode() {
+    let transaction =
+        b"MAIL FROM:<a@b.c>\r\nRCPT TO:<d@e.f>\r\nRCPT TO:<g@h.i>\r\nDATA\r\nx\r\n.\r\n";
+    let refused = || reply(554, Some((5, 7, 1)), "Spam");
+
+    let cases: [(SmtpServerMode, Box<Decide>, &str); 4] = [
+        (
+            SmtpServerMode::Smtp,
+            Box::new(move |y| match y {
+                SmtpServerYield::MessageDeliver(_) => Verdict::Reply(refused()),
+                _ => Verdict::Accept,
+            }),
+            "554 5.7.1 Spam\r\n",
+        ),
+        (
+            SmtpServerMode::Smtp,
+            Box::new(move |y| match y {
+                SmtpServerYield::MessageDeliver(_) => Verdict::Replies(vec![refused()]),
+                _ => Verdict::Accept,
+            }),
+            "554 5.7.1 Spam\r\n",
+        ),
+        (
+            SmtpServerMode::Lmtp,
+            Box::new(accept_all),
+            "250 2.1.5 Delivered\r\n250 2.1.5 Delivered\r\n",
+        ),
+        (
+            SmtpServerMode::Lmtp,
+            Box::new(move |y| match y {
+                SmtpServerYield::MessageDeliver(_) => Verdict::Reply(refused()),
+                _ => Verdict::Accept,
+            }),
+            "554 5.7.1 Spam\r\n554 5.7.1 Spam\r\n",
+        ),
+    ];
+
+    for (mode, decide, expected) in cases {
+        let mut server = Harness::new(mode, config());
+        server.decide = decide;
+        let hello: &[u8] = match mode {
+            SmtpServerMode::Smtp => b"EHLO a\r\n",
+            SmtpServerMode::Lmtp => b"LHLO a\r\n",
+        };
+        server.feed(hello);
+        server.feed(transaction);
+        let output = server.take_output();
+        assert!(output.ends_with(expected), "{mode:?}: {output}");
+        assert_eq!(server.seen().messages.len(), 1);
+    }
+}
+
+/// An AUTH response past its cap ends the exchange with 500.
+#[test]
+fn an_overlong_auth_response_is_refused_then_commands_resume() {
+    let mut smtp = Harness::new(SmtpServerMode::Smtp, config());
+    smtp.feed(b"EHLO a\r\nAUTH LOGIN\r\n");
+    assert!(smtp.take_output().ends_with("334 VXNlcm5hbWU6\r\n"));
+
+    let long = format!("{}\r\nNOOP\r\n", "A".repeat(SMTP_SERVER_MAX_AUTH_LINE_LEN));
+    smtp.feed(long.as_bytes());
+
+    assert_eq!(
+        smtp.take_output(),
+        "500 5.5.2 Line too long\r\n250 2.0.0 OK\r\n"
+    );
+    assert_eq!(smtp.session().identity(), None);
+}
+
+/// A line over the cap, in pieces, is refused once its end comes.
+#[test]
+fn a_line_without_its_end_is_discarded_as_it_comes() {
+    let mut smtp = Harness::new(SmtpServerMode::Smtp, config());
+    smtp.take_output();
+
+    smtp.feed(b"NOOP ");
+    for _ in 0..1024 {
+        smtp.feed(&[b'x'; 1024]);
+    }
+    assert_eq!(smtp.take_output(), "");
+
+    smtp.feed(b"x\r\nNOOP\r\n");
+    assert_eq!(
+        smtp.take_output(),
+        "500 5.5.2 Line too long\r\n250 2.0.0 OK\r\n"
+    );
+}
+
+/// An endless command or AUTH response holds the line cap plus one read.
+#[test]
+fn a_line_without_its_end_holds_a_bounded_input() {
+    let config = SmtpServerConfig {
+        auth_requires_tls: false,
+        ..Default::default()
+    };
+    let command = (b"".as_slice(), config.max_line_len);
+    let auth = (
+        b"EHLO a\r\nAUTH LOGIN\r\n".as_slice(),
+        SMTP_SERVER_MAX_AUTH_LINE_LEN,
+    );
+    let chunk = [b'x'; 100];
+
+    for (prefix, cap) in [command, auth] {
+        let mut smtp = Harness::new(SmtpServerMode::Smtp, config.clone());
+        smtp.take_output();
+
+        if !prefix.is_empty() {
+            smtp.feed(prefix);
+            assert!(smtp.take_output().ends_with("334 VXNlcm5hbWU6\r\n"));
+        }
+
+        for _ in 0..10 * cap / chunk.len() {
+            smtp.feed(&chunk);
+        }
+
+        assert_eq!(smtp.take_output(), "");
+
+        let seen = smtp.seen();
+        assert!(seen.closed.is_none());
+        assert!(seen.max_unread < cap + chunk.len(), "{}", seen.max_unread);
+    }
+}
+
+/// Each command refusal carries its own reply code and enhanced code.
+#[test]
+fn each_refusal_has_its_own_code() {
+    let mut smtp = Harness::new(SmtpServerMode::Smtp, config());
+    smtp.feed(b"EHLO a\r\n");
+    smtp.take_output();
+
+    let cases = [
+        ("RCPT TO:<>", "501 5.1.3 Invalid address syntax"),
+        ("MAIL FROM:<a@b.c> SIZE=x", "501 5.5.4 Invalid parameter"),
+        ("LHLO a", "500 5.5.1 Command unrecognized"),
+        ("HELP", "214 2.0.0 See RFC 5321"),
+        ("STARTTLS", "502 5.5.1 Command not implemented"),
+        (
+            "MAIL FROM:<a@b.c> BODY=BINARYMIME",
+            "504 5.5.4 BINARYMIME requires CHUNKING",
+        ),
+        ("AUTH PLAIN !!!", "501 5.5.2 Invalid base64 data"),
+        ("MAIL FROM:<a@b.c>", "250 2.1.0 Sender OK"),
+        (
+            "RCPT TO:<jörg@bücher.example>",
+            "553 5.6.7 Address requires SMTPUTF8",
+        ),
+        (
+            "AUTH PLAIN AGFsaWNlAHBlbmNpbA==",
+            "503 5.5.1 AUTH not permitted during a mail transaction",
+        ),
+    ];
+
+    for (line, expected) in cases {
+        smtp.feed(format!("{line}\r\n").as_bytes());
+        assert_eq!(smtp.take_output(), format!("{expected}\r\n"), "{line}");
+    }
+}
+
+/// With no mailbox in the host name, postmaster is refused, not invented.
+#[test]
+fn postmaster_of_a_host_name_that_is_no_domain_is_unavailable() {
+    let config = SmtpServerConfig {
+        hostname: "not a domain".into(),
+        ..config()
+    };
+    let mut smtp = Harness::new(SmtpServerMode::Smtp, config);
+    smtp.feed(b"EHLO a\r\nMAIL FROM:<>\r\n");
+    smtp.take_output();
+
+    smtp.feed(b"RCPT TO:<Postmaster>\r\n");
+    assert_eq!(smtp.take_output(), "550 5.1.1 Mailbox unavailable\r\n");
+}
+
+/// No size cap: SIZE is advertised bare and any declared size accepted.
+#[test]
+fn no_size_cap_advertises_size_without_a_value() {
+    let config = SmtpServerConfig {
+        max_message_size: 0,
+        ..config()
+    };
+    let mut smtp = Harness::new(SmtpServerMode::Smtp, config);
+    smtp.feed(b"EHLO a\r\n");
+    assert!(smtp.take_output().contains("250-SIZE\r\n"));
+
+    smtp.feed(b"MAIL FROM:<a@b.c> SIZE=18446744073709551615\r\n");
+    assert_eq!(smtp.codes(), [250]);
+}
+
+/// The debug output names the state, never the client bytes or credentials.
+#[test]
+fn the_session_debug_holds_no_client_bytes() {
+    let mut smtp = Harness::new(SmtpServerMode::Lmtp, config());
+    smtp.feed(b"LHLO a\r\nAUTH PLAIN AGFsaWNlAHBlbmNpbA==");
+
+    assert_eq!(
+        format!("{:?}", smtp.session()),
+        "SmtpServerSession { mode: Lmtp, helo: Some(\"a\"), identity: None, \
+         tls: false, errors: 0, .. }"
+    );
 }
